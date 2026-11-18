@@ -360,275 +360,476 @@ connections:
             load_project(tmp_path)
 
 
-class TestStatisticsIntegersAreLocated:
+def _yaml(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+_BAD_BODIES = [
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      statistics:",
+            "        top_n_values: twenty",
+        ),
+        (".dbprint.yaml", "connections.w.", "top_n_values"),
+        (),
+        id="a-non-integer-statistic-in-a-connection",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  profile:",
+            "    statistics:",
+            "      top_n_values: twenty",
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+        ),
+        ("defaults.profile.statistics.top_n_values",),
+        (),
+        id="a-non-integer-statistic-in-defaults",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      statistics: twenty",
+        ),
+        ("statistics: expected a mapping",),
+        (),
+        id="a-non-mapping-statistics-block",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      freshness:",
+            "        max_age_days: -7",
+        ),
+        ("max_age_days",),
+        (),
+        id="a-negative-threshold-in-a-connection",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  profile:",
+            "    freshness:",
+            "      max_age_days: -7",
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      freshness:",
+            "        max_age_days: 7",
+        ),
+        (
+            ".dbprint.yaml",
+            "defaults.profile.freshness.max_age_days: expected an integer of at least 0",
+            "-7",
+        ),
+        (),
+        id="a-negative-threshold-in-defaults-even-when-a-connection-overrides-it",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    rules:",
+            "    - match:",
+            "        tables:",
+            "        - fixture.*",
+            "      profile:",
+            "        freshness:",
+            "          max_age_days: -1",
+        ),
+        ("rules[0].profile.freshness.max_age_days",),
+        (),
+        id="a-negative-threshold-in-a-rule",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      freshness:",
+            "        max_age_days: true",
+        ),
+        ("expected an integer of at least 0",),
+        (),
+        id="a-non-integer-threshold",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    diff:",
+            "      stat_change_threshold:",
+            "        cardinality_ratio: true",
+        ),
+        (".dbprint.yaml", "connections.w.", "cardinality_ratio"),
+        (),
+        id="a-non-numeric-stat-change-threshold",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    diff:",
+            "      stat_change_threshold:",
+            "        default: 2.0",
+        ),
+        ("expected a number in [0, 1]",),
+        (),
+        id="a-stat-change-threshold-outside-the-unit-interval",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    diff:",
+            "      stat_change_threshold:",
+            "        top_values_coverage: 0.05",
+        ),
+        (
+            "stat_change_threshold.top_values_coverage: unknown key",
+            "did you mean 'values_coverage'?",
+        ),
+        (),
+        id="an-unknown-stat-change-key-names-the-accepted-set",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  diff:",
+            "    stat_change_threshold:",
+            '      default: "0.02"',
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+        ),
+        ("defaults.diff.stat_change_threshold.default",),
+        (),
+        id="a-bad-stat-change-threshold-in-defaults",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    diff:",
+            "      stat_change_threshold: 0.02",
+        ),
+        ("diff.stat_change_threshold: expected a mapping",),
+        (),
+        id="a-non-mapping-stat-change-block",
+    ),
+    pytest.param(
+        _yaml("connections:", "  w:", "    adapter: postgres", "    diff: 0.02"),
+        ("connections.w.diff: expected a mapping, got 0.02",),
+        (),
+        id="a-non-mapping-diff-block",
+    ),
+    pytest.param(
+        _yaml("defaults:", "  diff: 0.02", "connections:", "  w:", "    adapter: postgres"),
+        ("defaults.diff: expected a mapping, got 0.02",),
+        (),
+        id="a-non-mapping-diff-block-in-defaults",
+    ),
+    pytest.param(
+        _yaml("connections:", "  w:", "    adapter: postgres", "    diff:"),
+        ("connections.w.diff: expected a mapping, got None",),
+        (),
+        id="a-null-diff-block",
+    ),
+    pytest.param(
+        _yaml("defaults:", "  diff: false", "connections:", "  w:", "    adapter: postgres"),
+        ("defaults.diff: expected a mapping",),
+        (),
+        id="a-falsy-diff-block-in-defaults",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    diff:",
+            "      stat_change_threshold: false",
+        ),
+        ("diff.stat_change_threshold: expected a mapping",),
+        (),
+        id="a-falsy-stat-change-block",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  diff:",
+            "    stat_change_threshold: false",
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+        ),
+        ("defaults.diff.stat_change_threshold: expected a mapping",),
+        (),
+        id="a-falsy-stat-change-block-in-defaults",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      statistics: false",
+        ),
+        ("statistics: expected a mapping",),
+        (),
+        id="a-falsy-statistics-block",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  profile:",
+            "    statistics: false",
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+        ),
+        ("defaults.profile.statistics: expected a mapping",),
+        (),
+        id="a-falsy-statistics-block-in-defaults",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    rules:",
+            "    - match:",
+            "        tables:",
+            "        - a.*",
+            "      profile:",
+            "        statistics: false",
+        ),
+        ("statistics: expected a mapping",),
+        (),
+        id="a-falsy-statistics-block-in-a-rule",
+    ),
+    pytest.param(
+        _yaml("connections:", "  w:", "    adapter: postgres", "    assertions: false"),
+        ("connections.w.assertions: expected a mapping",),
+        (),
+        id="a-falsy-assertions-block",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    rules:",
+            "    - match:",
+            "        tables:",
+            "        - a.*",
+            "      profile:",
+            "        read:",
+            "          tables:",
+            "            mode: sample",
+            "            fraction: 0.5",
+            "    - match:",
+            "        tables: a.b",
+            "      profile:",
+            "        read:",
+            "          tables:",
+            "            mode: sample",
+            "            fraction: 0.5",
+        ),
+        ("rules[1].match.tables: expected a list of strings",),
+        (),
+        id="a-rule-match-names-its-rule",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    rules:",
+            "    - match:",
+            "        tables:",
+            "        - a.*",
+            "      profile:",
+            "        read:",
+            "          tables:",
+            "            mode: sample",
+            "            fraction: 0.5",
+            "    - match:",
+            "        exclude: a.b",
+            "      profile:",
+            "        read:",
+            "          tables:",
+            "            mode: sample",
+            "            fraction: 0.5",
+        ),
+        ("rules[1].match.exclude: expected a list of strings",),
+        (),
+        id="a-rule-exclude-names-its-rule",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    rules:",
+            "    - profile:",
+            "        statistics:",
+            "          percentiles:",
+            "          - 0.5",
+        ),
+        ("rules[0].profile.statistics.percentiles[0]",),
+        (),
+        id="a-rule-percentile-names-its-rule",
+    ),
+    pytest.param(
+        _yaml(
+            "defaults:",
+            "  rules:",
+            "  - match:",
+            "      tables: a.b",
+            "    profile:",
+            "      read:",
+            "        tables:",
+            "          mode: sample",
+            "          fraction: 0.5",
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+        ),
+        ("defaults.rules[0].match.tables",),
+        (),
+        id="a-defaults-rule-names-the-list-it-came-from",
+    ),
+    pytest.param(
+        _yaml("connections:", "  w:", "    adapter: postgres", "    tables:", "      include: a.b"),
+        ("connections.w.tables.include: expected a list of strings",),
+        ("rules[",),
+        id="a-connection-selector-names-only-itself",
+    ),
+    pytest.param(
+        _yaml(
+            "connections:",
+            "  w:",
+            "    adapter: postgres",
+            "    profile:",
+            "      statistics:",
+            "        percentiles:",
+            "        - 0.5",
+        ),
+        ("connections.w.profile.statistics.percentiles[0]: expected an integer",),
+        ("rules[",),
+        id="a-connection-percentile-names-only-itself",
+    ),
+]
+
+
+class TestAMalformedBodyIsLocated:
     """The same malformed value must not report three ways depending on its block."""
+
+    @pytest.mark.parametrize(("body", "present", "absent"), _BAD_BODIES)
+    def test_a_malformed_body_is_refused_naming_where_it_was_written(
+        self,
+        tmp_path: Path,
+        body: str,
+        present: tuple[str, ...],
+        absent: tuple[str, ...],
+    ) -> None:
+        _write_config(tmp_path, body)
+
+        with pytest.raises(ConfigError) as exc:
+            load_project(tmp_path)
+
+        message = str(exc.value)
+        assert all(text in message for text in present)
+        assert not any(text in message for text in absent)
 
     @pytest.mark.parametrize(
         "value",
-        ['"twenty"', "true", "20.5", "[20]"],
-        ids=["string", "boolean", "float", "list"],
+        ["0", '""', "[]", "false"],
+        ids=["zero", "empty", "list", "false"],
     )
-    def test_a_bad_connection_value_names_file_connection_and_key(
+    def test_a_falsy_diff_block_is_refused_like_any_non_mapping(
         self,
         tmp_path: Path,
         value: str,
     ) -> None:
-        _write_config(
-            tmp_path,
-            f"""\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      statistics:
-        top_n_values: {value}
-""",
-        )
+        _write_config(tmp_path, f"connections:\n  w:\n    adapter: postgres\n    diff: {value}\n")
 
-        with pytest.raises(ConfigError) as exc:
+        with pytest.raises(ConfigError, match=r"connections\.w\.diff: expected a mapping"):
             load_project(tmp_path)
 
-        message = str(exc.value)
-        assert ".dbprint.yaml" in message
-        assert "connections.w." in message
-        assert "top_n_values" in message
-
-    def test_a_bad_defaults_value_names_the_defaults_block(self, tmp_path: Path) -> None:
-        """The merge happens after validation, so the message names where the value was written."""
-
+    def test_a_threshold_resolves_as_written_and_the_defaults_cascade_still_applies(
+        self,
+        tmp_path: Path,
+    ) -> None:
         _write_config(
             tmp_path,
-            """\
-defaults:
-  profile:
-    statistics:
-      top_n_values: twenty
-connections:
-  w:
-    adapter: postgres
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"defaults\.profile\.statistics\.top_n_values"):
-            load_project(tmp_path)
-
-    def test_a_non_mapping_statistics_block_is_located(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      statistics: twenty
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"statistics: expected a mapping"):
-            load_project(tmp_path)
-
-    def test_the_defaults_cascade_still_resolves(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            """\
-defaults:
-  profile:
-    statistics:
-      top_n_values: 99
-      enumeration_threshold: 10
-connections:
-  w:
-    adapter: postgres
-    profile:
-      statistics:
-        top_n_values: 5
-""",
-        )
-
-        stats = load_project(tmp_path).connections["w"].profile.statistics
-        assert stats.top_n_values == 5
-        assert stats.enumeration_threshold == 10
-
-
-class TestFreshnessThresholdIsBounded:
-    """A negative threshold is refused wherever it is written; zero is legal."""
-
-    @pytest.mark.parametrize(
-        "body",
-        [
-            """\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      freshness:
-        max_age_days: -7
-""",
-            """\
-defaults:
-  profile:
-    freshness:
-      max_age_days: -7
-connections:
-  w:
-    adapter: postgres
-""",
-            (
-                """\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - fixture.*
-      profile:
-        freshness:
-          max_age_days: -1
-"""
+            _yaml(
+                "defaults:",
+                "  profile:",
+                "    statistics:",
+                "      top_n_values: 99",
+                "      enumeration_threshold: 10",
+                "connections:",
+                "  whole:",
+                "    adapter: postgres",
+                "    diff:",
+                "      stat_change_threshold:",
+                "        default: 1",
+                "  merged:",
+                "    adapter: postgres",
+                "    profile:",
+                "      statistics:",
+                "        top_n_values: 5",
+                "      freshness:",
+                "        max_age_days: 0",
+                "    diff:",
+                "      stat_change_threshold:",
+                "        cardinality_ratio: 0.5",
+                "  empty:",
+                "    adapter: postgres",
+                "    diff: {}",
+                "  absent:",
+                "    adapter: postgres",
             ),
-        ],
-        ids=["connection", "defaults", "rule"],
-    )
-    def test_a_negative_threshold_is_refused(self, tmp_path: Path, body: str) -> None:
-        _write_config(tmp_path, body)
-
-        with pytest.raises(ConfigError, match="max_age_days"):
-            load_project(tmp_path)
-
-    def test_the_error_names_the_file_the_block_and_the_value(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            """\
-defaults:
-  profile:
-    freshness:
-      max_age_days: -7
-connections:
-  w:
-    adapter: postgres
-""",
-        )
-
-        with pytest.raises(ConfigError) as exc:
-            load_project(tmp_path)
-
-        message = str(exc.value)
-        assert ".dbprint.yaml" in message
-        assert "defaults.profile.freshness.max_age_days" in message
-        assert "-7" in message
-
-    def test_a_rule_level_error_names_the_rule(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - fixture.*
-      profile:
-        freshness:
-          max_age_days: -1
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"rules\[0\]\.profile\.freshness\.max_age_days"):
-            load_project(tmp_path)
-
-    def test_a_negative_in_defaults_is_refused_even_when_overridden(self, tmp_path: Path) -> None:
-        """The block holding the value is where it is wrong, whether or not it is read."""
-
-        _write_config(
-            tmp_path,
-            """\
-defaults:
-  profile:
-    freshness:
-      max_age_days: -7
-connections:
-  w:
-    adapter: postgres
-    profile:
-      freshness:
-        max_age_days: 7
-""",
-        )
-
-        with pytest.raises(
-            ConfigError,
-            match=r"defaults\.profile\.freshness\.max_age_days: expected an integer of at least 0",
-        ):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ['"seven"', "true", "7.5", "[7]"],
-        ids=["string", "boolean", "float", "list"],
-    )
-    def test_a_non_integer_threshold_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"""\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      freshness:
-        max_age_days: {value}
-""",
-        )
-
-        with pytest.raises(ConfigError, match="expected an integer of at least 0"):
-            load_project(tmp_path)
-
-    def test_zero_is_legal_at_every_level(self, tmp_path: Path) -> None:
-        """Zero says re-extract on every run, which the skip comparison already produces."""
-
-        _write_config(
-            tmp_path,
-            """\
-defaults:
-  profile:
-    freshness:
-      max_age_days: 0
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - fixture.*
-      profile:
-        freshness:
-          max_age_days: 0
-""",
-        )
-        conn = load_project(tmp_path).connections["w"]
-
-        assert conn.profile.freshness.max_age_days == 0
-        assert conn.settings_for("fixture.curation_event", "table").max_age_days == 0
-
-    def test_a_positive_and_an_absent_threshold_are_unchanged(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      freshness:
-        max_age_days: 30
-  x:
-    adapter: postgres
-""",
         )
         connections = load_project(tmp_path).connections
+        spec_defaults = {
+            "cardinality_ratio": 0.02,
+            "percentile_pct": 0.05,
+            "values_coverage": 0.05,
+            "default": 0.01,
+        }
 
-        assert connections["w"].profile.freshness.max_age_days == 30
-        assert connections["x"].profile.freshness.max_age_days == 7
+        assert connections["whole"].diff.stat_change_threshold["default"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
+        assert connections["merged"].diff.stat_change_threshold == {
+            **spec_defaults,
+            "cardinality_ratio": 0.5,
+        }
+        assert connections["empty"].diff.stat_change_threshold == spec_defaults
+        assert connections["absent"].diff.stat_change_threshold == spec_defaults
+        assert connections["merged"].profile.statistics.top_n_values == 5
+        assert connections["merged"].profile.statistics.enumeration_threshold == 10
+        assert connections["merged"].profile.freshness.max_age_days == 0
+        assert connections["absent"].profile.freshness.max_age_days == 7
 
 
 class TestReferenceExample:
@@ -1886,154 +2087,6 @@ connections:
             load_project(root)
 
 
-class TestRuleErrorsNameTheRule:
-    """Rule keys reuse the connection's coercion helpers, so errors must still name the rule."""
-
-    def test_rule_include_names_the_rule(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - a.*
-      profile:
-        read:
-          tables:
-            mode: sample
-            fraction: 0.5
-    - match:
-        tables: a.b
-      profile:
-        read:
-          tables:
-            mode: sample
-            fraction: 0.5
-""",
-        )
-
-        with pytest.raises(
-            ConfigError,
-            match=r"rules\[1\]\.match\.tables: expected a list of strings",
-        ):
-            load_project(root)
-
-    def test_rule_exclude_names_the_rule(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - a.*
-      profile:
-        read:
-          tables:
-            mode: sample
-            fraction: 0.5
-    - match:
-        exclude: a.b
-      profile:
-        read:
-          tables:
-            mode: sample
-            fraction: 0.5
-""",
-        )
-
-        with pytest.raises(
-            ConfigError,
-            match=r"rules\[1\]\.match\.exclude: expected a list of strings",
-        ):
-            load_project(root)
-
-    def test_rule_percentiles_name_the_rule(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - profile:
-        statistics:
-          percentiles:
-          - 0.5
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"rules\[0\]\.profile\.statistics\.percentiles\[0\]"):
-            load_project(root)
-
-    def test_a_defaults_rule_names_the_list_it_came_from(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-defaults:
-  rules:
-  - match:
-      tables: a.b
-    profile:
-      read:
-        tables:
-          mode: sample
-          fraction: 0.5
-connections:
-  w:
-    adapter: postgres
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"defaults\.rules\[0\]\.match\.tables"):
-            load_project(root)
-
-    def test_a_connection_selector_names_only_itself(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    tables:
-      include: a.b
-""",
-        )
-
-        with pytest.raises(ConfigError) as exc:
-            load_project(root)
-
-        message = str(exc.value)
-        assert "connections.w.tables.include: expected a list of strings" in message
-        assert "rules[" not in message
-
-    def test_a_connection_percentile_names_only_itself(self, tmp_path: Path) -> None:
-        root = _write_config(
-            tmp_path,
-            """\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      statistics:
-        percentiles:
-        - 0.5
-""",
-        )
-
-        with pytest.raises(ConfigError) as exc:
-            load_project(root)
-
-        message = str(exc.value)
-        assert "connections.w.profile.statistics.percentiles[0]: expected an integer" in message
-        assert "rules[" not in message
-
-
 class TestRedactTargetsAreCheckedAgainstTheirVocabularies:
     """A rule naming no target is a load error; one naming an unknown target covered nothing.
 
@@ -2330,310 +2383,6 @@ connections:
         root = _write_config(tmp_path, "connections:\n  w:\n    adapter: postgres\n")
 
         assert load_project(root).connections["w"].profile.redact == ()
-
-
-class TestStatChangeThresholdIsValidated:
-    """A malformed threshold is refused at load, not left until the renderer's `float()` fails."""
-
-    @pytest.mark.parametrize(
-        "value",
-        ['"0.02"', "true", "{a: 1}", "[0.02]"],
-        ids=["string", "boolean", "mapping", "list"],
-    )
-    def test_a_non_numeric_value_names_file_connection_and_key(
-        self,
-        tmp_path: Path,
-        value: str,
-    ) -> None:
-        _write_config(
-            tmp_path,
-            f"connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            f"      stat_change_threshold:\n        cardinality_ratio: {value}\n",
-        )
-
-        with pytest.raises(ConfigError) as exc:
-            load_project(tmp_path)
-
-        message = str(exc.value)
-        assert ".dbprint.yaml" in message
-        assert "connections.w." in message
-        assert "cardinality_ratio" in message
-
-    @pytest.mark.parametrize("value", ["-0.5", "2.0"], ids=["negative", "above one"])
-    def test_a_value_outside_the_unit_interval_is_refused(
-        self,
-        tmp_path: Path,
-        value: str,
-    ) -> None:
-        _write_config(
-            tmp_path,
-            f"connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            f"      stat_change_threshold:\n        default: {value}\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"expected a number in \[0, 1\]"):
-            load_project(tmp_path)
-
-    def test_an_unknown_key_is_named_with_the_accepted_set(self, tmp_path: Path) -> None:
-        """The rename case: a key nothing reads silently substitutes `default`."""
-
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            "      stat_change_threshold:\n        top_values_coverage: 0.05\n",
-        )
-
-        with pytest.raises(ConfigError) as exc:
-            load_project(tmp_path)
-
-        message = str(exc.value)
-
-        # Not `values_coverage`: the key merely contains it; assert the full list too.
-        assert "stat_change_threshold.top_values_coverage: unknown key" in message
-        assert "did you mean 'values_coverage'?" in message
-
-    def test_a_bad_defaults_value_names_the_defaults_block(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            'defaults:\n  diff:\n    stat_change_threshold:\n      default: "0.02"\n'
-            "connections:\n  w:\n    adapter: postgres\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"defaults\.diff\.stat_change_threshold\.default"):
-            load_project(tmp_path)
-
-    def test_a_non_mapping_block_is_located(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            "      stat_change_threshold: 0.02\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"diff\.stat_change_threshold: expected a mapping"):
-            load_project(tmp_path)
-
-    def test_a_non_mapping_diff_block_is_located(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff: 0.02\n",
-        )
-
-        with pytest.raises(ConfigError) as refused:
-            load_project(tmp_path)
-
-        assert str(refused.value).endswith("connections.w.diff: expected a mapping, got 0.02")
-
-    def test_a_non_mapping_defaults_diff_block_names_the_defaults(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            "defaults:\n  diff: 0.02\nconnections:\n  w:\n    adapter: postgres\n",
-        )
-
-        with pytest.raises(ConfigError) as refused:
-            load_project(tmp_path)
-
-        assert "defaults.diff: expected a mapping, got 0.02" in str(refused.value)
-
-    def test_a_whole_number_is_a_well_formed_fraction(self, tmp_path: Path) -> None:
-        """1 means "show every change", which is a threshold like any other."""
-
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            "      stat_change_threshold:\n        default: 1\n",
-        )
-        conn = load_project(tmp_path).connections["w"]
-
-        assert conn.diff.stat_change_threshold["default"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_a_valid_block_still_merges_over_the_spec_defaults(self, tmp_path: Path) -> None:
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            "      stat_change_threshold:\n        cardinality_ratio: 0.5\n",
-        )
-        thresholds = load_project(tmp_path).connections["w"].diff.stat_change_threshold
-
-        assert thresholds["cardinality_ratio"] == 0.5  # noqa: RUF069 - the expected value is an exact literal
-        assert thresholds["default"] == 0.01  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_an_absent_block_keeps_the_spec_defaults(self, tmp_path: Path) -> None:
-        _write_config(tmp_path, "connections:\n  w:\n    adapter: postgres\n")
-        conn = load_project(tmp_path).connections["w"]
-
-        assert conn.diff.stat_change_threshold == {
-            "cardinality_ratio": 0.02,
-            "percentile_pct": 0.05,
-            "values_coverage": 0.05,
-            "default": 0.01,
-        }
-
-
-class TestFalsyBlocksAreRefused:
-    """Falsy blocks are the same mistake as a truthy non-mapping; `None` stays the empty case."""
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_diff_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(tmp_path, f"connections:\n  w:\n    adapter: postgres\n    diff: {value}\n")
-
-        with pytest.raises(ConfigError, match=r"connections\.w\.diff: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_defaults_diff_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"defaults:\n  diff: {value}\nconnections:\n  w:\n    adapter: postgres\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"defaults\.diff: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_stat_change_threshold_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            "connections:\n  w:\n    adapter: postgres\n    diff:\n"
-            f"      stat_change_threshold: {value}\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"diff\.stat_change_threshold: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_defaults_stat_change_threshold_is_refused(
-        self,
-        tmp_path: Path,
-        value: str,
-    ) -> None:
-        _write_config(
-            tmp_path,
-            f"defaults:\n  diff:\n    stat_change_threshold: {value}\n"
-            "connections:\n  w:\n    adapter: postgres\n",
-        )
-
-        with pytest.raises(
-            ConfigError,
-            match=r"defaults\.diff\.stat_change_threshold: expected a mapping",
-        ):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_statistics_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"""\
-connections:
-  w:
-    adapter: postgres
-    profile:
-      statistics: {value}
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"statistics: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_defaults_statistics_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"""\
-defaults:
-  profile:
-    statistics: {value}
-connections:
-  w:
-    adapter: postgres
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"defaults\.profile\.statistics: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_rule_statistics_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"""\
-connections:
-  w:
-    adapter: postgres
-    rules:
-    - match:
-        tables:
-        - a.*
-      profile:
-        statistics: {value}
-""",
-        )
-
-        with pytest.raises(ConfigError, match=r"statistics: expected a mapping"):
-            load_project(tmp_path)
-
-    @pytest.mark.parametrize(
-        "value",
-        ["0", '""', "[]", "false"],
-        ids=["zero", "empty_string", "empty_list", "false"],
-    )
-    def test_a_falsy_assertions_block_is_refused(self, tmp_path: Path, value: str) -> None:
-        _write_config(
-            tmp_path,
-            f"connections:\n  w:\n    adapter: postgres\n    assertions: {value}\n",
-        )
-
-        with pytest.raises(ConfigError, match=r"connections\.w\.assertions: expected a mapping"):
-            load_project(tmp_path)
-
-    def test_an_empty_mapping_diff_loads_clean(self, tmp_path: Path) -> None:
-        """`diff: {}` means the same as an absent block."""
-
-        _write_config(tmp_path, "connections:\n  w:\n    adapter: postgres\n    diff: {}\n")
-        diff = load_project(tmp_path).connections["w"].diff
-
-        assert diff.stat_change_threshold == {
-            "cardinality_ratio": 0.02,
-            "percentile_pct": 0.05,
-            "values_coverage": 0.05,
-            "default": 0.01,
-        }
-
-    def test_a_null_diff_is_refused(self, tmp_path: Path) -> None:
-        _write_config(tmp_path, "connections:\n  w:\n    adapter: postgres\n    diff:\n")
-
-        with pytest.raises(
-            ConfigError,
-            match=r"connections\.w\.diff: expected a mapping, got None",
-        ):
-            load_project(tmp_path)
 
 
 class TestFeatureObjects:

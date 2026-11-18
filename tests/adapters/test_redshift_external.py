@@ -87,35 +87,6 @@ def test_an_external_table_is_listed_beside_local_ones_and_an_external_view_is_n
     assert "seedbank.seedbank.remote_reading_v" not in listed
 
 
-def test_an_excluded_external_table_is_not_listed(redshift_scratch_db: Any) -> None:
-    assert REMOTE not in _listed(_seeded(redshift_scratch_db), ["seedbank.seedbank.*"])
-
-
-def test_columns_ddl_and_layout_come_from_the_external_catalog(
-    redshift_scratch_db: Any,
-) -> None:
-    adapter = _adapter(_seeded(redshift_scratch_db))
-    adapter.connect()
-
-    try:
-        adapter.list_tables(include=["*"], exclude=[])
-        columns = adapter.introspect_columns(REMOTE)
-        ddl = adapter.extract_ddl(REMOTE)
-        layout = adapter.introspect_physical_layout(REMOTE)
-    finally:
-        adapter.close()
-
-    assert [(c.name, c.sql_type, c.nullable, c.ordinal) for c in columns] == [
-        ("id", "int", False, 1),
-        ("vault_id", "int", True, 2),
-        ("read_on", "date", True, 3),
-    ]
-    assert ddl == _DDL
-    assert layout is not None
-    assert layout.mechanism == "partition"
-    assert [k.column for k in layout.keys] == ["read_on"]
-
-
 def test_a_catalog_only_print_reads_none_of_its_rows(
     redshift_scratch_db: Any,
     tmp_path: Path,

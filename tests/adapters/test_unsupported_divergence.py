@@ -12,12 +12,9 @@ import pytest
 import yaml
 
 from dbprint.adapters import Adapter, AdapterType, PostgresAdapter
-from dbprint.adapters.postgres.stats import _UNSUPPORTED_TYPES as POSTGRES_UNSUPPORTED
-from dbprint.adapters.snowflake.stats import _UNSUPPORTED_TYPES as SNOWFLAKE_UNSUPPORTED
 from dbprint.config import TablesConfig
 from dbprint.config.project import StatisticsConfig
 from dbprint.engine import Engine
-from dbprint.spec.classification import _UNSUPPORTED_TYPES as SPEC_UNSUPPORTED
 from dbprint.spec.classification import classify
 from tests._engine_run import conformance_errors
 from tests._prints import connection_config
@@ -47,34 +44,9 @@ VENDOR_ONLY: dict[str, frozenset[str]] = {
     ),
 }
 
-_ADAPTER_UNSUPPORTED = {
-    "snowflake": SNOWFLAKE_UNSUPPORTED,
-    "postgres": POSTGRES_UNSUPPORTED,
-}
-
 
 class TestTheDivergenceIsReal:
     """Pure: the lists themselves, with no database in the way."""
-
-    @pytest.mark.parametrize("vendor", ["snowflake", "postgres"])
-    def test_the_adapter_knows_types_the_format_does_not(self, vendor: str) -> None:
-        """The precondition: every named type is the adapter's to decline and not the format's."""
-
-        assert VENDOR_ONLY[vendor] <= frozenset(_ADAPTER_UNSUPPORTED[vendor])
-        assert not VENDOR_ONLY[vendor] & frozenset(SPEC_UNSUPPORTED)
-
-    @pytest.mark.parametrize("vendor", ["snowflake", "postgres"])
-    def test_a_measured_cardinality_would_misclassify_every_one_of_them(
-        self,
-        vendor: str,
-    ) -> None:
-        """The counterfactual: what the engine would do if it read Phase A's count."""
-
-        misclassified = {
-            sql_type: classify(sql_type, 1000, False, 50) for sql_type in VENDOR_ONLY[vendor]
-        }
-
-        assert all(v != "unsupported" for v in misclassified.values()), misclassified
 
     @pytest.mark.parametrize("vendor", ["snowflake", "postgres"])
     def test_withholding_the_cardinality_classifies_them_unsupported(self, vendor: str) -> None:

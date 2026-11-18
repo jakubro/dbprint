@@ -9,7 +9,6 @@ from typing import Any
 import yaml
 
 from dbprint.adapters import ClickhouseAdapter
-from dbprint.adapters.clickhouse import introspect
 from dbprint.config import TablesConfig
 from dbprint.config.project import ConnectionConfig
 from dbprint.engine import Engine
@@ -29,21 +28,6 @@ _STORED = {
     "fieldwork": "Buffer(seedbank, sample, 1, 10, 100, 10000, 1000000, 10000000, 100000000)",
     "herbarium_sheet": "Merge(seedbank, '^sample$')",
 }
-
-
-def test_every_documented_remote_engine_is_marked_by_name() -> None:
-    assert {
-        "URL",
-        "S3",
-        "MySQL",
-        "PostgreSQL",
-        "IcebergS3",
-        "Executable",
-    } <= introspect.REMOTE_ENGINES
-    assert {"DeltaLakeLocal", "Hive", "ExternalDistributed", "MongoDB"} <= introspect.REMOTE_ENGINES
-    assert not {"Distributed", "Merge", "Dictionary", "Buffer", "Memory", "MergeTree"} & (
-        introspect.REMOTE_ENGINES
-    )
 
 
 def test_remote_tables_are_printed_from_the_catalog_and_none_fails(

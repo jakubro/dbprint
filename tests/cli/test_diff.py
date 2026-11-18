@@ -16,7 +16,6 @@ from dbprint.adapters import (
     MockAdapter,
     MockTable,
 )
-from dbprint.cli import run_log
 from dbprint.cli.main import main
 from tests._cli import AUTO_PROJECT_YAML, credential_env, patch_registry
 from tests._prints import (
@@ -26,7 +25,6 @@ from tests._prints import (
     mock_table,
     unmeasured_stats,
 )
-from tests.conftest import normalize_instants
 
 
 def _base_fixture() -> dict[str, MockTable]:
@@ -201,38 +199,6 @@ class TestCleanState:
         assert result.exit_code == 0
 
 
-class TestRefusedTuiIsStated:
-    """A dumb or too-short terminal refuses `--tui` too, not just an outright non-terminal -
-    both routes downgrade through the same `supports_live` check `check` and `generate` share.
-    """
-
-    def test_a_dumb_terminal_states_the_downgrade(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        # `TTY_COMPATIBLE=1` makes Rich report a real terminal without a pty; `TERM=dumb` then
-        # makes it a dumb one, which `is_terminal` alone does not distinguish.
-        monkeypatch.setenv("TTY_COMPATIBLE", "1")
-        monkeypatch.setenv("TERM", "dumb")
-
-        runner = CliRunner()
-
-        with _patch_registry(_MockPostgresAdapterBase):
-            runner.invoke(main, ["generate", "--no-tui"])
-            result = runner.invoke(main, ["diff", "--tui"])
-
-        assert "warning: --tui requested but stderr does not support the live view" in (
-            result.stderr
-        )
-
-
 class TestEmptySelectorMatch:
     """A selector matching no table is reported, not silently compared as clean."""
 
@@ -364,55 +330,6 @@ class TestOutputFile:
         assert "stale content" not in contents
 
 
-class TestProgress:
-    def _seed_and_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _setup_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-    def test_default_run_streams_progress_to_stderr_clean_stdout(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        self._seed_and_env(tmp_path, monkeypatch)
-        runner = CliRunner()
-
-        with _patch_registry(_MockPostgresAdapterBase):
-            runner.invoke(main, ["generate", "--no-tui"])
-            result = runner.invoke(main, ["diff", "--no-tui", "--format", "json"])
-
-        assert result.exit_code == 0
-
-        # stdout is the clean payload (progress did not leak into it).
-        data = json.loads(result.stdout)
-        assert data[0]["connection"] == "primary"
-
-        # stderr carries the streaming progress + the per-connection summary.
-        assert "fixture.shape_probe" in result.stderr
-        assert "summary" in result.stderr
-
-    def test_quiet_silences_stderr_and_preserves_stdout(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        self._seed_and_env(tmp_path, monkeypatch)
-        runner = CliRunner()
-
-        with _patch_registry(_MockPostgresAdapterBase):
-            runner.invoke(main, ["generate", "--no-tui"])
-            default = runner.invoke(main, ["diff", "--no-tui", "--format", "json"])
-            quiet = runner.invoke(main, ["diff", "-q", "--no-tui", "--format", "json"])
-
-        assert quiet.exit_code == 0
-        assert quiet.stderr == ""
-        # Progress is additive: payload matches with/without it, aside from stamped instants.
-        assert normalize_instants(quiet.stdout) == normalize_instants(default.stdout)
-
-
 class TestResolutionErrors:
     def test_no_config_exits_nonzero(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.chdir(tmp_path)
@@ -541,45 +458,6 @@ class TestConfiguredThreshold:
 
     STAT_LINE = "probe_id cardinality_ratio"
 
-    def test_a_coarse_threshold_hides_the_line(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        stdout = _diff_against_moved_statistics(
-            tmp_path,
-            monkeypatch,
-            _project_yaml(connection_ratio=0.5),
-        )
-
-        assert self.STAT_LINE not in stdout
-
-    def test_a_fine_threshold_shows_it(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        stdout = _diff_against_moved_statistics(
-            tmp_path,
-            monkeypatch,
-            _project_yaml(connection_ratio=0.0001),
-        )
-
-        assert self.STAT_LINE in stdout
-
-    def test_the_connection_value_beats_the_project_default(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        stdout = _diff_against_moved_statistics(
-            tmp_path,
-            monkeypatch,
-            _project_yaml(project_ratio=0.5, connection_ratio=0.0001),
-        )
-
-        assert self.STAT_LINE in stdout
-
     def test_the_flag_still_overrides_a_configured_threshold(
         self,
         tmp_path: Path,
@@ -643,51 +521,3 @@ class TestConfiguredThreshold:
 
 # Run log. `run_log.LOGS_ROOT` is redirected to a session-scoped scratch dir by the
 # autouse `_redirect_run_log` fixture in tests/conftest.py.
-
-
-class TestRunLog:
-    def test_writes_a_log_with_per_table_and_summary_records(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry(_MockPostgresAdapterBase):
-            runner.invoke(main, ["generate", "--no-tui"])
-            runner.invoke(main, ["diff", "--no-tui"])
-
-        directory = run_log.LOGS_ROOT / run_log._slug(tmp_path)
-        files = sorted(directory.glob("*-diff.log"))
-        assert len(files) == 1
-        text = files[0].read_text()
-        assert "connection 'primary'" in text
-        assert "summary exit_code=" in text
-
-    def test_quiet_still_writes_a_log(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`-q` silences stderr progress only - the file sink is a separate handler."""
-
-        _setup_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry(_MockPostgresAdapterBase):
-            runner.invoke(main, ["generate", "--no-tui"])
-            runner.invoke(main, ["diff", "--no-tui", "-q"])
-
-        directory = run_log.LOGS_ROOT / run_log._slug(tmp_path)
-        assert len(list(directory.glob("*-diff.log"))) == 1

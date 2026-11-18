@@ -226,10 +226,6 @@ def test_without_a_ctrl_c_a_statement_timeout_is_a_timed_out_failure(session: Co
     assert raised.value.timed_out
 
 
-def test_without_a_ctrl_c_a_statement_returns_its_rows(session: Connection) -> None:
-    assert exec_query(session.cursor, "SELECT 1").fetchall() == [(1,)]
-
-
 class _InterruptedOnStart(threading.Thread):
     def start(self) -> None:
         super().start()

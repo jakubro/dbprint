@@ -9,56 +9,36 @@ import pytest
 from dbprint.config import expand, match, selectors
 
 
-class TestMatch:
-    def test_simple_match_in_scope(self) -> None:
-        assert match("garden.seedbank.accession", ["garden.seedbank.accession"], []) is True
-
-    def test_simple_non_match(self) -> None:
-        assert (
-            match("garden.seedbank.accession", ["garden.seedbank.germination_trial"], []) is False
-        )
-
-    def test_wildcard_matches_within_namespace(self) -> None:
-        assert match("garden.seedbank.accession", ["garden.seedbank.*"], []) is True
-
-    def test_wildcard_crosses_dots(self) -> None:
+@pytest.mark.parametrize(
+    ("fqn", "include", "exclude", "matches"),
+    [
+        ("garden.seedbank.accession", ["garden.seedbank.accession"], [], True),
+        ("garden.seedbank.accession", ["garden.seedbank.germination_trial"], [], False),
+        ("garden.seedbank.accession", ["garden.seedbank.*"], [], True),
         # fnmatch * is greedy and crosses dot separators.
-        assert match("garden.seedbank.accession", ["garden.*"], []) is True
-
-    def test_question_mark_single_character(self) -> None:
-        assert match("a.b.c", ["a.?.c"], []) is True
-        assert match("a.bb.c", ["a.?.c"], []) is False
-
-    def test_empty_include_excludes_everything(self) -> None:
-        assert match("a.b.c", [], []) is False
-
-    def test_exclude_overrides_include(self) -> None:
-        assert match("a.b.c", ["a.*"], ["a.b.c"]) is False
-
-    def test_exclude_pattern_wildcard(self) -> None:
-        assert match("garden.seedbank.storage_reading", ["garden.*"], ["*.storage_*"]) is False
-
-    def test_an_unfolded_fqn_still_does_not_match(self) -> None:
+        ("garden.seedbank.accession", ["garden.*"], [], True),
+        ("a.b.c", ["a.?.c"], [], True),
+        ("a.bb.c", ["a.?.c"], [], False),
+        ("a.b.c", [], [], False),
+        ("a.b.c", ["a.*"], ["a.b.c"], False),
+        ("garden.seedbank.storage_reading", ["garden.*"], ["*.storage_*"], False),
         # Only the pattern is folded; an adapter owes a lowercased FQN (ARCHITECTURE 6).
-        assert match("Garden.Seedbank.Accession", ["garden.seedbank.*"], []) is False
-
-    def test_an_uppercase_include_matches(self) -> None:
-        assert match("garden.seedbank.accession", ["GARDEN.SEEDBANK.ACCESSION"], []) is True
-
-    def test_a_mixed_case_include_matches(self) -> None:
-        assert match("garden.seedbank.accession", ["Garden.Seedbank.Accession"], []) is True
-
-    def test_an_uppercase_glob_matches(self) -> None:
-        assert match("garden.seedbank.accession", ["GARDEN.*"], []) is True
-
-    def test_an_uppercase_exclude_excludes(self) -> None:
-        assert match("garden.seedbank.accession", ["*"], ["GARDEN.SEEDBANK.ACCESSION"]) is False
-
-    def test_an_uppercase_glob_exclude_excludes(self) -> None:
-        assert match("garden.seedbank.storage_reading", ["*"], ["*.STORAGE_*"]) is False
-
-    def test_an_uppercase_character_class_matches(self) -> None:
-        assert match("a.b.c", ["a.[A-Z].c"], []) is True
+        ("Garden.Seedbank.Accession", ["garden.seedbank.*"], [], False),
+        ("garden.seedbank.accession", ["GARDEN.SEEDBANK.ACCESSION"], [], True),
+        ("garden.seedbank.accession", ["Garden.Seedbank.Accession"], [], True),
+        ("garden.seedbank.accession", ["GARDEN.*"], [], True),
+        ("garden.seedbank.accession", ["*"], ["GARDEN.SEEDBANK.ACCESSION"], False),
+        ("garden.seedbank.storage_reading", ["*"], ["*.STORAGE_*"], False),
+        ("a.b.c", ["a.[A-Z].c"], [], True),
+    ],
+)
+def test_a_name_matches_by_fnmatch_with_the_pattern_folded_and_exclude_winning(
+    fqn: str,
+    include: list[str],
+    exclude: list[str],
+    matches: bool,
+) -> None:
+    assert match(fqn, include, exclude) is matches
 
 
 class TestExpand:

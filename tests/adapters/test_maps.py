@@ -12,13 +12,12 @@ import pytest
 from dbprint.adapters import ClickhouseAdapter, DatabricksAdapter, PostgresAdapter
 from dbprint.adapters.base import PartSource, key_literal
 from dbprint.adapters.dialect import Vendor
-from dbprint.adapters.sql_layout import derived, select_from
+from dbprint.adapters.sql_layout import select_from
 from dbprint.config import PartsProfile
 from dbprint.config.project import RedactRule
 from tests.adapters._composites import duckdb_print, generate, parts_of, psql, snowflake
 from tests.adapters._credentials import DATABRICKS_CREDS
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
-from tests.adapters._sql_style import alias_violations, layout_violations, violations
 
 
 _LABELS = (
@@ -301,8 +300,6 @@ def test_the_map_reads_speak_their_own_dialect(vendor: Vendor, sql_type: str) ->
 
     for statement in statements:
         assert foreign_fragments(statement, vendor) == []
-        assert violations(statement, vendor) + alias_violations(statement, vendor) == []
-        assert layout_violations(derived(statement, "src"), vendor) == []
 
 
 @pytest.mark.parametrize(

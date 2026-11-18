@@ -104,187 +104,93 @@ def _states(prints: Path) -> dict[str, TableState] | None:
     return CommittedPrint.load(prints).baseline_states()
 
 
-class TestColumnHydration:
-    def test_columns_populated_from_statistics(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        state = states["public.curator"]
-        assert state.columns is not None
-        assert set(state.columns) == {"id", "email"}
-
-    def test_sql_type_carried_through(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        cols = states["public.curator"].columns
-        assert cols is not None
-        assert cols["id"].sql_type == "uuid"
-        assert cols["email"].sql_type == "varchar"
-
-    def test_nullable_carried_through(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        cols = states["public.curator"].columns
-        assert cols is not None
-        assert cols["id"].nullable is False
-        assert cols["email"].nullable is True
-
-    def test_default_stays_none_v1_boundary(self, tmp_path: Path) -> None:
-        """statistics.yaml carries no `default` field (see `diff.ColumnState.default_known`)."""
-
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        cols = states["public.curator"].columns
-        assert cols is not None
-        assert cols["id"].default is None
-        assert cols["email"].default is None
-
-    def test_missing_statistics_yaml_leaves_columns_none(self, tmp_path: Path) -> None:
-        states = _states(_print_without_statistics(tmp_path))
-
-        assert states is not None
-        assert states["public.curator"].columns is None
-
-    def test_corrupt_statistics_yaml_leaves_columns_none(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        (prints / "public" / "curator" / "statistics.yaml").write_text("{ not: valid")
-
-        states = _states(prints)
-
-        assert states is not None
-        assert states["public.curator"].columns is None
+def _declare(prints: Path, **blocks: object) -> None:
+    path = prints / "public" / "curator" / "statistics.yaml"
+    data = yaml.safe_load(path.read_text())
+    data.update(blocks)
+    path.write_text(yaml.safe_dump(data))
 
 
-class TestRowCountHydration:
-    def test_row_count_and_method_carried_through(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        state = states["public.curator"]
-        assert state.row_count == 3
-        assert state.row_count_method == "exact"
-
-    def test_missing_statistics_yaml_leaves_row_count_none(self, tmp_path: Path) -> None:
-        states = _states(_print_without_statistics(tmp_path))
-
-        assert states is not None
-        assert states["public.curator"].row_count is None
-        assert states["public.curator"].row_count_method is None
-
-    def test_malformed_columns_field_still_hydrates_row_count(self, tmp_path: Path) -> None:
-        """A malformed `columns` map shouldn't hide a valid top-level row_count."""
-
-        prints = _seed_print(tmp_path)
-        stats_path = prints / "public" / "curator" / "statistics.yaml"
-        data = yaml.safe_load(stats_path.read_text())
-        data["columns"] = "not-a-mapping"
-        stats_path.write_text(yaml.safe_dump(data))
-
-        states = _states(prints)
-
-        assert states is not None
-        assert states["public.curator"].row_count == 3
-        assert states["public.curator"].columns is None
-
-
-class TestScopedHydration:
-    def test_no_scope_block_hydrates_false(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        assert states["public.curator"].scoped is False
-
-    def test_a_scope_block_hydrates_true(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        stats_path = prints / "public" / "curator" / "statistics.yaml"
-        data = yaml.safe_load(stats_path.read_text())
-        data["scope"] = {"rows_scanned": 1, "sample": 0.5}
-        stats_path.write_text(yaml.safe_dump(data))
-
-        states = _states(prints)
-
-        assert states is not None
-        assert states["public.curator"].scoped is True
-
-    def test_missing_statistics_yaml_leaves_scoped_false(self, tmp_path: Path) -> None:
-        """A baseline predating `scope` reads as unscoped, not as a stop-comparing signal."""
-
-        states = _states(_print_without_statistics(tmp_path))
-
-        assert states is not None
-        assert states["public.curator"].scoped is False
-
-
-class TestGrainAndPhysicalLayoutHydration:
-    def test_missing_grain_hydrates_none(self, tmp_path: Path) -> None:
-        """A baseline predating `grain` carries none - not an empty `keys` list."""
-
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
-
-        assert states is not None
-        assert states["public.curator"].grain is None
-
-    def test_a_grain_block_hydrates_its_keys(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        stats_path = prints / "public" / "curator" / "statistics.yaml"
-        data = yaml.safe_load(stats_path.read_text())
-        data["grain"] = {
+def test_a_print_hydrates_its_whole_state(tmp_path: Path) -> None:
+    prints = _seed_print(tmp_path)
+    _declare(
+        prints,
+        scope={"rows_scanned": 1, "sample": 0.5},
+        grain={
             "keys": [{"columns": ["id"], "detection": "declared"}],
             "search": {"exhausted": True},
-        }
-        stats_path.write_text(yaml.safe_dump(data))
+        },
+        physical_layout={"mechanism": "cluster", "keys": [{"expression": "id"}]},
+    )
+    states = _states(prints)
 
-        states = _states(prints)
+    assert states is not None
+    state = states["public.curator"]
 
-        assert states is not None
-        grain = states["public.curator"].grain
-        assert grain is not None
-        assert grain.keys == (GrainKeyState(columns=("id",), detection="declared"),)
-        assert grain.search_exhausted is True
+    assert state.columns is not None
+    assert {n: (c.sql_type, c.nullable, c.default) for n, c in state.columns.items()} == {
+        "id": ("uuid", False, None),
+        "email": ("varchar", True, None),
+    }
+    assert (state.row_count, state.row_count_method, state.scoped) == (3, "exact", True)
+    assert state.grain is not None
+    assert state.grain.keys == (GrainKeyState(columns=("id",), detection="declared"),)
+    assert state.grain.search_exhausted is True
+    assert state.physical_layout == PhysicalLayoutState(
+        mechanism="cluster",
+        keys=(PhysicalLayoutKeyState(expression="id", column=None),),
+    )
 
-    def test_missing_physical_layout_hydrates_the_unclustered_sentinel(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Absence means "not clustered" per SPEC 2.2.11, never a comparison-suppressing None."""
 
-        prints = _seed_print(tmp_path)
-        states = _states(prints)
+def _corrupt(prints: Path) -> None:
+    (prints / "public" / "curator" / "statistics.yaml").write_text("{ not: valid")
 
-        assert states is not None
-        assert states["public.curator"].physical_layout == PhysicalLayoutState(
-            mechanism="",
-            keys=(),
-        )
 
-    def test_a_physical_layout_block_hydrates_its_keys(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        stats_path = prints / "public" / "curator" / "statistics.yaml"
-        data = yaml.safe_load(stats_path.read_text())
-        data["physical_layout"] = {
-            "mechanism": "cluster",
-            "keys": [{"expression": "id"}],
-        }
-        stats_path.write_text(yaml.safe_dump(data))
+def _columns_not_a_mapping(prints: Path) -> None:
+    _declare(prints, columns="not-a-mapping")
 
-        states = _states(prints)
 
-        assert states is not None
-        layout = states["public.curator"].physical_layout
-        assert layout == PhysicalLayoutState(
-            mechanism="cluster",
-            keys=(PhysicalLayoutKeyState(expression="id", column=None),),
-        )
+@pytest.mark.parametrize(
+    ("prepare", "expected"),
+    [
+        pytest.param(
+            lambda prints: None,
+            {
+                "row_count": 3,
+                "scoped": False,
+                "grain": None,
+                "physical_layout": PhysicalLayoutState(mechanism="", keys=()),
+            },
+            id="a baseline predating scope and grain reads unscoped, grainless and unclustered",
+        ),
+        pytest.param(
+            lambda prints: (prints / "public" / "curator" / "statistics.yaml").unlink(),
+            {"columns": None, "row_count": None, "row_count_method": None, "scoped": False},
+            id="a missing statistics file leaves columns and counts unknown",
+        ),
+        pytest.param(
+            _corrupt,
+            {"columns": None},
+            id="a corrupt statistics file leaves columns unknown",
+        ),
+        pytest.param(
+            _columns_not_a_mapping,
+            {"columns": None, "row_count": 3},
+            id="a malformed columns map does not hide a valid row count",
+        ),
+    ],
+)
+def test_what_a_baseline_cannot_state_hydrates_as_unknown(
+    tmp_path: Path,
+    prepare: Callable[[Path], object],
+    expected: dict[str, object],
+) -> None:
+    prints = _seed_print(tmp_path)
+    prepare(prints)
+    states = _states(prints)
+
+    assert states is not None
+    assert {name: getattr(states["public.curator"], name) for name in expected} == expected
 
 
 class TestWrongShapeArtifacts:
@@ -302,25 +208,16 @@ class TestWrongShapeArtifacts:
         assert states["public.curator"].columns is None
         assert states["public.curator"].statistics is None
 
-    def test_relationships_holding_a_scalar_leaves_relationships_none(
+    def test_relationships_holding_a_scalar_leaves_relationships_and_incoming_edges_empty(
         self,
         tmp_path: Path,
     ) -> None:
         prints = _seed_print(tmp_path)
         (prints / "public" / "curator" / "relationships.yaml").write_text("just a string\n")
-
         states = _states(prints)
 
         assert states is not None
         assert states["public.curator"].relationships is None
-
-    def test_relationships_holding_a_scalar_yields_no_incoming_edges(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        prints = _seed_print(tmp_path)
-        (prints / "public" / "curator" / "relationships.yaml").write_text("just a string\n")
-
         assert CommittedPrint.load(prints).tables["public.curator"].referenced_by == ()
 
     def test_an_ignored_artifact_is_named(
@@ -338,19 +235,22 @@ class TestWrongShapeArtifacts:
         assert str(stats) in caplog.text
         assert "list" in caplog.text
 
-    def test_manifest_holding_a_sequence_is_no_baseline(self, tmp_path: Path) -> None:
-        prints = _seed_print(tmp_path)
-        (prints / "manifest.yaml").write_text("- one\n- two\n")
-
-        assert read_manifest(prints).state == "malformed"
-
-    def test_manifest_whose_tables_is_a_sequence_is_no_baseline(self, tmp_path: Path) -> None:
-        """Every walker below iterates `tables` as a map, so a list there is unusable."""
-
-        prints = _seed_print(tmp_path)
-        (prints / "manifest.yaml").write_text(
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "- one\n- two\n",
             yaml.safe_dump({"format_version": 1, "tables": ["public.curator"]}),
-        )
+            "format_version: 1\ntables:\n",
+        ],
+        ids=["a sequence", "a tables list", "a tables key with no value"],
+    )
+    def test_a_manifest_no_walker_can_iterate_is_no_baseline(
+        self,
+        tmp_path: Path,
+        body: str,
+    ) -> None:
+        prints = _seed_print(tmp_path)
+        (prints / "manifest.yaml").write_text(body)
 
         assert read_manifest(prints).state == "malformed"
 
@@ -387,14 +287,6 @@ class TestWrongShapeArtifacts:
         assert states is not None
         assert set(states) == {"public.curator"}
         assert states["public.curator"].columns is not None
-
-    def test_a_tables_key_written_with_no_value_is_no_baseline(self, tmp_path: Path) -> None:
-        """`dict.get` cannot tell an empty key from an absent one; a reader can."""
-
-        prints = _seed_print(tmp_path)
-        (prints / "manifest.yaml").write_text("format_version: 1\ntables:\n")
-
-        assert read_manifest(prints).state == "malformed"
 
     def test_an_empty_artifact_is_absent_without_comment(
         self,

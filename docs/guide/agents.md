@@ -115,7 +115,7 @@ The full URI scheme, every tool signature, and the multi-connection rules are in
 
 ### Resources — two shapes
 
-Most artifacts are per-connection, at `dbprint://<connection>/...`, so a client that reads resources rather than tools gets the raw YAML. Two resources are the exception: the format specification and the assertion grammar live at `dbprint:///reference/spec` and `dbprint:///reference/assertions` — an empty-authority URI carrying no connection at all, listed once for the whole server rather than once per connection, since neither document is connection-specific.
+Most artifacts are per-connection, at `dbprint://<connection>/...`, so a client that reads resources rather than tools gets the raw YAML. Two resources are the exception: the format specification and the assertion grammar live at `dbprint:///reference/spec` and `dbprint:///reference/assertions` — an empty-authority URI carrying no connection at all, listed once for the whole server rather than once per connection, since neither document is connection-specific. A resource too long for one page ends every page but the last with a `next_page` line, in the file's own comment syntax, naming the next page's URI; the [MCP server specification](../MCP.md#34-reading) gives the paging rule.
 
 ### Connections, when there is more than one
 

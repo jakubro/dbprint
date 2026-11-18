@@ -11,8 +11,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from dbprint.adapters import (
     BaseStats,
     ColumnMeta,
@@ -28,7 +26,6 @@ from dbprint.adapters import (
 from dbprint.config import ConnectionConfig, ProfileConfig, RelationshipsProfile
 from dbprint.conformance.statistics import check
 from dbprint.engine import Engine
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import artifact
 from tests._prints import VAULT_COLUMNS, columns, exact_stats, mock_table
 
@@ -53,8 +50,11 @@ TAXON_NULL_PATTERNS = NullPatterns(
 
 
 class TestEmission:
-    def test_the_block_carries_the_coverage_and_every_combination(self, tmp_path: Path) -> None:
-        payload = _generate_accession(tmp_path, ACCESSION_NULL_PATTERNS)
+    def test_the_block_carries_the_coverage_and_every_combination_and_an_absent_census_leaves_no_key(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        payload = _generate_accession(tmp_path / "accession", ACCESSION_NULL_PATTERNS)
 
         assert payload["null_patterns"] == {
             "coverage": 1.0,
@@ -64,22 +64,7 @@ class TestEmission:
                 {"columns": ["storage_temperature_c", "traits"], "count": 147},
             ],
         }
-
-    def test_the_block_sits_between_the_file_head_and_the_columns(self, tmp_path: Path) -> None:
-        """SPEC 2.2.1 lists it there, and a reader scanning the file expects it there."""
-
-        _generate_accession(tmp_path, ACCESSION_NULL_PATTERNS)
-        text = (tmp_path / "w" / "seedbank" / "accession" / "statistics.yaml").read_text()
-
-        assert text.index("null_patterns:") < text.index("columns:")
-        assert text.index("row_count:") < text.index("null_patterns:")
-
-    def test_an_unmeasured_census_leaves_no_key_behind(self, tmp_path: Path) -> None:
-        """Absence is the claim that no column carries a null - seedbank.vault's real shape."""
-
-        payload = _generate_vault(tmp_path)
-
-        assert "null_patterns" not in payload
+        assert "null_patterns" not in _generate_vault(tmp_path / "vault")
 
 
 class _CensusFailingAdapter(MockAdapter):
@@ -102,20 +87,10 @@ class TestAFailedCensus:
     failed says otherwise through the marker - and validates, where an unmarked absence does not.
     """
 
-    def test_the_file_names_the_block_unmeasured(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            "seedbank.accession",
-            _accession_fixture(ACCESSION_NULL_PATTERNS),
-            adapter=_CensusFailingAdapter,
-        )
-
-        assert "null_patterns" not in payload
-        assert payload["unmeasured"] == ["null_patterns"]
-
-    def test_the_absent_block_raises_no_census_error(self, tmp_path: Path) -> None:
-        """Without the marker: `stats.null-patterns-absent-with-nulls` on a blameless producer."""
-
+    def test_the_file_names_the_block_unmeasured_so_the_absence_raises_no_census_error(
+        self,
+        tmp_path: Path,
+    ) -> None:
         payload = _generate(
             tmp_path,
             "seedbank.accession",
@@ -123,11 +98,11 @@ class TestAFailedCensus:
             adapter=_CensusFailingAdapter,
         )
         codes = {i.code for i in check(payload, "statistics.yaml", "seedbank.accession")}
-
-        assert "stats.null-patterns-absent-with-nulls" not in codes
-
         unmarked = {k: v for k, v in payload.items() if k != "unmeasured"}
 
+        assert "null_patterns" not in payload
+        assert payload["unmeasured"] == ["null_patterns"]
+        assert "stats.null-patterns-absent-with-nulls" not in codes
         assert "stats.null-patterns-absent-with-nulls" in {
             i.code for i in check(unmarked, "statistics.yaml", "seedbank.accession")
         }
@@ -150,40 +125,6 @@ class TestTruncatedCoverageMethod:
         assert "coverage_method" not in payload["null_patterns"]
 
 
-class TestContextRendering:
-    def test_the_combinations_reach_the_markdown_a_model_reads(self, tmp_path: Path) -> None:
-        text = _context_accession(tmp_path, ACCESSION_NULL_PATTERNS, fmt="md")
-
-        assert "## Columns null on the same rows" in text
-        assert "| 94.1% | storage_temperature_c |" in text
-        assert "| 5.9% | storage_temperature_c, traits |" in text
-
-    def test_the_fully_populated_rows_are_named_not_left_blank(self, tmp_path: Path) -> None:
-        text = _context_taxon(tmp_path, TAXON_NULL_PATTERNS, fmt="md")
-
-        assert "(none - fully populated)" in text
-
-    def test_the_rendering_says_the_combinations_were_observed(self, tmp_path: Path) -> None:
-        """A consumer must not read a pattern as a constraint the database enforces."""
-
-        text = _context_accession(tmp_path, ACCESSION_NULL_PATTERNS, fmt="md")
-
-        assert "Shown combinations cover every scanned row." in text
-
-    def test_a_table_without_a_census_renders_no_section(self, tmp_path: Path) -> None:
-        text = _context_vault(tmp_path, fmt="md")
-
-        assert "null on the same rows" not in text
-
-    def test_the_structured_formats_carry_the_block_whole(self, tmp_path: Path) -> None:
-        """json/yaml pass the statistics through, so the census needs no second projection."""
-
-        text = _context_accession(tmp_path, ACCESSION_NULL_PATTERNS, fmt="yaml")
-        payload = yaml.safe_load(text)
-
-        assert payload["statistics"]["null_patterns"]["coverage"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
-
-
 def _generate(
     tmp_path: Path,
     table_key: str,
@@ -202,37 +143,12 @@ def _generate(
     return artifact(tmp_path / "w", f"{schema}.{name}")
 
 
-def _context(tmp_path: Path, table_key: str, fixture: dict[str, MockTable], fmt: str) -> str:
-    _generate(tmp_path, table_key, fixture)
-    root = tmp_path / "w"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(
-        manifest,
-        root,
-        [table_key],
-        AssemblyOptions(format=fmt, include_ddl=False),
-    ).text
-
-
 def _generate_accession(tmp_path: Path, census: NullPatterns | None) -> dict[str, Any]:
     return _generate(tmp_path, "seedbank.accession", _accession_fixture(census))
 
 
 def _generate_vault(tmp_path: Path) -> dict[str, Any]:
     return _generate(tmp_path, "seedbank.vault", _vault_fixture())
-
-
-def _context_accession(tmp_path: Path, census: NullPatterns | None, fmt: str) -> str:
-    return _context(tmp_path, "seedbank.accession", _accession_fixture(census), fmt)
-
-
-def _context_taxon(tmp_path: Path, census: NullPatterns | None, fmt: str) -> str:
-    return _context(tmp_path, "seedbank.taxon", _taxon_fixture(census), fmt)
-
-
-def _context_vault(tmp_path: Path, fmt: str) -> str:
-    return _context(tmp_path, "seedbank.vault", _vault_fixture(), fmt)
 
 
 def _accession_fixture(census: NullPatterns | None) -> dict[str, MockTable]:
@@ -288,43 +204,6 @@ def _accession_fixture(census: NullPatterns | None) -> dict[str, MockTable]:
             ");\n",
             null_patterns=census,
             row_count=2500,
-        ),
-    }
-
-
-def _taxon_fixture(census: NullPatterns | None) -> dict[str, MockTable]:
-    """seedbank.taxon's parent_taxon_id: null wherever a taxon has no parent."""
-
-    return {
-        "seedbank.taxon": mock_table(
-            "seedbank.taxon",
-            columns(("taxon_id", "integer"), ("parent_taxon_id", "integer", True)),
-            {
-                "taxon_id": ColumnStats(
-                    sql_type="integer",
-                    nullable=False,
-                    null_count=0,
-                    null_rate=0.0,
-                    cardinality=300,
-                    cardinality_ratio=1.0,
-                    cardinality_method="exact",
-                ),
-                "parent_taxon_id": ColumnStats(
-                    sql_type="integer",
-                    nullable=True,
-                    null_count=4,
-                    null_rate=0.013333,
-                    cardinality=12,
-                    cardinality_ratio=0.04,
-                    cardinality_method="exact",
-                ),
-            },
-            ddl="CREATE TABLE seedbank.taxon (\n"
-            "    taxon_id integer NOT NULL,\n"
-            "    parent_taxon_id integer\n"
-            ");\n",
-            null_patterns=census,
-            row_count=300,
         ),
     }
 

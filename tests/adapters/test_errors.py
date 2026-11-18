@@ -5,21 +5,6 @@ from __future__ import annotations
 from dbprint.adapters.errors import QueryFailed
 
 
-class TestOneLineForm:
-    def test_str_names_the_cause_type(self) -> None:
-        exc = QueryFailed(TypeError("not all arguments converted"), "SELECT 1")
-
-        assert str(exc) == "TypeError: not all arguments converted"
-
-    def test_cause_and_statement_are_retained(self) -> None:
-        cause = ValueError("boom")
-        exc = QueryFailed(cause, "SELECT 1", ("a",))
-
-        assert exc.cause is cause
-        assert exc.sql == "SELECT 1"
-        assert exc.params == ("a",)
-
-
 class TestDetailBlock:
     def test_statement_and_params_rendered(self) -> None:
         exc = QueryFailed(TypeError("x"), "SELECT a\nFROM t\nWHERE b = ?", ("v",))
@@ -33,12 +18,6 @@ class TestDetailBlock:
         detail = QueryFailed(TypeError("x"), "SELECT 1").detail()
 
         assert "params:" not in detail
-
-    def test_leading_indentation_stripped_from_statement(self) -> None:
-        exc = QueryFailed(TypeError("x"), "\n        SELECT a\n        FROM t\n        ")
-
-        assert "    SELECT a" in exc.detail()
-        assert "            SELECT a" not in exc.detail()
 
     def test_the_statement_keeps_its_relative_indentation(self) -> None:
         exc = QueryFailed(

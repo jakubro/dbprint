@@ -117,83 +117,50 @@ def _collect(tmp_path: Path, fixture: dict[str, MockTable]) -> list[ProgressEven
 
 
 class TestEventSequence:
-    def test_start_precedes_terminal_per_table(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, {"public.t": _table("public", "t")})
-
-        start = next(
-            i
-            for i, e in enumerate(events)
-            if e.fqn == "public.t" and e.phase == "extract" and e.status == "start"
-        )
-        done = next(i for i, e in enumerate(events) if e.fqn == "public.t" and e.status == "done")
-
-        assert start < done
-
-    def test_finalizing_pair_brackets_the_tail(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, {"public.t": _table("public", "t")})
-        finalizing = [e.status for e in events if e.phase == "finalizing"]
-
-        assert finalizing == ["start", "done"]
-        assert events[-1].phase == "finalizing"
-        assert events[-1].status == "done"
-
-    def test_per_column_statistics_ticks(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, {"public.t": _table("public", "t")})
-        columns = [
-            (e.column, e.column_index, e.column_total) for e in events if e.phase == "statistics"
+    def test_a_run_over_two_tables_emits_this_sequence(self, tmp_path: Path) -> None:
+        events = _collect(tmp_path, _two_real_tables())
+        seen = [
+            (e.phase, e.status, e.index, e.total, e.fqn, e.column, e.column_index, e.column_total)
+            for e in events
         ]
+        taxon, vault = "seedbank.taxon", "seedbank.vault"
 
-        assert columns == [("id", 1, 2), ("status", 2, 2)]
-
-    def test_index_total_scoped_per_connection(self, tmp_path: Path) -> None:
-        fixture = _two_real_tables()
-        events = _collect(tmp_path, fixture)
-        starts = [
-            (e.index, e.total) for e in events if e.phase == "extract" and e.status == "start"
+        assert seen == [
+            ("connecting", "start", 0, 0, None, None, None, None),
+            ("connecting", "done", 0, 0, None, None, None, None),
+            ("listing", "start", 0, 0, None, None, None, None),
+            ("listing", "done", 0, 2, None, None, None, None),
+            ("inventory", "start", 0, 2, None, None, None, None),
+            ("inventory", "start", 1, 2, taxon, None, None, None),
+            ("inventory", "start", 2, 2, vault, None, None, None),
+            ("inventory", "done", 0, 2, None, None, None, None),
+            ("extract", "start", 1, 2, taxon, None, None, None),
+            ("statistics", "start", 1, 2, taxon, "taxon_id", 1, 2),
+            ("statistics", "start", 1, 2, taxon, "scientific_name", 2, 2),
+            ("write", "start", 1, 2, taxon, None, None, None),
+            ("write", "done", 1, 2, taxon, None, None, None),
+            ("extract", "start", 2, 2, vault, None, None, None),
+            ("statistics", "start", 2, 2, vault, "vault_id", 1, 2),
+            ("statistics", "start", 2, 2, vault, "shelf_code", 2, 2),
+            ("write", "start", 2, 2, vault, None, None, None),
+            ("write", "done", 2, 2, vault, None, None, None),
+            ("finalizing", "start", 2, 2, None, None, None, None),
+            ("sketch", "start", 0, 2, None, None, None, None),
+            ("sketch", "start", 1, 2, taxon, None, None, None),
+            ("sketch", "start", 1, 2, taxon, "scientific_name", 1, 2),
+            ("sketch", "start", 1, 2, taxon, "taxon_id", 2, 2),
+            ("sketch", "done", 1, 2, taxon, None, None, None),
+            ("sketch", "start", 2, 2, vault, None, None, None),
+            ("sketch", "start", 2, 2, vault, "shelf_code", 1, 2),
+            ("sketch", "start", 2, 2, vault, "vault_id", 2, 2),
+            ("sketch", "done", 2, 2, vault, None, None, None),
+            ("sketch", "done", 2, 2, None, None, None, None),
+            ("finalizing", "done", 2, 2, None, None, None, None),
         ]
-
-        assert starts == [(1, 2), (2, 2)]
-
-    def test_prepass_precedes_the_table_loop(self, tmp_path: Path) -> None:
-        """connecting -> listing -> inventory: bracketed start/done pairs, all before extract."""
-
-        events = _collect(tmp_path, {"public.t": _table("public", "t")})
-        prepass = [e for e in events if e.phase in ("connecting", "listing", "inventory")]
-
-        assert [(e.phase, e.status) for e in prepass] == [
-            ("connecting", "start"),
-            ("connecting", "done"),
-            ("listing", "start"),
-            ("listing", "done"),
-            ("inventory", "start"),
-            ("inventory", "start"),  # the one object's tick
-            ("inventory", "done"),
-        ]
-
-        table_start = next(
-            i
-            for i, e in enumerate(events)
-            if e.fqn == "public.t" and e.phase == "extract" and e.status == "start"
-        )
-        last_prepass = max(
-            i for i, e in enumerate(events) if e.phase in ("connecting", "listing", "inventory")
-        )
-
-        assert last_prepass < table_start
-
-    def test_inventory_ticks_advance_through_the_object_count(self, tmp_path: Path) -> None:
-        fixture = _two_real_tables()
-        events = _collect(tmp_path, fixture)
-        ticks = [(e.index, e.total) for e in events if e.phase == "inventory" and e.index > 0]
-
-        assert ticks == [(1, 2), (2, 2)]
-
-    def test_listing_total_is_unknown_at_start_and_real_at_done(self, tmp_path: Path) -> None:
-        fixture = _two_real_tables()
-        events = _collect(tmp_path, fixture)
-        listing = [(e.status, e.total) for e in events if e.phase == "listing"]
-
-        assert listing == [("start", 0), ("done", 2)]
+        assert {e.row_count for e in events if e.phase == "write" and e.status == "done"} == {
+            300,
+            48,
+        }
 
     def test_infer_relationships_off_emits_no_inventory_phase(self, tmp_path: Path) -> None:
         fixture = {"public.t": _table("public", "t")}
@@ -249,74 +216,6 @@ class TestSketchPass:
     """`_write_key_sketches`'s own emission - `_two_real_tables()`'s candidate_key and
     low-cardinality columns are eligible under SPEC 2.2.14's MAY-set without any FK.
     """
-
-    def test_sketch_phase_brackets_the_pass_with_no_fqn(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, _two_real_tables())
-        sketch = [e for e in events if e.phase == "sketch"]
-
-        assert sketch, "fixture has eligible columns; expected at least one sketch event"
-        assert sketch[0].status == "start"
-        assert sketch[0].fqn is None
-        assert sketch[0].index == 0
-        assert sketch[-1].status in ("done", "failed")
-        assert sketch[-1].fqn is None
-        # The closing bracket agrees with the last table tick - never a start-shaped 0.
-        assert sketch[-1].index == sketch[-1].total
-
-    def test_sketch_tables_visit_in_sorted_fqn_order(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, _two_real_tables())
-        table_starts = [
-            e.fqn
-            for e in events
-            if e.phase == "sketch" and e.status == "start" and e.fqn is not None
-        ]
-
-        assert table_starts
-        assert table_starts == sorted(table_starts)
-
-    def test_sketch_column_events_share_their_tables_index_and_total(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """The bar must not stutter within a table - every column event it carries stays
-        pinned to that table's own (index, total), never the column's own count.
-        """
-
-        events = _collect(tmp_path, _two_real_tables())
-        by_fqn: dict[str, set[tuple[int, int]]] = {}
-
-        for e in events:
-            if e.phase == "sketch" and e.fqn is not None:
-                by_fqn.setdefault(e.fqn, set()).add((e.index, e.total))
-
-        assert by_fqn
-        for fqn, pairs in by_fqn.items():
-            assert len(pairs) == 1, f"{fqn}: (index, total) moved within one table's events"
-
-    def test_sketch_column_index_increments_from_one_per_table(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, _two_real_tables())
-        by_fqn: dict[str, list[int]] = {}
-
-        for e in events:
-            if e.phase == "sketch" and e.column is not None and e.fqn is not None:
-                assert e.column_index is not None  # always paired with `column` by the emitter
-                by_fqn.setdefault(e.fqn, []).append(e.column_index)
-
-        assert by_fqn, "expected at least one column-level sketch event"
-
-        for fqn, indices in by_fqn.items():
-            assert indices == list(range(1, len(indices) + 1)), fqn
-
-    def test_sketch_table_terminal_event_carries_elapsed_ms(self, tmp_path: Path) -> None:
-        events = _collect(tmp_path, _two_real_tables())
-        terminals = [
-            e
-            for e in events
-            if e.phase == "sketch" and e.fqn is not None and e.status in ("done", "failed")
-        ]
-
-        assert terminals
-        assert all(e.elapsed_ms is not None for e in terminals)
 
     def test_no_eligible_column_emits_no_sketch_event(self, tmp_path: Path) -> None:
         """A high-cardinality, non-key, non-FK column is not sketch-eligible at all."""

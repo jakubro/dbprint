@@ -141,40 +141,52 @@ class TestTheVendorCeiling:
 class TestClassification:
     """Each driver's own timeout signal, and a neighbouring failure that must not read as one."""
 
-    def test_postgres_query_canceled(self) -> None:
-        assert postgres_connection._is_timeout(_with(sqlstate="57014"))
-        assert not postgres_connection._is_timeout(_with(sqlstate="42P01"))
-
-    def test_mysql_and_mariadb_errnos(self) -> None:
-        assert mysql_connection._is_timeout(_with(errno=3024))
-        assert mysql_connection._is_timeout(_with(errno=1969))
-        assert not mysql_connection._is_timeout(_with(errno=1146))
-
-    def test_snowflake_000630(self) -> None:
-        assert snowflake_connection._is_timeout(_with(errno=630))
-        assert not snowflake_connection._is_timeout(_with(errno=2003))
-
-    def test_clickhouse_code_159(self) -> None:
-        assert clickhouse_connection._is_timeout(_with(code=159))
-        assert clickhouse_connection._is_timeout(RuntimeError("Code: 159. DB::Exception: Timeout"))
-        assert not clickhouse_connection._is_timeout(_with(code=60))
-
-    def test_redshift_error_sqlstate(self) -> None:
-        assert redshift_connection._is_timeout(RuntimeError({"C": "57014", "M": "canceled"}))
-        assert not redshift_connection._is_timeout(RuntimeError({"C": "42P01"}))
-        assert not redshift_connection._is_timeout(RuntimeError("plain message"))
-
-    def test_databricks_error_class(self) -> None:
-        assert databricks_connection._is_timeout(
-            RuntimeError("[QUERY_EXECUTION_TIMEOUT_EXCEEDED] Query was cancelled"),
-        )
-        assert not databricks_connection._is_timeout(RuntimeError("[TABLE_OR_VIEW_NOT_FOUND]"))
-
-    def test_bigquery_job_reason(self) -> None:
-        assert bigquery_connection._is_timeout(RuntimeError(_with(errors=[{"reason": "timeout"}])))
-        assert not bigquery_connection._is_timeout(
-            RuntimeError(_with(errors=[{"reason": "notFound"}])),
-        )
+    @pytest.mark.parametrize(
+        ("module", "error", "is_timeout"),
+        [
+            (postgres_connection, lambda: _with(sqlstate="57014"), True),
+            (postgres_connection, lambda: _with(sqlstate="42P01"), False),
+            (mysql_connection, lambda: _with(errno=3024), True),
+            (mysql_connection, lambda: _with(errno=1969), True),
+            (mysql_connection, lambda: _with(errno=1146), False),
+            (snowflake_connection, lambda: _with(errno=630), True),
+            (snowflake_connection, lambda: _with(errno=2003), False),
+            (clickhouse_connection, lambda: _with(code=159), True),
+            (
+                clickhouse_connection,
+                lambda: RuntimeError("Code: 159. DB::Exception: Timeout"),
+                True,
+            ),
+            (clickhouse_connection, lambda: _with(code=60), False),
+            (redshift_connection, lambda: RuntimeError({"C": "57014", "M": "canceled"}), True),
+            (redshift_connection, lambda: RuntimeError({"C": "42P01"}), False),
+            (redshift_connection, lambda: RuntimeError("plain message"), False),
+            (
+                databricks_connection,
+                lambda: RuntimeError("[QUERY_EXECUTION_TIMEOUT_EXCEEDED] Query was cancelled"),
+                True,
+            ),
+            (databricks_connection, lambda: RuntimeError("[TABLE_OR_VIEW_NOT_FOUND]"), False),
+            (
+                bigquery_connection,
+                lambda: RuntimeError(_with(errors=[{"reason": "timeout"}])),
+                True,
+            ),
+            (
+                bigquery_connection,
+                lambda: RuntimeError(_with(errors=[{"reason": "notFound"}])),
+                False,
+            ),
+        ],
+        ids=lambda value: getattr(value, "__name__", None) if not callable(value) else "error",
+    )
+    def test_each_vendors_timeout_signal_is_one_and_a_neighbouring_failure_is_not(
+        self,
+        module: Any,
+        error: Any,
+        is_timeout: bool,
+    ) -> None:
+        assert module._is_timeout(error()) is is_timeout
 
 
 class _Closeable:

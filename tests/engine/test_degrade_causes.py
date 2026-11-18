@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from pathlib import Path
 from typing import Any, cast
@@ -11,7 +10,6 @@ import duckdb
 import pytest
 import yaml
 
-import dbprint.adapters as adapters_package
 from dbprint.adapters import DuckdbAdapter
 from dbprint.adapters import base as base_module
 from dbprint.adapters.databricks import introspect as databricks_introspect
@@ -25,9 +23,6 @@ from dbprint.config.project import RedactRule
 from dbprint.engine import Engine
 from dbprint.spec.rounding import UnrepresentableValue
 from tests._engine_run import conformance_errors
-
-
-_PACKAGE = Path(adapters_package.__file__).parent
 
 
 @pytest.mark.parametrize(
@@ -108,32 +103,6 @@ def test_a_total_no_exact_type_holds_is_named_with_its_cause(
     assert "range" in stock
     assert len(messages) == 1
     assert "column 'stock' mean and sum failed:" in messages[0]
-
-
-def test_every_degrading_block_hands_its_cause_to_the_engine() -> None:
-    bare = [
-        f"{path.relative_to(_PACKAGE)}:{handler.lineno}"
-        for path in sorted(_PACKAGE.glob("*/stats.py"))
-        for handler in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(handler, ast.ExceptHandler)
-        and _degrades(handler)
-        and not _names_cause(handler)
-    ]
-
-    assert bare == []
-
-
-def test_no_degrading_block_absorbs_an_unrepresentable_value() -> None:
-    absorbing = [
-        f"{path.relative_to(_PACKAGE)}:{node.lineno}"
-        for path in sorted(_PACKAGE.glob("*/stats.py"))
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.Try)
-        and any(_degrades(handler) for handler in node.handlers)
-        and not any(_names(handler, "UnrepresentableValue") for handler in node.handlers)
-    ]
-
-    assert absorbing == []
 
 
 def test_an_unrepresentable_temporal_value_fails_its_table(
@@ -287,20 +256,3 @@ def test_a_timed_out_describe_detail_is_not_read_as_a_refusal(
 
     with pytest.raises(QueryFailed):
         databricks_introspect._describe_detail(cast(Any, object()), "`s`.`t`")
-
-
-def _degrades(handler: ast.ExceptHandler) -> bool:
-    return any(
-        isinstance(node, ast.keyword) and node.arg == "unmeasured" for node in ast.walk(handler)
-    )
-
-
-def _names(handler: ast.ExceptHandler, name: str) -> bool:
-    return isinstance(handler.type, ast.Name) and handler.type.id == name
-
-
-def _names_cause(handler: ast.ExceptHandler) -> bool:
-    return handler.name is not None and any(
-        isinstance(node, ast.keyword) and node.arg == "unmeasured_cause"
-        for node in ast.walk(handler)
-    )

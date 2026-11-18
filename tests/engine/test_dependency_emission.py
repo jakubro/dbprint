@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from dbprint.adapters import (
     BaseStats,
     ColumnMeta,
@@ -26,128 +28,85 @@ from tests._prints import columns, mock_table
 
 
 class TestCandidateSelection:
-    def test_a_name_adjacent_pair_is_measured_and_emitted(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, strengths={("status", "status_label"): 1.0})
-
-        assert payload["dependencies"] == [
-            {"determinant": "status", "dependent": "status_label", "strength": 1.0},
-        ]
-
-    def test_a_low_cardinality_pair_with_unrelated_names_is_measured(
+    @pytest.mark.parametrize(
+        ("strengths", "emitted"),
+        [
+            pytest.param(
+                {("status", "status_label"): 1.0},
+                {("status", "status_label", 1.0)},
+                id="a name-adjacent pair",
+            ),
+            pytest.param(
+                {("rank", "biome"): 1.0},
+                {("rank", "biome", 1.0)},
+                id="a low-cardinality pair with unrelated names",
+            ),
+            pytest.param(
+                {("biome", "rank"): 1.0, ("rank", "biome"): 1.0},
+                {("rank", "biome", 1.0)},
+                id="direction follows cardinality: biome (2) cannot determine rank (5)",
+            ),
+            pytest.param(
+                {("status", "status_label"): 1.0, ("status_label", "status"): 1.0},
+                {("status", "status_label", 1.0), ("status_label", "status", 1.0)},
+                id="a cardinality tie tests both directions",
+            ),
+            pytest.param(
+                {("status_id", "status"): 1.0},
+                set(),
+                id="a near-unique determinant is excluded",
+            ),
+            pytest.param(
+                {("status", "status_constant"): 1.0},
+                set(),
+                id="a constant dependent is excluded",
+            ),
+            pytest.param(
+                {("status", "status_note"): 1.0},
+                set(),
+                id="a null-bearing column never enters a pair",
+            ),
+            pytest.param(
+                {("viability_pct", "rank"): 1.0},
+                set(),
+                id="an unrelated high-cardinality pair is never a candidate",
+            ),
+            pytest.param({("rank", "biome"): 0.3}, set(), id="a weak pairing is not reported"),
+            pytest.param(
+                {("rank", "biome"): 0.998},
+                {("rank", "biome", 0.998)},
+                id="a near dependency keeps its strength",
+            ),
+            pytest.param({}, set(), id="no dependency reports nothing"),
+        ],
+    )
+    def test_a_pair_is_emitted_only_where_it_is_a_candidate_and_strong_enough(
         self,
         tmp_path: Path,
+        strengths: dict[tuple[str, str], float],
+        emitted: set[tuple[str, str, float]],
     ) -> None:
-        payload = _generate(tmp_path, strengths={("rank", "biome"): 1.0})
+        payload = _generate(tmp_path, strengths=strengths)
 
-        assert {"determinant": "rank", "dependent": "biome", "strength": 1.0} in payload[
-            "dependencies"
-        ]
-
-    def test_direction_follows_cardinality_not_declaration_order(self, tmp_path: Path) -> None:
-        """`biome` (cardinality 2) cannot determine `rank` (5) - only the reverse."""
-
-        payload = _generate(
-            tmp_path,
-            strengths={("biome", "rank"): 1.0, ("rank", "biome"): 1.0},
-        )
-
-        determinants = {(d["determinant"], d["dependent"]) for d in payload["dependencies"]}
-
-        assert ("rank", "biome") in determinants
-        assert ("biome", "rank") not in determinants
-
-    def test_a_cardinality_tie_tests_both_directions(self, tmp_path: Path) -> None:
-        """Equal cardinalities make either orientation mathematically possible."""
-
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0, ("status_label", "status"): 1.0},
-        )
-
-        determinants = {(d["determinant"], d["dependent"]) for d in payload["dependencies"]}
-
-        assert ("status", "status_label") in determinants
-        assert ("status_label", "status") in determinants
-
-    def test_a_near_unique_determinant_is_excluded(self, tmp_path: Path) -> None:
-        """A candidate key determines everything vacuously - never a reportable finding."""
-
-        payload = _generate(tmp_path, strengths={("status_id", "status"): 1.0})
-
-        assert payload["dependencies"] == []
-
-    def test_a_constant_dependent_is_excluded(self, tmp_path: Path) -> None:
-        """Determined by everything the same way - never a reportable finding."""
-
-        payload = _generate(tmp_path, strengths={("status", "status_constant"): 1.0})
-
-        assert payload["dependencies"] == []
-
-    def test_a_null_bearing_column_never_enters_a_candidate_pair(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, strengths={("status", "status_note"): 1.0})
-
-        assert payload["dependencies"] == []
-
-    def test_an_unrelated_high_cardinality_pair_is_never_a_candidate(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Neither name-adjacent nor both low-cardinality - MockAdapter is never even asked."""
-
-        payload = _generate(tmp_path, strengths={("viability_pct", "rank"): 1.0})
-
-        assert payload["dependencies"] == []
-
-
-class TestStrengthThreshold:
-    def test_a_weak_pairing_is_not_reported(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, strengths={("rank", "biome"): 0.3})
-
-        assert payload["dependencies"] == []
-
-    def test_a_near_dependency_is_reported_with_its_strength(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, strengths={("rank", "biome"): 0.998})
-
-        assert payload["dependencies"] == [
-            {"determinant": "rank", "dependent": "biome", "strength": 0.998},
-        ]
-
-    def test_no_dependency_reports_nothing(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, strengths={})
-
-        assert payload["dependencies"] == []
+        assert {
+            (d["determinant"], d["dependent"], d["strength"]) for d in payload["dependencies"]
+        } == emitted
 
 
 class TestSkipConditions:
-    def test_scope_suppresses_the_search(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0},
-            sample=0.5,
-        )
+    @pytest.mark.parametrize(
+        "extra",
+        [{"sample": 0.5}, {"row_count": 0}],
+        ids=["a narrowed read", "an empty table"],
+    )
+    def test_a_skipped_search_answers_empty_rather_than_failing(
+        self,
+        tmp_path: Path,
+        extra: dict[str, Any],
+    ) -> None:
+        payload = _generate(tmp_path, strengths={("status", "status_label"): 1.0}, **extra)
 
         assert payload["dependencies"] == []
-
-    def test_an_empty_table_suppresses_the_search(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0},
-            row_count=0,
-        )
-
-        assert payload["dependencies"] == []
-
-    def test_a_skipped_search_still_answers_the_question(self, tmp_path: Path) -> None:
-        """The control for the class below: a skip is an answer (`[]`), never a failed read, so
-        the file carries the block and no marker.
-        """
-
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0},
-            row_count=0,
-        )
-
         assert "unmeasured" not in payload
 
 
@@ -171,7 +130,10 @@ class TestAFailedProbe:
     must omit the block and name it instead - the two readings are not interchangeable.
     """
 
-    def test_the_block_is_absent_rather_than_empty(self, tmp_path: Path) -> None:
+    def test_the_block_is_absent_and_named_unmeasured_and_the_table_still_profiles(
+        self,
+        tmp_path: Path,
+    ) -> None:
         payload = _generate(
             tmp_path,
             strengths={("status", "status_label"): 1.0},
@@ -179,23 +141,7 @@ class TestAFailedProbe:
         )
 
         assert "dependencies" not in payload
-
-    def test_the_file_names_the_block_unmeasured(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0},
-            adapter=_ProbeFailingAdapter,
-        )
-
         assert payload["unmeasured"] == ["dependencies"]
-
-    def test_the_table_still_profiles(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            strengths={("status", "status_label"): 1.0},
-            adapter=_ProbeFailingAdapter,
-        )
-
         assert payload["columns"]["status"]["cardinality"] == 3
 
 

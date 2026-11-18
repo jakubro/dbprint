@@ -121,79 +121,12 @@ def _isolated_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 class TestParseAddress:
     """Pure string grammar - no network call, no forge API."""
 
-    def test_bare_https_remote(self) -> None:
-        assert parse_address("https://github.com/acme/demo") == RemoteAddress(
-            remote="https://github.com/acme/demo",
-        )
-
-    def test_bare_ssh_remote(self) -> None:
-        assert parse_address("git@github.com:acme/demo.git") == RemoteAddress(
-            remote="git@github.com:acme/demo.git",
-        )
-
-    def test_bare_https_remote_with_a_gitlab_subgroup(self) -> None:
-        """GitLab alone nests groups arbitrarily deep - the bare form must accept that too."""
-
-        assert parse_address("https://gitlab.com/group/subgroup/repo") == RemoteAddress(
-            remote="https://gitlab.com/group/subgroup/repo",
-        )
-
-    def test_github_blob_directory_form(self) -> None:
-        addr = parse_address("https://github.com/acme/demo/blob/main/project1/module7/")
-        assert addr == RemoteAddress(
-            remote="https://github.com/acme/demo",
-            ref="main",
-            subpath="project1/module7",
-        )
-
-    def test_github_blob_file_form_names_the_config_directly(self) -> None:
-        addr = parse_address(
-            "https://github.com/acme/demo/blob/main/project1/module7/.dbprint.yaml",
-        )
-        assert addr == RemoteAddress(
-            remote="https://github.com/acme/demo",
-            ref="main",
-            subpath="project1/module7/.dbprint.yaml",
-        )
-
-    def test_gitlab_blob_form_with_a_nested_group(self) -> None:
-        addr = parse_address(
-            "https://gitlab.com/group/subgroup/repo/-/blob/main/project1/module7/",
-        )
-        assert addr == RemoteAddress(
-            remote="https://gitlab.com/group/subgroup/repo",
-            ref="main",
-            subpath="project1/module7",
-        )
-
-    def test_bitbucket_src_form(self) -> None:
-        addr = parse_address("https://bitbucket.org/acme/demo/src/main/project1/module7/")
-        assert addr == RemoteAddress(
-            remote="https://bitbucket.org/acme/demo",
-            ref="main",
-            subpath="project1/module7",
-        )
-
-    def test_explicit_grammar(self) -> None:
-        addr = parse_address("git@github.com:acme/demo.git#release-2:project1/module7")
-        assert addr == RemoteAddress(
-            remote="git@github.com:acme/demo.git",
-            ref="release-2",
-            subpath="project1/module7",
-        )
-
-    def test_explicit_grammar_with_no_subpath_means_the_repository_root(self) -> None:
-        addr = parse_address("git@github.com:acme/demo.git#release-2:")
-        assert addr == RemoteAddress(remote="git@github.com:acme/demo.git", ref="release-2")
-
-    def test_local_absolute_path_is_not_an_address(self) -> None:
-        assert parse_address("/srv/analytics") is None
-
-    def test_local_relative_path_is_not_an_address(self) -> None:
-        assert parse_address("./project") is None
-
-    def test_a_hash_with_nothing_ref_shaped_after_it_is_not_an_address(self) -> None:
-        assert parse_address("./weird#nocolon") is None
+    @pytest.mark.parametrize("value", ["/srv/analytics", "./project", "./weird#nocolon"])
+    def test_a_local_path_or_a_hash_with_nothing_ref_shaped_after_it_is_not_an_address(
+        self,
+        value: str,
+    ) -> None:
+        assert parse_address(value) is None
 
     @pytest.mark.parametrize(
         ("value", "refusal"),
@@ -232,6 +165,85 @@ class TestParseAddress:
 
         assert address is not None
         assert address.subpath == subpath
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(
+                "https://github.com/acme/demo",
+                RemoteAddress(remote="https://github.com/acme/demo"),
+                id="bare-https",
+            ),
+            pytest.param(
+                "git@github.com:acme/demo.git",
+                RemoteAddress(remote="git@github.com:acme/demo.git"),
+                id="bare-ssh",
+            ),
+            pytest.param(
+                "https://gitlab.com/group/subgroup/repo",
+                RemoteAddress(remote="https://gitlab.com/group/subgroup/repo"),
+                id="bare-gitlab-subgroup",
+            ),
+            pytest.param(
+                "https://github.com/acme/demo/blob/main/project1/module7/",
+                RemoteAddress(
+                    remote="https://github.com/acme/demo",
+                    ref="main",
+                    subpath="project1/module7",
+                ),
+                id="github-blob-directory",
+            ),
+            pytest.param(
+                "https://github.com/acme/demo/blob/main/project1/module7/.dbprint.yaml",
+                RemoteAddress(
+                    remote="https://github.com/acme/demo",
+                    ref="main",
+                    subpath="project1/module7/.dbprint.yaml",
+                ),
+                id="github-blob-file-names-the-config-directly",
+            ),
+            pytest.param(
+                "https://gitlab.com/group/subgroup/repo/-/blob/main/project1/module7/",
+                RemoteAddress(
+                    remote="https://gitlab.com/group/subgroup/repo",
+                    ref="main",
+                    subpath="project1/module7",
+                ),
+                id="gitlab-blob-with-a-nested-group",
+            ),
+            pytest.param(
+                "https://bitbucket.org/acme/demo/src/main/project1/module7/",
+                RemoteAddress(
+                    remote="https://bitbucket.org/acme/demo",
+                    ref="main",
+                    subpath="project1/module7",
+                ),
+                id="bitbucket-src",
+            ),
+            pytest.param(
+                "git@github.com:acme/demo.git#release-2:project1/module7",
+                RemoteAddress(
+                    remote="git@github.com:acme/demo.git",
+                    ref="release-2",
+                    subpath="project1/module7",
+                ),
+                id="explicit-grammar",
+            ),
+            pytest.param(
+                "git@github.com:acme/demo.git#release-2:",
+                RemoteAddress(remote="git@github.com:acme/demo.git", ref="release-2"),
+                id="explicit-grammar-no-subpath-means-the-repository-root",
+            ),
+        ],
+    )
+    def test_an_address_form_parses_to_its_remote_ref_and_subpath(
+        self,
+        value: str,
+        expected: RemoteAddress,
+    ) -> None:
+        """Pure string grammar - no network call, no forge API."""
+
+        assert parse_address(value) == expected
 
 
 class TestMaterialize:

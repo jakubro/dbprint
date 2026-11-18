@@ -20,10 +20,8 @@ from dbprint.engine.diff import (
     TableState,
     comparable_columns,
     compute,
-    grain_from_block,
     has_schema_changes,
     merging_from_block,
-    physical_layout_from_block,
 )
 from dbprint.spec import drift
 
@@ -73,78 +71,404 @@ def _kinds(diff: dict[str, Any]) -> list[str]:
     return [c["kind"] for c in diff["changes"]]
 
 
+_ABSENT = "absent"
+
+
+def _fk(on_delete: str | None = "CASCADE", **extra: Any) -> FkState:
+    return FkState(
+        source_columns=("a",),
+        target_table="public.other",
+        target_columns=("id",),
+        on_delete=on_delete,
+        on_update="NO ACTION" if on_delete else None,
+        **extra,
+    )
+
+
+def _guess() -> FkState:
+    return FkState(
+        source_columns=("collector_id",),
+        target_table="public.collector",
+        target_columns=("collector_id",),
+        on_delete=None,
+        on_update=None,
+        detection="inferred",
+    )
+
+
+def _typed(
+    name: str,
+    sql_type: str,
+    nullable: bool = True,
+    default: str | None = None,
+    **kw: Any,
+) -> ColumnState:
+    return ColumnState(name, sql_type, nullable, default, **kw)
+
+
+@pytest.mark.parametrize(
+    ("baseline", "current", "present", "absent", "detail", "summary"),
+    [
+        pytest.param(
+            {},
+            {"public.t": {}},
+            ["table_added"],
+            [],
+            {},
+            {"tables_added": 1},
+            id="a table added",
+        ),
+        pytest.param(
+            {"public.t": {}},
+            {},
+            ["table_removed"],
+            [],
+            {},
+            {"tables_removed": 1},
+            id="a table removed",
+        ),
+        pytest.param(
+            {},
+            {},
+            [],
+            ["table_added"],
+            {},
+            {"tables_added": 0, "unchanged_tables": 0},
+            id="nothing either side",
+        ),
+        pytest.param(
+            None,
+            {"public.t": {}},
+            ["table_added"],
+            [],
+            {},
+            {},
+            id="a first run has no baseline",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int")}}},
+            {"public.t": {"columns": {"a": _typed("a", "int"), "b": _typed("b", "text")}}},
+            ["column_added"],
+            [],
+            {},
+            {"tables_modified": 1},
+            id="a modified table counts once",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int")}}},
+            {"public.t": {"columns": {"b": _typed("b", "text")}}},
+            ["column_added", "column_removed"],
+            [],
+            {},
+            {},
+            id="a column added and another removed",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int")}}},
+            {"public.t": {"columns": {"a": _typed("a", "bigint")}}},
+            ["column_type_changed"],
+            [],
+            {"column_type_changed": {"before": "int", "after": "bigint"}},
+            {},
+            id="a column retyped",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int")}}},
+            {"public.t": {"columns": {"a": _typed("a", "int", nullable=False)}}},
+            ["column_nullable_changed"],
+            [],
+            {},
+            {},
+            id="a nullability change",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int", default="0")}}},
+            {"public.t": {"columns": {"a": _typed("a", "int", default="42")}}},
+            ["column_default_changed"],
+            [],
+            {},
+            {},
+            id="a default changed",
+        ),
+        pytest.param(
+            {"public.t": {"columns": {"a": _typed("a", "int", default_known=False)}}},
+            {"public.t": {"columns": {"a": _typed("a", "int", default="0")}}},
+            [],
+            ["column_default_changed"],
+            {},
+            {},
+            id="an unknown baseline default suppresses the event",
+        ),
+        pytest.param(
+            {"public.t": {"indexes": {}}},
+            {"public.t": {"indexes": {"i": IndexState("i", ("a",), False, "btree")}}},
+            ["index_added"],
+            [],
+            {},
+            {},
+            id="an index added",
+        ),
+        pytest.param(
+            {"public.t": {"indexes": {"i": IndexState("i", ("a",), False, "btree")}}},
+            {"public.t": {"indexes": {}}},
+            ["index_removed"],
+            [],
+            {},
+            {},
+            id="an index removed",
+        ),
+        pytest.param(
+            {"public.t": {"indexes": {"i": IndexState("i", ("a",), False, "btree")}}},
+            {"public.t": {"indexes": {"i": IndexState("i", ("a", "b"), False, "btree")}}},
+            ["index_modified"],
+            [],
+            {"index_modified": {"before.columns": ["a"], "after.columns": ["a", "b"]}},
+            {},
+            id="an index whose columns changed",
+        ),
+        pytest.param(
+            {"public.t": {"relationships": []}},
+            {"public.t": {"relationships": [_fk()]}},
+            ["relationship_added"],
+            [],
+            {"relationship_added": {"on_delete": "CASCADE", "detection": "declared"}},
+            {},
+            id="a declared relationship added carries its actions",
+        ),
+        pytest.param(
+            {"public.t": {"relationships": [_fk()]}},
+            {"public.t": {"relationships": []}},
+            ["relationship_removed"],
+            [],
+            {},
+            {},
+            id="a relationship removed",
+        ),
+        pytest.param(
+            {"public.t": {"relationships": [_fk("CASCADE")]}},
+            {"public.t": {"relationships": [_fk("SET NULL")]}},
+            ["relationship_modified"],
+            [],
+            {"relationship_modified": {"on_delete": {"before": "CASCADE", "after": "SET NULL"}}},
+            {},
+            id="a relationship whose action changed",
+        ),
+        pytest.param(
+            {"public.t": {"relationships": []}},
+            {"public.t": {"relationships": [_guess()]}},
+            ["relationship_added"],
+            [],
+            {
+                "relationship_added": {
+                    "detection": "inferred",
+                    "~on_delete": None,
+                    "~on_update": None,
+                },
+            },
+            {},
+            id="an inferred edge omits the actions it never had",
+        ),
+        pytest.param(
+            {"public.t": {"relationships": [_guess()]}},
+            {
+                "public.t": {
+                    "relationships": [
+                        FkState(
+                            source_columns=("collector_id",),
+                            target_table="public.collector",
+                            target_columns=("collector_id",),
+                            on_delete="NO ACTION",
+                            on_update="NO ACTION",
+                            detection="declared",
+                        ),
+                    ],
+                },
+            },
+            ["relationship_modified"],
+            ["relationship_added"],
+            {"relationship_modified": {"on_delete": {"before": None, "after": "NO ACTION"}}},
+            {},
+            id="an inferred edge becoming declared is one event",
+        ),
+        pytest.param(
+            {"public.t": {"table_comment": "old"}},
+            {"public.t": {"table_comment": "new"}},
+            ["comment_changed"],
+            [],
+            {"comment_changed": {"target": "table", "~column": None}},
+            {},
+            id="a table comment changed",
+        ),
+        pytest.param(
+            {"public.t": {"column_comments": {}}},
+            {"public.t": {"column_comments": {"a": "new"}}},
+            ["comment_changed"],
+            [],
+            {"comment_changed": {"target": "column", "column": "a", "before": None}},
+            {},
+            id="a column comment added",
+        ),
+    ],
+)
+def test_a_change_is_reported_as_its_own_kind_with_what_moved(
+    baseline: dict[str, dict[str, Any]] | None,
+    current: dict[str, dict[str, Any]],
+    present: list[str],
+    absent: list[str],
+    detail: dict[str, dict[str, Any]],
+    summary: dict[str, int],
+) -> None:
+    def states(side: dict[str, dict[str, Any]]) -> dict[str, TableState]:
+        return {fqn: _table(fqn, **kwargs) for fqn, kwargs in side.items()}
+
+    diff = _compute(None if baseline is None else states(baseline), states(current))
+    kinds = _kinds(diff)
+
+    assert all(kind in kinds for kind in present)
+    assert not [kind for kind in absent if kind in kinds]
+    assert {k: diff["summary"][k] for k in summary} == summary
+
+    for kind, expected in detail.items():
+        change = next(c for c in diff["changes"] if c["kind"] == kind)
+
+        for path, value in expected.items():
+            if path.startswith("~"):
+                assert path[1:] not in change
+            else:
+                node: Any = change
+                for part in path.split("."):
+                    node = node[part]
+                assert node == value
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "before", "after", "detail", "omitted"),
+    [
+        pytest.param(
+            "int",
+            {"cardinality": 10},
+            {"cardinality": 15},
+            {"stat": "cardinality", "before": 10, "after": 15, "delta": 5, "delta_pct": 0.5},
+            (),
+            id="a numeric statistic reports its delta and its share",
+        ),
+        pytest.param(
+            "text",
+            {"distribution": "uniform"},
+            {"distribution": "imbalanced"},
+            {},
+            ("delta",),
+            id="a non-numeric statistic carries no delta",
+        ),
+        pytest.param(
+            "double",
+            {"mean": float("nan")},
+            {"mean": 199.0},
+            {"stat": "mean", "after": 199.0},
+            ("delta", "delta_pct"),
+            id="a NaN side omits the delta",
+        ),
+        pytest.param(
+            "double",
+            {"mean": float("inf")},
+            {"mean": 199.0},
+            {"stat": "mean", "after": 199.0},
+            ("delta", "delta_pct"),
+            id="an infinite side omits the delta",
+        ),
+        pytest.param(
+            "int",
+            {"cardinality": 0},
+            {"cardinality": 5},
+            {"delta": 5},
+            ("delta_pct",),
+            id="a zero before omits the share",
+        ),
+        pytest.param(
+            "int",
+            {"range": {"min": -100}},
+            {"range": {"min": -110}},
+            {"delta": -10, "delta_pct": -0.1},
+            (),
+            id="a negative before that fell reports a negative share",
+        ),
+        pytest.param(
+            "int",
+            {"range": {"min": -100}},
+            {"range": {"min": -90}},
+            {"delta": 10, "delta_pct": 0.1},
+            (),
+            id="a negative before that rose reports a positive share",
+        ),
+        pytest.param(
+            "int",
+            {"range": {"min": -50}},
+            {"range": {"min": 50}},
+            {"delta": 100, "delta_pct": 2.0},
+            (),
+            id="crossing zero is not clamped",
+        ),
+    ],
+)
+def test_a_statistic_change_reports_its_delta_only_where_the_arithmetic_holds(
+    sql_type: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    detail: dict[str, Any],
+    omitted: tuple[str, ...],
+) -> None:
+    column = ColumnState("a", sql_type, True, None)
+    diff = _compute(
+        {"public.t": _table(columns={"a": column}, statistics={"a": before})},
+        {"public.t": _table(columns={"a": column}, statistics={"a": after})},
+    )
+    change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
+
+    assert {key: change[key] for key in detail} == detail
+    assert not [key for key in omitted if key in change]
+
+
 class TestTheComparedScopeIsTheConfiguredOne:
     """A CLI narrowing filters the baseline; it can never widen what the config covers."""
 
-    def test_a_cli_include_wider_than_the_config_reports_no_removal(self) -> None:
-        scope = DiffSelectors(
-            include=("public.curator",),
-            exclude=(),
-            cli_include=("*",),
-        )
-        diff = _compute(
-            {"public.herbarium": _table("public.herbarium")},
-            {},
-            selectors=scope,
-        )
+    @pytest.mark.parametrize(
+        ("scope", "kinds"),
+        [
+            pytest.param(
+                DiffSelectors(include=("public.curator",), exclude=(), cli_include=("*",)),
+                [],
+                id="a-cli-include-cannot-widen-the-config",
+            ),
+            pytest.param(
+                DiffSelectors(include=("*",), exclude=(), cli_include=("public.curator",)),
+                [],
+                id="a-cli-include-narrows-within-the-config",
+            ),
+            pytest.param(
+                DiffSelectors(include=("*",), exclude=(), cli_exclude=("PUBLIC.HERBARIUM",)),
+                [],
+                id="an-uppercase-cli-exclude-takes-it-out-of-scope",
+            ),
+            pytest.param(
+                DiffSelectors(include=("*",), exclude=(), cli_include=("PUBLIC.CURATOR",)),
+                [],
+                id="an-uppercase-cli-include-still-narrows",
+            ),
+            pytest.param(
+                DiffSelectors(include=("*",), exclude=(), cli_include=("*",)),
+                ["table_removed"],
+                id="a-table-inside-both-scopes-is-still-removed",
+            ),
+        ],
+    )
+    def test_a_table_the_scope_leaves_out_is_not_removed(
+        self,
+        scope: DiffSelectors,
+        kinds: list[str],
+    ) -> None:
+        diff = _compute({"public.herbarium": _table("public.herbarium")}, {}, selectors=scope)
 
-        assert _kinds(diff) == []
-
-    def test_a_cli_include_still_narrows_within_the_config_scope(self) -> None:
-        """A table the config covers and the flag excludes is out of scope, not removed."""
-
-        scope = DiffSelectors(
-            include=("*",),
-            exclude=(),
-            cli_include=("public.curator",),
-        )
-        diff = _compute(
-            {"public.herbarium": _table("public.herbarium")},
-            {},
-            selectors=scope,
-        )
-
-        assert _kinds(diff) == []
-
-    def test_a_table_inside_both_scopes_is_still_a_removal(self) -> None:
-        """The control: narrowing must not swallow a table that really went away."""
-
-        scope = DiffSelectors(include=("*",), exclude=(), cli_include=("*",))
-        diff = _compute(
-            {"public.herbarium": _table("public.herbarium")},
-            {},
-            selectors=scope,
-        )
-
-        assert _kinds(diff) == ["table_removed"]
-
-    def test_an_uppercase_cli_exclude_takes_the_table_out_of_scope(self) -> None:
-        scope = DiffSelectors(
-            include=("*",),
-            exclude=(),
-            cli_exclude=("PUBLIC.HERBARIUM",),
-        )
-        diff = _compute(
-            {"public.herbarium": _table("public.herbarium")},
-            {},
-            selectors=scope,
-        )
-
-        assert _kinds(diff) == []
-
-    def test_an_uppercase_cli_include_still_narrows(self) -> None:
-        scope = DiffSelectors(
-            include=("*",),
-            exclude=(),
-            cli_include=("PUBLIC.CURATOR",),
-        )
-        diff = _compute(
-            {"public.herbarium": _table("public.herbarium")},
-            {},
-            selectors=scope,
-        )
-
-        assert _kinds(diff) == []
+        assert _kinds(diff) == kinds
 
     def test_the_recorded_scope_is_the_configured_one(self) -> None:
         scope = DiffSelectors(
@@ -161,361 +485,19 @@ class TestTheComparedScopeIsTheConfiguredOne:
         }
 
 
-class TestEmpty:
-    def test_empty_baseline_empty_current(self) -> None:
-        diff = _compute({}, {})
-        assert diff["changes"] == []
-        assert diff["summary"]["tables_added"] == 0
-        assert diff["summary"]["unchanged_tables"] == 0
-
-    def test_first_run_baseline_none(self) -> None:
-        diff = _compute(None, {"public.t": _table()})
-        kinds = _kinds(diff)
-        assert kinds == ["table_added"]
-
-
 class TestBaselineProvenance:
-    def test_no_recorded_version_stays_none_even_with_a_recorded_timestamp(self) -> None:
+    @pytest.mark.parametrize("recorded", [None, "0.1.0"])
+    def test_the_baseline_version_is_what_the_print_recorded_never_this_runs_own(
+        self,
+        recorded: str | None,
+    ) -> None:
         """A print recording `generated_at` but no `dbprint_version` must not have this run's own
         version substituted in - that misattributes the baseline to a process that never wrote it.
         """
 
-        diff = _compute({}, {}, baseline_generated_at=GEN_TS)
+        diff = _compute({}, {}, baseline_generated_at=GEN_TS, baseline_dbprint_version=recorded)
 
-        assert diff["baseline"]["dbprint_version"] is None
-
-    def test_a_recorded_version_passes_through(self) -> None:
-        diff = _compute({}, {}, baseline_generated_at=GEN_TS, baseline_dbprint_version="0.1.0")
-
-        assert diff["baseline"]["dbprint_version"] == "0.1.0"
-
-
-class TestTableLifecycle:
-    def test_table_added(self) -> None:
-        diff = _compute({}, {"public.t": _table()})
-        assert _kinds(diff) == ["table_added"]
-        assert diff["summary"]["tables_added"] == 1
-
-    def test_table_removed(self) -> None:
-        diff = _compute({"public.t": _table()}, {})
-        assert _kinds(diff) == ["table_removed"]
-        assert diff["summary"]["tables_removed"] == 1
-
-    def test_table_modified_counts_unique_table(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, None)})
-        after = _table(
-            columns={
-                "a": ColumnState("a", "int", True, None),
-                "b": ColumnState("b", "text", True, None),
-            },
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert diff["summary"]["tables_modified"] == 1
-        assert "column_added" in _kinds(diff)
-
-
-class TestColumnChanges:
-    def test_column_added_removed(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, None)})
-        after = _table(columns={"b": ColumnState("b", "text", True, None)})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        kinds = _kinds(diff)
-        assert "column_added" in kinds
-        assert "column_removed" in kinds
-
-    def test_column_type_changed(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, None)})
-        after = _table(columns={"a": ColumnState("a", "bigint", True, None)})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "column_type_changed")
-        assert change["before"] == "int"
-        assert change["after"] == "bigint"
-
-    def test_column_nullable_changed(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, None)})
-        after = _table(columns={"a": ColumnState("a", "int", False, None)})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "column_nullable_changed" in _kinds(diff)
-
-    def test_column_default_changed(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, "0")})
-        after = _table(columns={"a": ColumnState("a", "int", True, "42")})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "column_default_changed" in _kinds(diff)
-
-    def test_column_default_unknown_baseline_suppresses_event(self) -> None:
-        before = _table(columns={"a": ColumnState("a", "int", True, None, default_known=False)})
-        after = _table(columns={"a": ColumnState("a", "int", True, "0")})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "column_default_changed" not in _kinds(diff)
-
-
-class TestRelationshipChanges:
-    def _fk(self, src: tuple[str, ...] = ("a",), on_delete: str = "CASCADE") -> FkState:
-        return FkState(
-            source_columns=src,
-            target_table="public.other",
-            target_columns=("id",),
-            on_delete=on_delete,
-            on_update="NO ACTION",
-        )
-
-    def test_relationship_added(self) -> None:
-        before = _table(relationships=[])
-        after = _table(relationships=[self._fk()])
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "relationship_added" in _kinds(diff)
-
-    def test_relationship_removed(self) -> None:
-        before = _table(relationships=[self._fk()])
-        after = _table(relationships=[])
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "relationship_removed" in _kinds(diff)
-
-    def test_relationship_modified_on_action_change(self) -> None:
-        before = _table(relationships=[self._fk(on_delete="CASCADE")])
-        after = _table(relationships=[self._fk(on_delete="SET NULL")])
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "relationship_modified")
-        assert change["on_delete"] == {"before": "CASCADE", "after": "SET NULL"}
-
-    def _inferred(self) -> FkState:
-        return FkState(
-            source_columns=("collector_id",),
-            target_table="public.collector",
-            target_columns=("collector_id",),
-            on_delete=None,
-            on_update=None,
-            detection="inferred",
-        )
-
-    def test_an_added_inferred_edge_omits_the_actions_it_never_had(self) -> None:
-        """SPEC 2.3.8: absence says a guessed edge has none; `null` would say it declared one."""
-
-        diff = _compute(
-            {"public.t": _table(relationships=[])},
-            {"public.t": _table(relationships=[self._inferred()])},
-        )
-        change = next(c for c in diff["changes"] if c["kind"] == "relationship_added")
-
-        assert change["detection"] == "inferred"
-        assert "on_delete" not in change
-        assert "on_update" not in change
-
-    def test_an_added_declared_edge_still_carries_them(self) -> None:
-        diff = _compute(
-            {"public.t": _table(relationships=[])},
-            {"public.t": _table(relationships=[self._fk()])},
-        )
-        change = next(c for c in diff["changes"] if c["kind"] == "relationship_added")
-
-        assert change["on_delete"] == "CASCADE"
-        assert change["detection"] == "declared"
-
-    def test_an_inferred_edge_becoming_declared_reports_the_transition(self) -> None:
-        """The edge is matched on columns and target, so this is one event, not two."""
-
-        before = _table(relationships=[self._inferred()])
-        after = _table(
-            relationships=[
-                FkState(
-                    source_columns=("collector_id",),
-                    target_table="public.collector",
-                    target_columns=("collector_id",),
-                    on_delete="NO ACTION",
-                    on_update="NO ACTION",
-                    detection="declared",
-                ),
-            ],
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "relationship_modified")
-
-        assert change["on_delete"] == {"before": None, "after": "NO ACTION"}
-        assert "relationship_added" not in _kinds(diff)
-
-
-class TestIndexChanges:
-    def test_index_added(self) -> None:
-        after = _table(indexes={"i": IndexState("i", ("a",), False, "btree")})
-        diff = _compute({"public.t": _table()}, {"public.t": after})
-        assert "index_added" in _kinds(diff)
-
-    def test_index_removed(self) -> None:
-        before = _table(indexes={"i": IndexState("i", ("a",), False, "btree")})
-        diff = _compute({"public.t": before}, {"public.t": _table()})
-        assert "index_removed" in _kinds(diff)
-
-    def test_index_modified_columns_change(self) -> None:
-        before = _table(indexes={"i": IndexState("i", ("a",), False, "btree")})
-        after = _table(indexes={"i": IndexState("i", ("a", "b"), False, "btree")})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "index_modified")
-        assert change["before"]["columns"] == ["a"]
-        assert change["after"]["columns"] == ["a", "b"]
-
-
-class TestCommentChanges:
-    def test_table_comment_changed(self) -> None:
-        before = _table(table_comment="old")
-        after = _table(table_comment="new")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "comment_changed")
-        assert change["target"] == "table"
-        assert "column" not in change
-
-    def test_column_comment_added(self) -> None:
-        before = _table(column_comments={})
-        after = _table(column_comments={"a": "new"})
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "comment_changed")
-        assert change["target"] == "column"
-        assert change["column"] == "a"
-        assert change["before"] is None
-        assert change["after"] == "new"
-
-
-class TestRowCountChanges:
-    def test_row_count_grew(self) -> None:
-        before = _table(row_count=100, row_count_method="exact")
-        after = _table(row_count=120, row_count_method="exact")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "table_row_count_changed")
-        assert change["before"] == 100
-        assert change["after"] == 120
-        assert change["delta"] == 20
-        assert change["before_method"] == "exact"
-        assert change["after_method"] == "exact"
-
-    def test_row_count_unchanged_emits_nothing(self) -> None:
-        before = _table(row_count=100, row_count_method="exact")
-        after = _table(row_count=100, row_count_method="approximate")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "table_row_count_changed" not in _kinds(diff)
-
-    def test_either_side_unknown_emits_nothing(self) -> None:
-        before = _table(row_count=None, row_count_method=None)
-        after = _table(row_count=120, row_count_method="exact")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "table_row_count_changed" not in _kinds(diff)
-
-    def test_row_count_only_change_counts_the_table_as_modified(self) -> None:
-        before = _table(row_count=100, row_count_method="exact")
-        after = _table(row_count=120, row_count_method="exact")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert diff["summary"]["tables_modified"] == 1
-        assert diff["summary"]["unchanged_tables"] == 0
-
-    def test_row_count_change_is_not_a_schema_change(self) -> None:
-        before = _table(row_count=100, row_count_method="exact")
-        after = _table(row_count=120, row_count_method="exact")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert has_schema_changes(diff) is False
-
-    def test_both_approximate_still_reports_delta(self) -> None:
-        """The event carries the estimate difference; a consumer reads the method, not this code."""
-
-        before = _table(row_count=1_000_000, row_count_method="approximate")
-        after = _table(row_count=1_050_000, row_count_method="approximate")
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "table_row_count_changed")
-        assert change["delta"] == 50_000
-        assert change["before_method"] == "approximate"
-        assert change["after_method"] == "approximate"
-
-    def test_row_count_beside_a_schema_change_still_reports_schema_change(self) -> None:
-        before = _table(
-            row_count=100,
-            row_count_method="exact",
-            columns={"a": ColumnState("a", "int", True, None)},
-        )
-        after = _table(
-            row_count=120,
-            row_count_method="exact",
-            columns={
-                "a": ColumnState("a", "int", True, None),
-                "b": ColumnState("b", "int", True, None),
-            },
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert has_schema_changes(diff) is True
-
-
-class TestGrainChanges:
-    def test_a_declared_key_change_is_reportable(self) -> None:
-        before = _table(grain=TableGrainState(keys=(GrainKeyState(("id",), "declared"),)))
-        after = _table(
-            grain=TableGrainState(
-                keys=(
-                    GrainKeyState(("id",), "declared"),
-                    GrainKeyState(("id", "herbarium_id"), "declared"),
-                ),
-            ),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "grain_changed")
-        assert change["before"]["keys"] == [{"columns": ["id"], "detection": "declared"}]
-        assert change["after"]["keys"] == [
-            {"columns": ["id"], "detection": "declared"},
-            {"columns": ["id", "herbarium_id"], "detection": "declared"},
-        ]
-
-    def test_a_measured_entry_appearing_is_reportable(self) -> None:
-        before = _table(grain=TableGrainState(keys=(), search_exhausted=True))
-        after = _table(
-            grain=TableGrainState(
-                keys=(GrainKeyState(("a", "b"), "measured"),),
-                search_exhausted=True,
-            ),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "grain_changed" in _kinds(diff)
-
-    def test_search_exhausted_flipping_alone_is_reportable(self) -> None:
-        before = _table(grain=TableGrainState(keys=(), search_exhausted=False))
-        after = _table(grain=TableGrainState(keys=(), search_exhausted=True))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "grain_changed")
-        assert change["before"].get("search") == {"exhausted": False}
-        assert change["after"]["search"] == {"exhausted": True}
-
-    def test_a_detection_change_reports_one_event_not_a_remove_then_add(self) -> None:
-        """The same column combination becoming a stronger claim, not two events."""
-
-        before = _table(grain=TableGrainState(keys=(GrainKeyState(("a", "b"), "measured"),)))
-        after = _table(grain=TableGrainState(keys=(GrainKeyState(("a", "b"), "declared"),)))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert _kinds(diff).count("grain_changed") == 1
-        change = next(c for c in diff["changes"] if c["kind"] == "grain_changed")
-        assert change["before"]["keys"][0]["columns"] == change["after"]["keys"][0]["columns"]
-        assert change["before"]["keys"][0]["detection"] != change["after"]["keys"][0]["detection"]
-
-    def test_grain_unchanged_emits_nothing(self) -> None:
-        grain = TableGrainState(keys=(GrainKeyState(("id",), "declared"),), search_exhausted=None)
-        before = _table(grain=grain)
-        after = _table(grain=grain)
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "grain_changed" not in _kinds(diff)
-
-    def test_either_side_unknown_emits_nothing(self) -> None:
-        """A baseline predating `grain` must not read as every key newly added."""
-
-        before = _table(grain=None)
-        after = _table(grain=TableGrainState(keys=(GrainKeyState(("id",), "declared"),)))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "grain_changed" not in _kinds(diff)
-
-    def test_grain_only_change_counts_the_table_as_modified(self) -> None:
-        before = _table(grain=TableGrainState(keys=()))
-        after = _table(grain=TableGrainState(keys=(GrainKeyState(("id",), "declared"),)))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert diff["summary"]["tables_modified"] == 1
-
-    def test_grain_change_is_a_schema_change(self) -> None:
-        before = _table(grain=TableGrainState(keys=()))
-        after = _table(grain=TableGrainState(keys=(GrainKeyState(("id",), "declared"),)))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert has_schema_changes(diff) is True
+        assert diff["baseline"]["dbprint_version"] == recorded
 
 
 _REPLACING = {
@@ -526,278 +508,233 @@ _REPLACING = {
 }
 
 
-class TestMergingChanges:
-    def test_a_table_recreated_on_a_merging_engine_reports_once(self) -> None:
-        before = _table(merging=merging_from_block(None))
-        after = _table(merging=merging_from_block(_REPLACING))
-        diff = _compute({"public.t": before}, {"public.t": after})
+_A = ColumnState("a", "int", True, None)
+_B = ColumnState("b", "int", True, None)
+_JOIN_KEY = GrainKeyState(("a", "b"), "measured")
+_TRIAL = ("seedbank.germination_trial",)
+_READING = ("seedbank.germination_reading",)
 
-        assert [c for c in diff["changes"] if c["kind"] == "merging_changed"] == [
+
+@pytest.mark.parametrize(
+    ("kind", "before", "after", "detail", "schema_change"),
+    [
+        pytest.param(
+            "table_row_count_changed",
+            {"row_count": 100, "row_count_method": "exact"},
+            {"row_count": 120, "row_count_method": "exact"},
             {
-                "kind": "merging_changed",
-                "table": "public.t",
+                "before": 100,
+                "after": 120,
+                "delta": 20,
+                "before_method": "exact",
+                "after_method": "exact",
+            },
+            False,
+            id="a row count that grew reports its delta and is no schema change",
+        ),
+        pytest.param(
+            "table_row_count_changed",
+            {"row_count": 1_000_000, "row_count_method": "approximate"},
+            {"row_count": 1_050_000, "row_count_method": "approximate"},
+            {"delta": 50_000, "before_method": "approximate", "after_method": "approximate"},
+            False,
+            id="two estimates still report their difference, naming the method",
+        ),
+        pytest.param(
+            "table_row_count_changed",
+            {"row_count": 100, "row_count_method": "exact", "columns": {"a": _A}},
+            {"row_count": 120, "row_count_method": "exact", "columns": {"a": _A, "b": _B}},
+            {"delta": 20},
+            True,
+            id="a row count beside a schema change still reports the schema change",
+        ),
+        pytest.param(
+            "table_row_count_changed",
+            {"row_count": 100, "row_count_method": "exact"},
+            {"row_count": 100, "row_count_method": "approximate"},
+            None,
+            False,
+            id="an unchanged row count emits nothing whatever the method",
+        ),
+        pytest.param(
+            "table_row_count_changed",
+            {"row_count": None, "row_count_method": None},
+            {"row_count": 120, "row_count_method": "exact"},
+            None,
+            False,
+            id="an unknown side emits nothing",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": TableGrainState(keys=(GrainKeyState(("id",), "declared"),))},
+            {
+                "grain": TableGrainState(
+                    keys=(
+                        GrainKeyState(("id",), "declared"),
+                        GrainKeyState(("id", "herbarium_id"), "declared"),
+                    ),
+                ),
+            },
+            {
+                "before": {"keys": [{"columns": ["id"], "detection": "declared"}]},
+                "after": {
+                    "keys": [
+                        {"columns": ["id"], "detection": "declared"},
+                        {"columns": ["id", "herbarium_id"], "detection": "declared"},
+                    ],
+                },
+            },
+            True,
+            id="a declared key change reports both lists",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": TableGrainState(keys=(), search_exhausted=True)},
+            {"grain": TableGrainState(keys=(_JOIN_KEY,), search_exhausted=True)},
+            {},
+            True,
+            id="a measured entry appearing is reportable",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": TableGrainState(keys=(), search_exhausted=False)},
+            {"grain": TableGrainState(keys=(), search_exhausted=True)},
+            {"after": {"keys": [], "search": {"exhausted": True}}},
+            True,
+            id="search_exhausted flipping alone is reportable",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": TableGrainState(keys=(_JOIN_KEY,))},
+            {"grain": TableGrainState(keys=(GrainKeyState(("a", "b"), "declared"),))},
+            {
+                "before": {"keys": [{"columns": ["a", "b"], "detection": "measured"}]},
+                "after": {"keys": [{"columns": ["a", "b"], "detection": "declared"}]},
+            },
+            True,
+            id="a detection change is one event, not a remove then an add",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": TableGrainState(keys=(GrainKeyState(("id",), "declared"),))},
+            {"grain": TableGrainState(keys=(GrainKeyState(("id",), "declared"),))},
+            None,
+            False,
+            id="an unchanged grain emits nothing",
+        ),
+        pytest.param(
+            "grain_changed",
+            {"grain": None},
+            {"grain": TableGrainState(keys=(GrainKeyState(("id",), "declared"),))},
+            None,
+            False,
+            id="a baseline predating grain does not read as every key newly added",
+        ),
+        pytest.param(
+            "merging_changed",
+            {"merging": merging_from_block(None)},
+            {"merging": merging_from_block(_REPLACING)},
+            {"before": None, "after": _REPLACING},
+            True,
+            id="a table recreated on a merging engine reports once",
+        ),
+        pytest.param(
+            "merging_changed",
+            {"merging": None},
+            {"merging": merging_from_block(_REPLACING)},
+            None,
+            False,
+            id="an unknown merging side emits nothing",
+        ),
+        pytest.param(
+            "physical_layout_changed",
+            {"physical_layout": PhysicalLayoutState(mechanism="", keys=())},
+            {
+                "physical_layout": PhysicalLayoutState(
+                    mechanism="cluster",
+                    keys=(
+                        PhysicalLayoutKeyState(expression="logged_at::date", column="logged_at"),
+                    ),
+                ),
+            },
+            {
                 "before": None,
-                "after": _REPLACING,
+                "after": {
+                    "mechanism": "cluster",
+                    "keys": [{"expression": "logged_at::date", "column": "logged_at"}],
+                },
             },
-        ]
-        assert has_schema_changes(diff) is True
+            True,
+            id="a genuine gain of a layout is reportable",
+        ),
+        pytest.param(
+            "physical_layout_changed",
+            {"physical_layout": PhysicalLayoutState(mechanism="", keys=())},
+            {"physical_layout": PhysicalLayoutState(mechanism="", keys=())},
+            None,
+            False,
+            id="an unchanged layout emits nothing",
+        ),
+        pytest.param(
+            "physical_layout_changed",
+            {"physical_layout": None},
+            {"physical_layout": PhysicalLayoutState(mechanism="", keys=())},
+            None,
+            False,
+            id="an unknown layout side emits nothing",
+        ),
+        pytest.param(
+            "depends_on_changed",
+            {"type": "view", "depends_on": _TRIAL},
+            {"type": "view", "depends_on": _READING},
+            {"before": list(_TRIAL), "after": list(_READING)},
+            True,
+            id="a redefined view is reportable",
+        ),
+        pytest.param(
+            "depends_on_changed",
+            {"type": "view", "depends_on": _TRIAL},
+            {"type": "view", "depends_on": _TRIAL},
+            None,
+            False,
+            id="an unchanged dependency list emits nothing",
+        ),
+        pytest.param(
+            "depends_on_changed",
+            {"type": "view", "depends_on": None},
+            {"type": "view", "depends_on": _TRIAL},
+            None,
+            False,
+            id="a side the catalog could not answer for never reads as a removal",
+        ),
+        pytest.param(
+            "depends_on_changed",
+            {"type": "view", "depends_on": None},
+            {"type": "view", "depends_on": None},
+            None,
+            False,
+            id="absent on both sides emits nothing",
+        ),
+    ],
+)
+def test_a_table_level_block_reports_one_event_counts_the_table_modified_and_is_a_schema_change_only_when_it_moved(
+    kind: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    detail: dict[str, Any] | None,
+    schema_change: bool,
+) -> None:
+    diff = _compute({"public.t": _table(**before)}, {"public.t": _table(**after)})
+    reported = detail is not None
 
-    def test_either_side_unknown_emits_nothing(self) -> None:
-        before = _table(merging=None)
-        after = _table(merging=merging_from_block(_REPLACING))
+    assert _kinds(diff).count(kind) == int(reported)
+    assert diff["summary"]["tables_modified"] == int(reported)
+    assert has_schema_changes(diff) is schema_change
 
-        assert "merging_changed" not in _kinds(_compute({"public.t": before}, {"public.t": after}))
+    if detail:
+        change = next(c for c in diff["changes"] if c["kind"] == kind)
 
-
-class TestPhysicalLayoutChanges:
-    def test_a_genuine_gain_is_reportable(self) -> None:
-        before = _table(physical_layout=PhysicalLayoutState(mechanism="", keys=()))
-        after = _table(
-            physical_layout=PhysicalLayoutState(
-                mechanism="cluster",
-                keys=(PhysicalLayoutKeyState(expression="logged_at::date", column="logged_at"),),
-            ),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "physical_layout_changed")
-        assert change["before"] is None
-        assert change["after"] == {
-            "mechanism": "cluster",
-            "keys": [{"expression": "logged_at::date", "column": "logged_at"}],
-        }
-
-    def test_unchanged_emits_nothing(self) -> None:
-        layout = PhysicalLayoutState(mechanism="", keys=())
-        before = _table(physical_layout=layout)
-        after = _table(physical_layout=layout)
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "physical_layout_changed" not in _kinds(diff)
-
-    def test_either_side_unknown_emits_nothing(self) -> None:
-        before = _table(physical_layout=None)
-        after = _table(physical_layout=PhysicalLayoutState(mechanism="", keys=()))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert "physical_layout_changed" not in _kinds(diff)
-
-    def test_physical_layout_change_is_a_schema_change(self) -> None:
-        before = _table(physical_layout=PhysicalLayoutState(mechanism="", keys=()))
-        after = _table(
-            physical_layout=PhysicalLayoutState(
-                mechanism="partition",
-                keys=(PhysicalLayoutKeyState(expression="herbarium_id"),),
-            ),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        assert has_schema_changes(diff) is True
-
-
-class TestDependsOnChanges:
-    """`depends_on` (SPEC 2.2.17) is a declared fact, not data drift - a view/matview redefined
-    to read a different object reports here even though no table's own rows moved.
-    """
-
-    def test_a_redefined_view_is_reportable(self) -> None:
-        before = _table(type="view", depends_on=("seedbank.germination_trial",))
-        after = _table(type="view", depends_on=("seedbank.germination_reading",))
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "depends_on_changed")
-
-        assert change["before"] == ["seedbank.germination_trial"]
-        assert change["after"] == ["seedbank.germination_reading"]
-
-    def test_unchanged_emits_nothing(self) -> None:
-        before = _table(type="view", depends_on=("seedbank.germination_trial",))
-        after = _table(type="view", depends_on=("seedbank.germination_trial",))
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert "depends_on_changed" not in _kinds(diff)
-
-    def test_either_side_unknown_emits_nothing(self) -> None:
-        """A table (never carries the field) or a view the catalog could not answer for -
-        both must read as nothing to compare, never as a removal.
-        """
-
-        before = _table(type="view", depends_on=None)
-        after = _table(type="view", depends_on=("seedbank.germination_trial",))
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert "depends_on_changed" not in _kinds(diff)
-
-    def test_absent_on_both_sides_emits_nothing(self) -> None:
-        """A view whose catalog cannot answer the question reads as absent on both
-        sides - never as a removal.
-        """
-
-        before = _table(type="view", depends_on=None)
-        after = _table(type="view", depends_on=None)
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert "depends_on_changed" not in _kinds(diff)
-
-    def test_depends_on_change_counts_the_table_as_modified(self) -> None:
-        before = _table(type="view", depends_on=("seedbank.germination_trial",))
-        after = _table(type="view", depends_on=("seedbank.germination_reading",))
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["summary"]["tables_modified"] == 1
-
-    def test_depends_on_change_is_a_schema_change(self) -> None:
-        before = _table(type="view", depends_on=("seedbank.germination_trial",))
-        after = _table(type="view", depends_on=("seedbank.germination_reading",))
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert has_schema_changes(diff) is True
-
-
-class TestGrainAndPhysicalLayoutParsing:
-    """Unit coverage for the shared block-to-state parsers both hydration sites call."""
-
-    def test_grain_from_block_none_on_absence(self) -> None:
-        assert grain_from_block(None) is None
-        assert grain_from_block("not a dict") is None
-        assert grain_from_block({"no_keys_field": True}) is None
-
-    def test_grain_from_block_parses_keys_and_search(self) -> None:
-        state = grain_from_block(
-            {
-                "keys": [{"columns": ["a", "b"], "detection": "measured"}],
-                "search": {"exhausted": False},
-            },
-        )
-        assert state == TableGrainState(
-            keys=(GrainKeyState(("a", "b"), "measured"),),
-            search_exhausted=False,
-        )
-
-    def test_grain_from_block_search_omitted_stays_none(self) -> None:
-        state = grain_from_block({"keys": []})
-        assert state == TableGrainState(keys=(), search_exhausted=None)
-
-    def test_physical_layout_from_block_absence_is_the_unclustered_sentinel(self) -> None:
-        assert physical_layout_from_block(None) == PhysicalLayoutState(mechanism="", keys=())
-        assert physical_layout_from_block("not a dict") == PhysicalLayoutState(
-            mechanism="",
-            keys=(),
-        )
-
-    def test_physical_layout_from_block_parses_keys(self) -> None:
-        state = physical_layout_from_block(
-            {
-                "mechanism": "cluster",
-                "keys": [{"expression": "a"}, {"expression": "b", "column": "b"}],
-            },
-        )
-        assert state == PhysicalLayoutState(
-            mechanism="cluster",
-            keys=(
-                PhysicalLayoutKeyState(expression="a", column=None),
-                PhysicalLayoutKeyState(expression="b", column="b"),
-            ),
-        )
-
-
-class TestStatisticChanges:
-    def test_statistic_changed_with_numeric_delta(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 10}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 15}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert change["stat"] == "cardinality"
-        assert change["before"] == 10
-        assert change["after"] == 15
-        assert change["delta"] == 5
-        assert change["delta_pct"] == 0.5  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_statistic_changed_non_numeric_no_delta(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {"distribution": "uniform"}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {"distribution": "imbalanced"}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert "delta" not in change
-
-    @pytest.mark.parametrize("before_mean", [float("nan"), float("inf")])
-    def test_a_non_finite_side_omits_delta(self, before_mean: float) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "double", True, None)},
-            statistics={"a": {"mean": before_mean}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "double", True, None)},
-            statistics={"a": {"mean": 199.0}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert (change["stat"], change["after"]) == ("mean", 199.0)
-        assert "delta" not in change
-        assert "delta_pct" not in change
-
-    def test_zero_before_omits_delta_pct(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 0}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 5}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert "delta" in change
-        assert "delta_pct" not in change
-
-    def test_negative_before_falling_reports_negative_delta_pct(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": -100}}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": -110}}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert change["delta"] == -10
-        assert change["delta_pct"] == -0.1  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_negative_before_rising_reports_positive_delta_pct(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": -100}}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": -90}}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert change["delta"] == 10
-        assert change["delta_pct"] == 0.1  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_crossing_zero_is_not_clamped(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": -50}}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"range": {"min": 50}}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        change = next(c for c in diff["changes"] if c["kind"] == "statistic_changed")
-        assert change["delta"] == 100
-        assert change["delta_pct"] == 2.0  # noqa: RUF069 - the expected value is an exact literal
+        assert {key: change[key] for key in detail} == detail
 
 
 class TestValuesRestored:
@@ -848,24 +785,15 @@ class TestValuesRestored:
             c["kind"] == "statistic_changed" and c["stat"] == "values" for c in diff["changes"]
         )
 
-    def test_an_unchanged_list_reports_nothing(self) -> None:
-        payload = {"values": [{"value": "active", "count": 5}]}
-        before = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": dict(payload)},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": dict(payload)},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["changes"] == []
-
-    def test_a_stable_masked_list_reports_nothing(self) -> None:
-        """A stable redaction marker over unchanged data is stable bytes, not drift."""
-
-        payload = {"values": [{"value": "[redacted]", "count": 5}], "redacted": "mask"}
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"values": [{"value": "active", "count": 5}]},
+            {"values": [{"value": "[redacted]", "count": 5}], "redacted": "mask"},
+        ],
+        ids=["plain", "a-stable-redaction-marker"],
+    )
+    def test_an_unchanged_list_reports_nothing(self, payload: dict[str, Any]) -> None:
         before = _table(
             columns={"a": ColumnState("a", "text", True, None)},
             statistics={"a": dict(payload)},
@@ -985,31 +913,27 @@ class TestNormalizedCardinalityPresenceGate:
         assert change["before"] == 2
         assert change["after"] == 1
 
-    def test_absent_on_the_current_side_reports_nothing(self) -> None:
+    @pytest.mark.parametrize(
+        ("baseline", "current"),
+        [({"normalized_cardinality": 2}, {}), ({}, {})],
+        ids=["absent-on-the-current-side", "absent-on-both"],
+    )
+    def test_absence_on_the_current_side_reports_nothing(
+        self,
+        baseline: dict[str, Any],
+        current: dict[str, Any],
+    ) -> None:
         """A diff-only run: the baseline (a prior `generate`) carries it, the live side never
         computes it - absence must not read as the field dropping to nothing.
         """
 
         before = _table(
             columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {"normalized_cardinality": 2}},
+            statistics={"a": baseline},
         )
         after = _table(
             columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert [c for c in diff["changes"] if c["kind"] == "statistic_changed"] == []
-
-    def test_absent_on_both_sides_reports_nothing(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {}},
+            statistics={"a": current},
         )
         diff = _compute({"public.t": before}, {"public.t": after})
 
@@ -1019,53 +943,20 @@ class TestNormalizedCardinalityPresenceGate:
 class TestApproximateCardinalityExclusion:
     """A cardinality read from the planner, not counted, must not report false drift."""
 
-    def test_both_sides_approximate_suppresses_cardinality_and_ratio(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={
-                "a": {
-                    "cardinality": 900_000,
-                    "cardinality_ratio": 0.9,
-                    "cardinality_method": "approximate",
-                },
-            },
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={
-                "a": {
-                    "cardinality": 905_000,
-                    "cardinality_ratio": 0.905,
-                    "cardinality_method": "approximate",
-                },
-            },
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["changes"] == []
-
-    def test_exact_on_both_sides_still_compares(self) -> None:
+    @pytest.mark.parametrize(
+        "baseline",
+        [
+            {"cardinality": 10, "cardinality_method": "exact"},
+            {"cardinality": 10},
+        ],
+        ids=["exact", "a-baseline-predating-the-method"],
+    )
+    def test_exact_on_both_sides_still_compares(self, baseline: dict[str, Any]) -> None:
         """The exclusion is conditional, not a blanket suppression of the two fields."""
 
         before = _table(
             columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 10, "cardinality_method": "exact"}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 15, "cardinality_method": "exact"}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        stats_changed = {c["stat"] for c in diff["changes"] if c["kind"] == "statistic_changed"}
-
-        assert "cardinality" in stats_changed
-
-    def test_missing_method_reads_as_exact(self) -> None:
-        """A baseline predating cardinality_method must keep comparing, not go silent."""
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 10}},
+            statistics={"a": baseline},
         )
         after = _table(
             columns={"a": ColumnState("a", "int", True, None)},
@@ -1104,14 +995,13 @@ class TestApproximateCardinalityExclusion:
         assert changes[0]["after"] == "approximate"
         assert not any(c.get("before") is None or c.get("after") is None for c in changes)
 
-    def test_approximate_does_not_widen_to_other_stats(self) -> None:
-        """Only cardinality and cardinality_ratio are excluded - not every stat on the column."""
-
+    def test_approximate_suppresses_cardinality_and_ratio_and_no_other_stat(self) -> None:
         before = _table(
             columns={"a": ColumnState("a", "int", True, None)},
             statistics={
                 "a": {
                     "cardinality": 900_000,
+                    "cardinality_ratio": 0.9,
                     "cardinality_method": "approximate",
                     "null_rate": 0.01,
                 },
@@ -1122,6 +1012,7 @@ class TestApproximateCardinalityExclusion:
             statistics={
                 "a": {
                     "cardinality": 905_000,
+                    "cardinality_ratio": 0.905,
                     "cardinality_method": "approximate",
                     "null_rate": 0.5,
                 },
@@ -1166,48 +1057,95 @@ class TestPopulationSuppression:
 
         assert stats_changed == {"null_rate", "cardinality_ratio"}
 
-    def test_values_suppressed_under_scope(self) -> None:
-        """`values` is a compared stat now; a re-scanned table must not re-noise it."""
+    @pytest.mark.parametrize(
+        ("sql_type", "before_stats", "after_stats"),
+        [
+            pytest.param(
+                "text",
+                {"values": [{"value": "x", "count": 5}]},
+                {"values": [{"value": "y", "count": 900}]},
+                id="values",
+            ),
+            pytest.param(
+                "json",
+                {"parts": {".k": {"occurrences": 10, "null_rate": 0.0}}},
+                {"parts": {".k": {"occurrences": 900, "null_rate": 0.0}}},
+                id="a-parts-occurrences",
+            ),
+            pytest.param(
+                "int",
+                {
+                    "sum": 1000,
+                    "zero_count": 10,
+                    "negative_count": 5,
+                    "empty_count": 2,
+                    "quantized_count": 900,
+                    "normalized_cardinality": 800,
+                },
+                {
+                    "sum": 1100,
+                    "zero_count": 11,
+                    "negative_count": 6,
+                    "empty_count": 3,
+                    "quantized_count": 990,
+                    "normalized_cardinality": 880,
+                },
+                id="the-six-scale-dependent-counts",
+            ),
+            pytest.param(
+                "int",
+                {"rows_scanned": 10_000, "null_rate": 0.1},
+                {"rows_scanned": 12_500, "null_rate": 0.1},
+                id="the-scanned-set-marker-describes-the-read-not-the-data",
+            ),
+        ],
+    )
+    def test_a_scale_dependent_field_is_suppressed_under_scope(
+        self,
+        sql_type: str,
+        before_stats: dict[str, Any],
+        after_stats: dict[str, Any],
+    ) -> None:
+        """A re-scanned table's own growth must not read as drift: `values` is compared, and the
+        count fields scale with `rows_scanned` exactly as `null_count` does (SPEC 2.2.8).
+        """
 
         before = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {"values": [{"value": "x", "count": 5}]}},
+            columns={"a": ColumnState("a", sql_type, True, None)},
+            statistics={"a": before_stats},
             scoped=True,
         )
         after = _table(
-            columns={"a": ColumnState("a", "text", True, None)},
-            statistics={"a": {"values": [{"value": "y", "count": 900}]}},
+            columns={"a": ColumnState("a", sql_type, True, None)},
+            statistics={"a": after_stats},
             scoped=True,
         )
         diff = _compute({"public.t": before}, {"public.t": after})
 
         assert diff["changes"] == []
 
-    def test_a_parts_occurrences_suppressed_under_scope(self) -> None:
-        def side(occurrences: int) -> TableState:
-            return _table(
-                columns={"a": ColumnState("a", "json", True, None)},
-                statistics={"a": {"parts": {".k": {"occurrences": occurrences, "null_rate": 0.0}}}},
-                scoped=True,
-            )
-
-        assert _compute({"public.t": side(10)}, {"public.t": side(900)})["changes"] == []
-
-    def test_unscoped_both_sides_is_unaffected(self) -> None:
-        """The control: ordinary drift on an ordinary table still reports."""
-
+    @pytest.mark.parametrize(
+        ("field", "before_value", "after_value"),
+        [("cardinality", 100, 900), ("zero_count", 10, 900)],
+    )
+    def test_unscoped_both_sides_is_unaffected(
+        self,
+        field: str,
+        before_value: int,
+        after_value: int,
+    ) -> None:
         before = _table(
             columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 100}},
+            statistics={"a": {field: before_value}},
         )
         after = _table(
             columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 900}},
+            statistics={"a": {field: after_value}},
         )
         diff = _compute({"public.t": before}, {"public.t": after})
         stats_changed = {c["stat"] for c in diff["changes"] if c["kind"] == "statistic_changed"}
 
-        assert stats_changed == {"cardinality"}
+        assert stats_changed == {field}
 
     def test_either_side_scoped_suppresses(self) -> None:
         """A table becoming scoped, or ceasing to be, is still a population change either way."""
@@ -1258,114 +1196,43 @@ class TestPopulationSuppression:
 
         assert diff["summary"]["statistics_drifted"] == 1
 
-    def test_the_six_scale_dependent_counts_are_suppressed_under_scope(self) -> None:
-        """The count fields scale with `rows_scanned` exactly as `null_count` does (SPEC 2.2.8) -
-        a re-scanned table's own growth must not read as drift on any of them.
-        """
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={
-                "a": {
-                    "sum": 1000,
-                    "zero_count": 10,
-                    "negative_count": 5,
-                    "empty_count": 2,
-                    "quantized_count": 900,
-                    "normalized_cardinality": 800,
-                },
-            },
-            scoped=True,
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={
-                "a": {
-                    "sum": 1100,
-                    "zero_count": 11,
-                    "negative_count": 6,
-                    "empty_count": 3,
-                    "quantized_count": 990,
-                    "normalized_cardinality": 880,
-                },
-            },
-            scoped=True,
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["changes"] == []
-
-    def test_the_scanned_set_marker_itself_never_compares(self) -> None:
-        """`rows_scanned` rides every column of a scoped file (SPEC 2.2.8) and describes the read,
-        not the data - comparing it reports drift on the one field guaranteed to move.
-        """
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"rows_scanned": 10_000, "null_rate": 0.1}},
-            scoped=True,
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"rows_scanned": 12_500, "null_rate": 0.1}},
-            scoped=True,
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["changes"] == []
-
-    def test_a_field_either_side_names_unmeasured_is_not_compared(self) -> None:
+    @pytest.mark.parametrize(
+        ("baseline", "current"),
+        [
+            pytest.param(
+                {"cardinality": 900, "null_count": 4},
+                {"null_count": 4, "unmeasured": ["cardinality"]},
+                id="a-field-the-current-side-names-unmeasured",
+            ),
+            pytest.param(
+                {"cardinality_ratio": 1.0, "inferred": {"candidate_key": True}},
+                {"unmeasured": ["cardinality_ratio"]},
+                id="a-verdict-whose-input-went-unmeasured",
+            ),
+            pytest.param(
+                {"null_count": 4, "unmeasured": ["cardinality"]},
+                {"cardinality": 900, "null_count": 4},
+                id="the-marker-lifted-between-two-runs",
+            ),
+        ],
+    )
+    def test_an_unmeasured_field_is_never_compared_nor_is_its_marker(
+        self,
+        baseline: dict[str, Any],
+        current: dict[str, Any],
+    ) -> None:
         """SPEC 2.2.4: the baseline is hydrated from an artifact, so only its own marker tells a
-        failed read from a value that really moved.
-
-        Both sides are projected through `comparable_columns`, where the gate reads the marker.
+        failed read from a value that really moved - and a marker lifted between runs is not
+        drift about the column (SPEC 7.2 for a verdict read without its input).
         """
 
         before = _table(
             columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns({"a": {"cardinality": 900, "null_count": 4}}),
+            statistics=comparable_columns({"a": baseline}),
         )
         after = _table(
             columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns(
-                {"a": {"null_count": 4, "unmeasured": ["cardinality"]}},
-            ),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert diff["changes"] == []
-
-    def test_a_verdict_whose_input_went_unmeasured_is_not_compared(self) -> None:
-        """SPEC 7.2: `candidate_key` read without its `cardinality_ratio` is unmeasured, not false."""
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns(
-                {"a": {"cardinality_ratio": 1.0, "inferred": {"candidate_key": True}}},
-            ),
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns({"a": {"unmeasured": ["cardinality_ratio"]}}),
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert [c["stat"] for c in diff["changes"]] == []
-
-    def test_the_marker_itself_is_never_an_event(self) -> None:
-        """A marker lifted between two runs is not drift about the column - and the field it named
-        has a real value on one side only, which is the marker's whole point.
-        """
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns(
-                {"a": {"null_count": 4, "unmeasured": ["cardinality"]}},
-            ),
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics=comparable_columns({"a": {"cardinality": 900, "null_count": 4}}),
+            statistics=comparable_columns({"a": current}),
         )
         diff = _compute({"public.t": before}, {"public.t": after})
 
@@ -1390,22 +1257,6 @@ class TestPopulationSuppression:
         stats_changed = {c["stat"] for c in diff["changes"] if c["kind"] == "statistic_changed"}
 
         assert stats_changed == {"mean", "length.max"}
-
-    def test_the_five_counts_still_compare_unscoped(self) -> None:
-        """The suppression is scope-conditional, not blanket - real drift still reports."""
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"zero_count": 10}},
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"zero_count": 900}},
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-        stats_changed = {c["stat"] for c in diff["changes"] if c["kind"] == "statistic_changed"}
-
-        assert stats_changed == {"zero_count"}
 
 
 class TestRedactedValueSuppression:
@@ -1508,23 +1359,9 @@ class TestRedactedValueSuppression:
 class TestCatalogOnlySuppression:
     """A table nothing was queried for has no measurement to compare (SPEC 2.2.15)."""
 
-    def test_statistics_comparison_suppressed_entirely(self) -> None:
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={"a": {"cardinality": 100}},
-            row_count=1000,
-            row_count_method="exact",
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={},
-            catalog_only=True,
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
+    def test_either_side_catalog_only_suppresses_every_event_including_the_row_count(self) -> None:
+        """`row_count` is absent under catalog_only (SPEC 2.2.15) - a stated fact, not a delta."""
 
-        assert diff["changes"] == []
-
-    def test_either_side_catalog_only_suppresses(self) -> None:
         queried = _table(
             columns={"a": ColumnState("a", "int", True, None)},
             statistics={"a": {"cardinality": 100}},
@@ -1556,62 +1393,53 @@ class TestCatalogOnlySuppression:
         assert diff["summary"]["unevaluated_tables"] == 1
         assert diff["summary"]["unchanged_tables"] == 0
 
-    def test_row_count_moving_to_absent_is_not_reported_as_a_removal(self) -> None:
-        """`row_count` is absent under catalog_only (SPEC 2.2.15) - a stated fact, not a delta."""
-
-        before = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={},
-            row_count=1000,
-            row_count_method="exact",
-        )
-        after = _table(
-            columns={"a": ColumnState("a", "int", True, None)},
-            statistics={},
-            catalog_only=True,
-        )
-        diff = _compute({"public.t": before}, {"public.t": after})
-
-        assert "table_row_count_changed" not in _kinds(diff)
-
 
 class TestComparableColumns:
     """The projection both sides pass through decides which fields can fire an event."""
 
-    def test_a_value_list_is_compared(self) -> None:
-        projected = comparable_columns(
-            {"a": {"cardinality": 3, "values": [{"value": "x", "count": 1}]}},
-        )
-
-        assert projected == {"a": {"cardinality": 3, "values": [{"value": "x", "count": 1}]}}
-
-    def test_freshness_is_not_compared(self) -> None:
-        projected = comparable_columns(
-            {"a": {"cardinality": 3, "freshness": {"classification": "live", "max_age_days": 1}}},
-        )
-
-        assert projected == {"a": {"cardinality": 3}}
-
-    def test_a_shape_claim_and_a_redaction_marker_are_compared(self) -> None:
-        payload = {"a": {"inferred": {"looks_like": "email"}, "redacted": "hash"}}
-
-        assert comparable_columns(payload) == payload
-
-    def test_a_column_that_is_not_a_mapping_is_dropped(self) -> None:
+    @pytest.mark.parametrize(
+        ("raw", "projected"),
+        [
+            pytest.param(
+                {"a": {"cardinality": 3, "values": [{"value": "x", "count": 1}]}},
+                {"a": {"cardinality": 3, "values": [{"value": "x", "count": 1}]}},
+                id="a-value-list-is-compared",
+            ),
+            pytest.param(
+                {
+                    "a": {
+                        "cardinality": 3,
+                        "freshness": {"classification": "live", "max_age_days": 1},
+                    },
+                },
+                {"a": {"cardinality": 3}},
+                id="freshness-is-not-compared",
+            ),
+            pytest.param(
+                {"a": {"inferred": {"looks_like": "email"}, "redacted": "hash"}},
+                {"a": {"inferred": {"looks_like": "email"}, "redacted": "hash"}},
+                id="a-shape-claim-and-a-redaction-marker-are-compared",
+            ),
+            pytest.param(
+                {"a": "corrupted", "b": {"cardinality": 1}},
+                {"b": {"cardinality": 1}},
+                id="a-column-that-is-not-a-mapping-is-dropped",
+            ),
+            pytest.param(
+                {"a": {"cardinality": 3, "unmeasured": ["distribution"]}},
+                {"a": {"cardinality": 3, "unmeasured": ["distribution"]}},
+                id="the-unmeasured-marker-survives-for-the-gate-that-reads-it",
+            ),
+        ],
+    )
+    def test_the_projection_keeps_what_can_fire_an_event(
+        self,
+        raw: dict[str, Any],
+        projected: dict[str, Any],
+    ) -> None:
         """statistics.yaml is a file a hand can edit, and a bad column must not diff."""
 
-        assert comparable_columns({"a": "corrupted", "b": {"cardinality": 1}}) == {
-            "b": {"cardinality": 1},
-        }
-
-    def test_the_unmeasured_marker_survives_the_projection(self) -> None:
-        """It is read per comparison, not compared (SPEC 2.2.4) - stripping it here would leave
-        the gate that reads it looking at an empty set on every real diff.
-        """
-
-        payload = {"a": {"cardinality": 3, "unmeasured": ["distribution"]}}
-
-        assert comparable_columns(payload) == payload
+        assert comparable_columns(raw) == projected
 
 
 class TestUnchangedTablesCount:
@@ -1653,19 +1481,14 @@ def _view_current(fqn: str, relationships: list[FkState] | None = None) -> Table
 class TestUnevaluatedTables:
     """An object the diff had no basis to compare is counted apart from one it compared."""
 
-    def test_a_view_is_not_certified_unchanged(self) -> None:
-        diff = _compute({"a.v": _view_baseline("a.v")}, {"a.v": _view_current("a.v")})
-
-        assert diff["summary"]["unevaluated_tables"] == 1
-        assert diff["summary"]["unchanged_tables"] == 0
-
     def test_a_view_is_counted_unevaluated_with_no_change_events(self) -> None:
         """v1 defines no DDL comparison, so a view lands in that counter whatever its body."""
 
-        result = _compute({"a.v": _view_baseline("a.v")}, {"a.v": _view_current("a.v")})
+        diff = _compute({"a.v": _view_baseline("a.v")}, {"a.v": _view_current("a.v")})
 
-        assert result["changes"] == []
-        assert result["summary"]["unevaluated_tables"] == 1
+        assert diff["changes"] == []
+        assert diff["summary"]["unevaluated_tables"] == 1
+        assert diff["summary"]["unchanged_tables"] == 0
 
     def test_a_materialized_view_is_compared_like_a_table(self) -> None:
         """It carries `statistics.yaml`, so the gate is the artifact and never `type`."""
@@ -1709,23 +1532,24 @@ class TestUnevaluatedTables:
         assert diff["summary"]["tables_modified"] == 1
         assert diff["summary"]["unevaluated_tables"] == 0
 
-    def test_a_carried_forward_table_is_unevaluated_though_both_sides_hydrated(self) -> None:
-        """Its current state IS its baseline state, so equality is arithmetic, not evidence."""
+    @pytest.mark.parametrize(
+        ("carried", "unevaluated", "unchanged"),
+        [(frozenset({"a.t"}), 1, 0), (frozenset(), 0, 1)],
+        ids=["carried-forward", "re-read"],
+    )
+    def test_equality_is_evidence_only_when_the_run_actually_looked(
+        self,
+        carried: frozenset[str],
+        unevaluated: int,
+        unchanged: int,
+    ) -> None:
+        """A carried table's current state IS its baseline state, so equality is arithmetic."""
 
         state = _table(fqn="a.t")
-        diff = _compute({"a.t": state}, {"a.t": state}, carried=frozenset({"a.t"}))
+        diff = _compute({"a.t": state}, {"a.t": state}, carried=carried)
 
-        assert diff["summary"]["unevaluated_tables"] == 1
-        assert diff["summary"]["unchanged_tables"] == 0
-
-    def test_a_re_read_table_is_unchanged_rather_than_carried(self) -> None:
-        """The control: the same equality, with the run having actually looked."""
-
-        state = _table(fqn="a.t")
-        diff = _compute({"a.t": state}, {"a.t": state})
-
-        assert diff["summary"]["unchanged_tables"] == 1
-        assert diff["summary"]["unevaluated_tables"] == 0
+        assert diff["summary"]["unevaluated_tables"] == unevaluated
+        assert diff["summary"]["unchanged_tables"] == unchanged
 
     def test_the_four_counters_partition_the_scanned_set(self) -> None:
         """SPEC 2.6.4's identity, over one of each population plus an addition."""

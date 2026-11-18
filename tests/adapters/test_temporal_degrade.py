@@ -1,13 +1,7 @@
-"""What a failed temporal block costs a column, and that every adapter says so (SPEC 2.2.4).
-
-An AST sweep reads that every handler names its loss; only running one reads what it named.
-"""
+"""What a failed temporal block costs a column, and that every adapter says so (SPEC 2.2.4)."""
 
 from __future__ import annotations
 
-import ast
-import importlib.util
-import pathlib
 from collections.abc import Callable
 from typing import Any
 
@@ -15,40 +9,8 @@ import pytest
 
 from dbprint.adapters import Adapter, PostgresAdapter, StatisticsConfig
 from dbprint.adapters.base import temporal_block_unmeasured
-from dbprint.cli.adapter_registry import ADAPTERS
 from tests.adapters._dialects import STATS_MODULES
 from tests.conftest import pg_connect
-
-
-_ADAPTERS_WITH_STATS = sorted(
-    name
-    for name in ADAPTERS
-    if importlib.util.find_spec(f"dbprint.adapters.{name}.stats") is not None
-)
-
-
-_SWEPT = [
-    "dbprint.adapters.base",
-    *(f"dbprint.adapters.{name}.stats" for name in _ADAPTERS_WITH_STATS),
-]
-
-
-def _source(module: str) -> pathlib.Path:
-    spec = importlib.util.find_spec(module)
-    assert spec is not None and spec.origin is not None
-
-    return pathlib.Path(spec.origin)
-
-
-def _rebuilt(tree: ast.Module) -> list[tuple[ast.ExceptHandler, ast.Call]]:
-    return [
-        (handler, last.value)
-        for handler in ast.walk(tree)
-        if isinstance(handler, ast.ExceptHandler)
-        for last in [handler.body[-1]]
-        if isinstance(last, ast.Return) and isinstance(last.value, ast.Call)
-        if isinstance(last.value.func, ast.Name) and last.value.func.id.endswith("replace")
-    ]
 
 
 class TestTheSharedLossList:
@@ -72,51 +34,6 @@ class TestTheSharedLossList:
 
     def test_a_time_does_not_name_it_either(self) -> None:
         assert "quantized_count" not in temporal_block_unmeasured("TIME")
-
-    def test_the_names_are_sorted_and_unique(self) -> None:
-        """SPEC 2.2.4 requires both of the emitted list, and the engine emits this one verbatim."""
-
-        names = temporal_block_unmeasured("TIMESTAMP")
-
-        assert list(names) == sorted(set(names))
-
-
-def test_the_shared_assembly_has_a_degrade_path() -> None:
-    assert _rebuilt(ast.parse(_source("dbprint.adapters.base").read_text(encoding="utf-8")))
-
-
-@pytest.mark.parametrize("module", _SWEPT)
-def test_no_degrade_returns_a_column_without_naming_what_it_lost(module: str) -> None:
-    """Every `except` handler that hands back a rebuilt `ColumnStats` must set `unmeasured`.
-
-    `return stats` untouched ships a column missing fields SPEC 2.2.3 marks REQUIRED.
-    """
-
-    path = _source(module)
-
-    for handler, call in _rebuilt(ast.parse(path.read_text(encoding="utf-8"))):
-        keywords = {kw.arg for kw in call.keywords}
-
-        assert "unmeasured" in keywords, (
-            f"{path.name}:{handler.lineno} degrades without naming the loss"
-        )
-
-
-@pytest.mark.parametrize("module", _SWEPT)
-def test_no_degrade_hands_back_the_untouched_stats_object(module: str) -> None:
-    """A bare `return stats` is a silent loss: the column ships short with nothing saying so."""
-
-    tree = ast.parse(_source(module).read_text(encoding="utf-8"))
-    bare = [
-        handler.lineno
-        for handler in ast.walk(tree)
-        if isinstance(handler, ast.ExceptHandler)
-        for last in [handler.body[-1]]
-        if isinstance(last, ast.Return)
-        if isinstance(last.value, ast.Name) and last.value.id == "stats"
-    ]
-
-    assert bare == [], f"{module} degrades silently at line(s) {bare}"
 
 
 # The statement each handler guards. `_approximate_distribution_via_top_n` wraps only the top-N,

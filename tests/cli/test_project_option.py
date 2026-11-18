@@ -28,16 +28,6 @@ def project_dir(tmp_path: Path) -> Path:
     return root
 
 
-@pytest.fixture(autouse=True)
-def _elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test here runs where the project is unreachable by walking up - `--project` only."""
-
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
-    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
-
-
 @pytest.mark.parametrize("command", ["list", "context", "check"])
 def test_offline_readers_resolve_the_project_and_the_config_file(
     command: str,
@@ -92,13 +82,6 @@ def test_a_non_direct_child_is_refused_on_every_loader(project_dir: Path) -> Non
 
     assert "no .dbprint.yaml at" in result.output
     assert str(project_dir.parent / ".dbprint.yaml") in result.output
-
-
-def test_old_flag_name_is_an_unknown_option_everywhere(project_dir: Path) -> None:
-    result = CliRunner().invoke(main, ["list", "--project-dir", str(project_dir)])
-
-    assert result.exit_code == 2
-    assert "no such option" in result.output.lower()
 
 
 def test_init_carries_no_project_option() -> None:

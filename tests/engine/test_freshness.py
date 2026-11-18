@@ -10,31 +10,6 @@ from dbprint.config.duration import DurationError, format_threshold, parse_durat
 from dbprint.engine.freshness import evaluate, format_age
 
 
-class TestParseDuration:
-    def test_days(self) -> None:
-        assert parse_duration("7d") == 7.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_hours(self) -> None:
-        assert parse_duration("12h") == 0.5  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_minutes(self) -> None:
-        assert parse_duration("30m") == pytest.approx(30 / (24 * 60))
-
-    def test_seconds(self) -> None:
-        assert parse_duration("60s") == pytest.approx(60 / (24 * 3600))
-
-    def test_case_insensitive(self) -> None:
-        assert parse_duration("7D") == 7.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_invalid_grammar_raises(self) -> None:
-        with pytest.raises(DurationError):
-            parse_duration("1d12h")  # compound forms rejected
-
-    def test_invalid_unit_raises(self) -> None:
-        with pytest.raises(DurationError):
-            parse_duration("7x")
-
-
 _NOW = datetime(2026, 6, 10, 12, 0, 0, tzinfo=UTC)
 
 
@@ -48,103 +23,116 @@ def _ts(now: datetime, age_days: float) -> str:
     return (now - timedelta(days=age_days)).isoformat().replace("+00:00", "Z")
 
 
-class TestEvaluate:
-    def test_empty_manifest_returns_empty(self) -> None:
-        assert evaluate({}, 7.0, _NOW) == []
-
-    def test_recent_entries_not_stale(self) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, 2.0)))
-        assert evaluate(manifest, 7.0, _NOW) == []
-
-    def test_aged_entry_flagged(self) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, 10.0)))
-        stale = evaluate(manifest, 7.0, _NOW)
-        assert len(stale) == 1
-        assert stale[0].fqn == "a"
-        assert stale[0].age_days == pytest.approx(10.0)
-
-    @pytest.mark.parametrize(("max_age_days", "age"), [(7.0, 7.0), (0.0, 0.0)])
-    def test_an_entry_exactly_at_its_threshold_is_stale(
-        self,
-        max_age_days: float,
-        age: float,
-    ) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, age)))
-
-        assert [s.fqn for s in evaluate(manifest, max_age_days, _NOW)] == ["a"]
-
-    def test_missing_profiled_at_treated_as_unknown(self) -> None:
-        manifest = _manifest_with(("a", None))
-        stale = evaluate(manifest, 7.0, _NOW)
-        assert len(stale) == 1
-        assert stale[0].age_days == float("inf")
+@pytest.mark.parametrize(
+    ("text", "days"),
+    [("7d", 7.0), ("12h", 0.5), ("30m", 30 / (24 * 60)), ("60s", 60 / (24 * 3600)), ("7D", 7.0)],
+)
+def test_a_duration_reads_as_days_in_any_case(text: str, days: float) -> None:
+    assert parse_duration(text) == pytest.approx(days)
 
 
-class TestPerTableThreshold:
-    """`threshold_for` is how a per-table threshold reaches `evaluate`; without it every
-    entry is judged against the one run-level number.
-    """
-
-    def test_each_entry_is_judged_against_its_own_threshold(self) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, 3.0)), ("b", _ts(_NOW, 3.0)))
-        thresholds = {"a": 1.0, "b": 30.0}
-
-        stale = evaluate(manifest, 7.0, _NOW, threshold_for=thresholds.__getitem__)
-
-        assert [(s.fqn, s.max_age_days) for s in stale] == [("a", 1.0)]
-
-    def test_the_entry_carries_the_threshold_that_judged_it(self) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, 10.0)))
-
-        stale = evaluate(manifest, 7.0, _NOW, threshold_for=lambda _fqn: 2.0)
-
-        assert stale[0].max_age_days == 2.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_a_resolver_overrides_the_run_level_value(self) -> None:
-        """The positional value must not leak past a resolver that answered."""
-
-        manifest = _manifest_with(("a", _ts(_NOW, 10.0)))
-
-        assert evaluate(manifest, 7.0, _NOW, threshold_for=lambda _fqn: 30.0) == []
-
-    def test_an_unknown_age_still_carries_its_threshold(self) -> None:
-        manifest = _manifest_with(("a", None))
-
-        stale = evaluate(manifest, 7.0, _NOW, threshold_for=lambda _fqn: 2.0)
-
-        assert stale[0].age_days == float("inf")
-        assert stale[0].max_age_days == 2.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_without_a_resolver_every_entry_takes_the_run_level_value(self) -> None:
-        manifest = _manifest_with(("a", _ts(_NOW, 10.0)), ("b", _ts(_NOW, 10.0)))
-
-        stale = evaluate(manifest, 7.0, _NOW)
-
-        assert {s.max_age_days for s in stale} == {7.0}
+@pytest.mark.parametrize("text", ["1d12h", "7x"])
+def test_a_compound_or_unknown_unit_is_refused(text: str) -> None:
+    with pytest.raises(DurationError):
+        parse_duration(text)
 
 
-class TestFormatAge:
-    def test_days_and_hours(self) -> None:
-        assert format_age(2.5) == "2d 12h"
+@pytest.mark.parametrize(
+    ("entries", "max_age_days", "stale"),
+    [
+        pytest.param([], 7.0, [], id="an empty manifest"),
+        pytest.param([("a", 2.0)], 7.0, [], id="a recent entry is not stale"),
+        pytest.param([("a", 10.0)], 7.0, [("a", 10.0)], id="an aged entry is flagged"),
+        pytest.param(
+            [("a", 7.0)],
+            7.0,
+            [("a", 7.0)],
+            id="an entry exactly at its threshold is stale",
+        ),
+        pytest.param([("a", 0.0)], 0.0, [("a", 0.0)], id="a zero threshold flags a fresh entry"),
+        pytest.param(
+            [("a", None)],
+            7.0,
+            [("a", float("inf"))],
+            id="a missing profiled_at is unknown",
+        ),
+    ],
+)
+def test_an_entry_is_stale_when_its_age_reaches_the_threshold(
+    entries: list[tuple[str, float | None]],
+    max_age_days: float,
+    stale: list[tuple[str, float]],
+) -> None:
+    manifest = _manifest_with(
+        *((fqn, None if age is None else _ts(_NOW, age)) for fqn, age in entries),
+    )
 
-    def test_sub_day_in_hours(self) -> None:
-        assert format_age(0.25) == "6.0h"
-
-    def test_infinity_renders_unknown(self) -> None:
-        assert format_age(float("inf")) == "unknown"
+    assert [(s.fqn, s.age_days) for s in evaluate(manifest, max_age_days, _NOW)] == [
+        (fqn, pytest.approx(age)) for fqn, age in stale
+    ]
 
 
-class TestFormatThreshold:
-    def test_a_value_from_a_flag_round_trips(self) -> None:
-        """A threshold is a configured value - `--max-age 12h` must render back as `12h`,
-        not the compound `12.0h`/`0d 12h` shape `format_age` uses for a measured age.
-        """
+@pytest.mark.parametrize(
+    ("entries", "thresholds", "judged"),
+    [
+        pytest.param(
+            [("a", 3.0), ("b", 3.0)],
+            {"a": 1.0, "b": 30.0},
+            [("a", 1.0)],
+            id="each entry is judged against its own threshold",
+        ),
+        pytest.param(
+            [("a", 10.0)],
+            {"a": 2.0},
+            [("a", 2.0)],
+            id="the entry carries the threshold that judged it",
+        ),
+        pytest.param([("a", 10.0)], {"a": 30.0}, [], id="a resolver overrides the run-level value"),
+        pytest.param(
+            [("a", None)],
+            {"a": 2.0},
+            [("a", 2.0)],
+            id="an unknown age still carries its threshold",
+        ),
+        pytest.param(
+            [("a", 10.0), ("b", 10.0)],
+            None,
+            [("a", 7.0), ("b", 7.0)],
+            id="without a resolver every entry takes the run-level value",
+        ),
+    ],
+)
+def test_a_per_table_threshold_reaches_evaluate_through_the_resolver(
+    entries: list[tuple[str, float | None]],
+    thresholds: dict[str, float] | None,
+    judged: list[tuple[str, float]],
+) -> None:
+    manifest = _manifest_with(
+        *((fqn, None if age is None else _ts(_NOW, age)) for fqn, age in entries),
+    )
+    resolver = None if thresholds is None else thresholds.__getitem__
+    stale = evaluate(manifest, 7.0, _NOW, threshold_for=resolver)
 
-        for text in ("7d", "12h", "30m", "45s"):
-            assert format_threshold(parse_duration(text)) == text
+    assert [(s.fqn, s.max_age_days) for s in stale] == judged
 
-    def test_whole_days_render_as_days_not_hours(self) -> None:
-        assert format_threshold(2.0) == "2d"
 
-    def test_sub_day_renders_in_the_finest_exact_unit(self) -> None:
-        assert format_threshold(0.5) == "12h"
+@pytest.mark.parametrize(
+    ("age", "text"),
+    [(2.5, "2d 12h"), (0.25, "6.0h"), (float("inf"), "unknown")],
+    ids=["days and hours", "sub-day in hours", "infinity reads unknown"],
+)
+def test_an_age_reads_as_days_hours_or_unknown(age: float, text: str) -> None:
+    assert format_age(age) == text
+
+
+@pytest.mark.parametrize(
+    ("days", "text"),
+    [(7.0, "7d"), (0.5, "12h"), (30 / (24 * 60), "30m"), (45 / (24 * 3600), "45s"), (2.0, "2d")],
+)
+def test_a_configured_threshold_renders_back_in_the_finest_exact_unit(
+    days: float,
+    text: str,
+) -> None:
+    """`--max-age 12h` must render back as `12h`, not the compound shape a measured age uses."""
+
+    assert format_threshold(days) == text

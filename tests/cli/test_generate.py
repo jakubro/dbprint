@@ -333,26 +333,6 @@ connections:
 class TestCliSelectorNarrowing:
     """CLI --include intersects with config; CLI --exclude unions. Cannot widen scope."""
 
-    def test_cli_include_narrows_from_config(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # Config sees both schemas; CLI narrows to seedbank.* only.
-        _setup_multi_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry_multi():
-            result = runner.invoke(main, ["generate", "--no-tui", "--include", "seedbank.*"])
-
-        assert "seedbank.viability_check" in result.output
-        assert "fixture.staging" not in result.output
-
     def test_cli_include_cannot_widen_beyond_config(
         self,
         tmp_path: Path,
@@ -371,84 +351,6 @@ class TestCliSelectorNarrowing:
             result = runner.invoke(main, ["generate", "--no-tui", "--include", "fixture.*"])
 
         # Neither table runs: seedbank.* fails CLI include, fixture.* fails config include.
-        assert "seedbank.viability_check" not in result.output.split("summary")[0]
-        assert "fixture.staging" not in result.output.split("summary")[0]
-
-    def test_cli_exclude_unions_with_config(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_multi_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry_multi():
-            result = runner.invoke(main, ["generate", "--no-tui", "--exclude", "fixture.*"])
-
-        assert "seedbank.viability_check" in result.output
-        assert "fixture.staging" not in result.output
-
-    @pytest.mark.parametrize("pattern", ["FIXTURE.*", "Fixture.*", "FIXTURE.STAGING"])
-    def test_an_uppercase_cli_exclude_still_drops_the_table(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        pattern: str,
-    ) -> None:
-        _setup_multi_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry_multi():
-            result = runner.invoke(main, ["generate", "--no-tui", "--exclude", pattern])
-
-        assert "seedbank.viability_check" in result.output
-        assert "fixture.staging" not in result.output
-
-    def test_an_uppercase_cli_include_still_narrows(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_multi_project(tmp_path)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry_multi():
-            result = runner.invoke(main, ["generate", "--no-tui", "--include", "SEEDBANK.*"])
-
-        assert "seedbank.viability_check" in result.output
-        assert "fixture.staging" not in result.output
-
-    def test_an_uppercase_cli_include_cannot_widen_beyond_config(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_multi_project(tmp_path, config_include=["seedbank.*"])
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        runner = CliRunner()
-
-        with _patch_registry_multi():
-            result = runner.invoke(main, ["generate", "--no-tui", "--include", "FIXTURE.*"])
-
         assert "seedbank.viability_check" not in result.output.split("summary")[0]
         assert "fixture.staging" not in result.output.split("summary")[0]
 

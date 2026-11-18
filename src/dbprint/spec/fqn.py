@@ -1,15 +1,18 @@
-"""The FQN syntax of SPEC 1.3: a table's folded parts joined by the one separator.
+"""The FQN syntax of SPEC 1.3: folded parts joined by the one separator, each a safe path segment.
 
 Every FQN is built and split here; keeping the separator out of a segment is the producer's job.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Final
 
 
 SEPARATOR: Final = "."
+
+PATH_SEGMENT_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]*$")
 
 
 def join(parts: Sequence[str]) -> str:

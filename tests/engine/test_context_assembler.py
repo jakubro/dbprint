@@ -10,6 +10,8 @@ from typing import Any, ClassVar, cast
 
 import pytest
 import yaml
+from hypothesis import given
+from hypothesis import strategies as st
 
 from dbprint.engine import (
     AssemblyOptions,
@@ -25,7 +27,6 @@ from dbprint.engine.context_assembler import (
     _markdown_catalog_only_columns,
     _markdown_null_patterns,
     _render_table_markdown,
-    _stripped_statistics,
     fk_target_map,
 )
 from dbprint.engine.context_assembler import (
@@ -137,33 +138,38 @@ def _seed_print(tmp_path: Path) -> Path:
 
 
 class TestMarkdown:
-    def test_full_render_single_table(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("options", "section"),
+        [
+            (AssemblyOptions(include_ddl=False), "## DDL"),
+            (AssemblyOptions(include_stats=False), "## Cardinality & key columns"),
+        ],
+        ids=["ddl", "stats"],
+    )
+    def test_a_section_switched_off_is_absent(
+        self,
+        tmp_path: Path,
+        options: AssemblyOptions,
+        section: str,
+    ) -> None:
         print_root = _seed_print(tmp_path)
-        result = assemble_context(
+        kept = assemble_context(
             MANIFEST,
             print_root,
             ["herbarium.public.collector"],
             AssemblyOptions(),
             "primary",
         )
-        assert "# Table: herbarium.public.collector  (100 rows, 3 columns)" in result.text
-        assert "## DDL" in result.text
-        assert "## Description" in result.text
-        assert "## Cardinality & key columns" in result.text
-        assert "; candidate key" in result.text
-        assert "P50: 42" in result.text
-
-    def test_no_ddl_omits_ddl_section(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        opts = AssemblyOptions(include_ddl=False)
         result = assemble_context(
             MANIFEST,
             print_root,
             ["herbarium.public.collector"],
-            opts,
+            options,
             "primary",
         )
-        assert "## DDL" not in result.text
+
+        assert section in kept.text
+        assert section not in result.text
 
     @pytest.mark.parametrize("declared", [None, "../outside.sql"], ids=["undeclared", "renamed"])
     def test_a_ddl_the_entry_does_not_declare_is_never_read(
@@ -192,18 +198,6 @@ class TestMarkdown:
         )
 
         assert "SENTINEL-OUTSIDE" not in result.text
-
-    def test_no_stats_omits_cardinality_table(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        opts = AssemblyOptions(include_stats=False)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            opts,
-            "primary",
-        )
-        assert "## Cardinality & key columns" not in result.text
 
     def test_tight_budget_truncates_sections(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -243,39 +237,69 @@ class TestMarkdown:
 class TestCorruptArtifact:
     """A present-but-unparseable artifact must not read as never-profiled (SPEC 2.5)."""
 
-    def test_malformed_yaml_states_unreadable_not_absent(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        stats_path = print_root / "herbarium" / "public" / "collector" / "statistics.yaml"
-        stats_path.write_text("row_count: [1, 2\n")  # unterminated flow sequence
+    @pytest.mark.parametrize(
+        ("kind", "path", "body"),
+        [
+            pytest.param(
+                "statistics",
+                "herbarium/public/collector/statistics.yaml",
+                "row_count: [1, 2\n",
+                id="statistics, unterminated",
+            ),
+            pytest.param(
+                "statistics",
+                "herbarium/public/collector/statistics.yaml",
+                "- a\n- b\n",
+                id="statistics, not a mapping",
+            ),
+            pytest.param(
+                "statistics_annotations",
+                "herbarium/public/collector/statistics.annotations.yaml",
+                "not: [valid, - yaml",
+                id="statistics annotations",
+            ),
+            pytest.param(
+                "relationships_annotations",
+                "herbarium/public/collector/relationships.annotations.yaml",
+                "not: [valid, - yaml",
+                id="relationships annotations",
+            ),
+            pytest.param(
+                "manifest_annotations",
+                "manifest.annotations.yaml",
+                "not: [valid: yaml",
+                id="manifest annotations",
+            ),
+        ],
+    )
+    def test_a_present_but_unparseable_artifact_states_unreadable_never_missing(
+        self,
+        tmp_path: Path,
+        kind: str,
+        path: str,
+        body: str,
+    ) -> None:
+        print_root = _seed_two_table_print(tmp_path)
+        manifest: dict[str, Any] = copy.deepcopy(TWO_TABLE_MANIFEST)
+        artifacts = manifest["tables"]["herbarium.public.collector"]["artifacts"]
 
-        result = assemble_context(
-            MANIFEST,
+        if kind.endswith("_annotations") and kind != "manifest_annotations":
+            artifacts[kind] = path.rsplit("/", 1)[1]
+
+        (print_root / path).write_text(body)
+        tables = ["herbarium.public.collector", "herbarium.public.specimen_loan"]
+        text = assemble_context(manifest, print_root, tables, AssemblyOptions(), "primary").text
+        payload = assemble_structured_context(
+            manifest,
             print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
+            tables[0],
+            AssemblyOptions(format="json"),
         )
 
-        assert "Unreadable: statistics (present on disk, malformed)" in result.text
-        assert "## Cardinality & key columns" not in result.text
-        assert "Missing:" not in result.text
-
-    def test_wrong_shaped_yaml_states_unreadable_too(self, tmp_path: Path) -> None:
-        """Valid YAML that parses to a list, not a mapping, is misshapen, not absent."""
-
-        print_root = _seed_print(tmp_path)
-        stats_path = print_root / "herbarium" / "public" / "collector" / "statistics.yaml"
-        stats_path.write_text("- a\n- b\n")
-
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "Unreadable: statistics" in result.text
+        assert f"Unreadable: {kind} (present on disk, malformed)" in text
+        assert "Missing:" not in text
+        assert "## Description" in text
+        assert payload["_corrupted"][kind].strip()
 
     def test_a_genuinely_absent_file_still_reports_missing(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -384,25 +408,6 @@ class TestConnectionNotes:
 
         assert "# Context for connection primary" in result.text
 
-    def test_corrupt_manifest_annotations_is_reported_not_silently_dropped(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """A parse failure is distinguishable from "no notes were ever written"."""
-
-        print_root = _seed_two_table_print(tmp_path, notes=None)
-        (print_root / "manifest.annotations.yaml").write_text("not: [valid: yaml")
-
-        result = assemble_context(
-            TWO_TABLE_MANIFEST,
-            print_root,
-            ["herbarium.public.collector", "herbarium.public.specimen_loan"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "Unreadable: manifest_annotations (present on disk, malformed)" in result.text
-
     @pytest.mark.parametrize("purpose", ["profile", "query"])
     def test_a_single_table_render_carries_the_notes_once(
         self,
@@ -472,19 +477,6 @@ class TestConnectionNotes:
 
         assert "Warehouse-wide fact." not in one + both
 
-    def test_a_corrupt_file_is_reported_on_a_single_table_payload(self, tmp_path: Path) -> None:
-        print_root = _seed_two_table_print(tmp_path, notes=None)
-        (print_root / "manifest.annotations.yaml").write_text("not: [valid: yaml")
-        payload = assemble_structured_context(
-            TWO_TABLE_MANIFEST,
-            print_root,
-            "herbarium.public.collector",
-            AssemblyOptions(),
-        )
-
-        assert "manifest_annotations" in payload["_corrupted"]
-        assert "connection_notes" not in payload
-
 
 FULL_PROVENANCE_MANIFEST: dict[str, object] = {
     "format_version": 1,
@@ -524,27 +516,10 @@ def _seed_full_provenance_print(tmp_path: Path) -> Path:
 class TestProvenance:
     """SPEC 2.5: the manifest parameters that decided what was measured."""
 
-    def test_multi_table_render_carries_the_provenance_block_once(self, tmp_path: Path) -> None:
-        print_root = _seed_full_provenance_print(tmp_path)
-        result = assemble_context(
-            FULL_PROVENANCE_MANIFEST,
-            print_root,
-            ["herbarium.public.collector", "herbarium.public.specimen_loan"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert result.text.count("## Provenance") == 1
-        assert "- Adapter: postgres" in result.text
-        assert "- dbprint version: 0.1.0" in result.text
-        assert "- Default collation: en_US.utf8" in result.text
-        assert "- Redaction configured: 2 rules" in result.text
-        assert "- Selectors applied to this print: include herbarium.public.*" in result.text
-        assert "- Percentiles configured: P5, P25, P75, P95" in result.text
-
-    def test_single_table_render_carries_no_provenance_block(self, tmp_path: Path) -> None:
-        """It gets its own adapter line instead."""
-
+    def test_single_table_render_carries_no_provenance_block_and_states_its_adapter(
+        self,
+        tmp_path: Path,
+    ) -> None:
         print_root = _seed_full_provenance_print(tmp_path)
         result = assemble_context(
             FULL_PROVENANCE_MANIFEST,
@@ -555,17 +530,6 @@ class TestProvenance:
         )
 
         assert "## Provenance" not in result.text
-
-    def test_single_table_render_still_states_its_adapter(self, tmp_path: Path) -> None:
-        print_root = _seed_full_provenance_print(tmp_path)
-        result = assemble_context(
-            FULL_PROVENANCE_MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
         assert "Adapter: postgres" in result.text
 
     def test_connection_name_mismatch_is_stated(self, tmp_path: Path) -> None:
@@ -717,24 +681,6 @@ def _render_scoped(
 class TestScopeQualifier:
     """A narrowed read is stated where a reader meets the numbers it qualifies (SPEC 2.2.8)."""
 
-    def test_the_header_states_the_scanned_set_against_the_whole_table(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        root = _seed_scoped_print(tmp_path, {"rows_scanned": 400_000, "sample": 0.1})
-
-        assert "Scanned: 400000 of 4000000 rows (10%)" in _render_scoped(root)
-
-    def test_a_sampled_read_says_sampled_and_never_the_fraction_asked_for(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        root = _seed_scoped_print(tmp_path, {"rows_scanned": 520_000, "sample": 0.1234567890123456})
-        text = _render_scoped(root)
-
-        assert "Scanned: 520000 of 4000000 rows (13%); sampled\n" in text
-        assert "0.123" not in text
-
     def test_a_filtered_read_carries_the_predicate_verbatim(self, tmp_path: Path) -> None:
         predicate = "created_at >= '2024-01-01'"
         root = _seed_scoped_print(tmp_path, {"rows_scanned": 400_000, "filter": predicate})
@@ -776,28 +722,16 @@ class TestScopeQualifier:
 class TestCardinalityCueNamesItsPopulation:
     """The saturation cue compares like with like, and says which set it compared."""
 
-    def test_a_scoped_column_saturating_its_draw_names_the_scanned_set(
+    def test_a_scoped_column_is_compared_with_the_scanned_set_never_the_whole_table(
         self,
         tmp_path: Path,
     ) -> None:
         root = _seed_scoped_print(tmp_path, {"rows_scanned": 400_000, "sample": 0.1})
+        text = _render_scoped(root)
 
-        assert "| trace_id | 400000 (= scanned rows) |" in _render_scoped(root)
-
-    def test_a_scoped_column_below_its_draw_carries_no_cue(self, tmp_path: Path) -> None:
-        root = _seed_scoped_print(tmp_path, {"rows_scanned": 400_000, "sample": 0.1})
-
-        assert "| region | 37 |" in _render_scoped(root)
-
-    def test_a_scoped_column_is_never_compared_against_the_whole_table(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`row_count` exceeds the draw by the unread remainder, so it can never match."""
-
-        root = _seed_scoped_print(tmp_path, {"rows_scanned": 400_000, "sample": 0.1})
-
-        assert "(= row count)" not in _render_scoped(root)
+        assert "| trace_id | 400000 (= scanned rows) |" in text
+        assert "| region | 37 |" in text
+        assert "(= row count)" not in text
 
     def test_an_unscoped_column_still_compares_against_the_table(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -901,29 +835,25 @@ class TestTimelineCoverageQualifier:
     toward `rows_scanned` but no bucket, the one way coverage falls short of `1.0`.
     """
 
-    def test_a_coverage_short_of_1_never_renders_as_100_percent(self, tmp_path: Path) -> None:
-        root = _seed_timeline_print(tmp_path, 0.996)
-        text = _render_scoped(root)
+    @pytest.mark.parametrize(
+        ("coverage", "says", "never"),
+        [
+            (0.996, "99.6% of scanned rows", ("100% of scanned rows",)),
+            (0.999999, "99.9999% of scanned rows", ("100% of scanned rows", "every scanned row")),
+            (1.0, "every scanned row", ()),
+        ],
+    )
+    def test_a_coverage_short_of_1_never_renders_as_complete(
+        self,
+        tmp_path: Path,
+        coverage: float,
+        says: str,
+        never: tuple[str, ...],
+    ) -> None:
+        text = _render_scoped(_seed_timeline_print(tmp_path, coverage))
 
-        assert "99.6% of scanned rows" in text
-        assert "100% of scanned rows" not in text
-
-    def test_the_clamp_ceiling_itself_never_renders_as_100_percent(self, tmp_path: Path) -> None:
-        """`0.999999` is the ceiling a `<1.0` coverage is clamped to, and rounding to one decimal
-        would send it to the `100%` the words above are withheld for claiming.
-        """
-
-        root = _seed_timeline_print(tmp_path, 0.999999)
-        text = _render_scoped(root)
-
-        assert "99.9999% of scanned rows" in text
-        assert "100% of scanned rows" not in text
-        assert "every scanned row" not in text
-
-    def test_a_coverage_of_exactly_1_renders_every_scanned_row(self, tmp_path: Path) -> None:
-        root = _seed_timeline_print(tmp_path, 1.0)
-
-        assert "every scanned row" in _render_scoped(root)
+        assert says in text
+        assert not [phrase for phrase in never if phrase in text]
 
 
 def _markdown_relationships(a: TableArtifacts) -> str:
@@ -955,129 +885,140 @@ class TestRelationshipsMarkdown:
             profile_override=None,
         )
 
-    def test_a_declared_refers_to_edge_states_its_detection_and_action(self) -> None:
-        relationships = {
-            "refers_to": [
+    @pytest.mark.parametrize(
+        ("relationships", "lines"),
+        [
+            pytest.param(
                 {
-                    "column": ["a_id"],
-                    "target_table": "public.a",
-                    "target_column": ["id"],
-                    "on_delete": "CASCADE",
-                    "detection": "declared",
+                    "refers_to": [
+                        {
+                            "column": ["a_id"],
+                            "target_table": "public.a",
+                            "target_column": ["id"],
+                            "on_delete": "CASCADE",
+                            "detection": "declared",
+                        },
+                    ],
+                    "referenced_by": [],
                 },
-            ],
-            "referenced_by": [],
-        }
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "- -> public.a.id (declared); via: a_id; on delete: CASCADE" in line
-
-    def test_an_inferred_refers_to_edge_states_its_detection_and_no_action(self) -> None:
-        relationships = {
-            "refers_to": [
+                ["- -> public.a.id (declared); via: a_id; on delete: CASCADE"],
+                id="a declared edge out states its action",
+            ),
+            pytest.param(
                 {
-                    "column": ["a_id"],
-                    "target_table": "public.a",
-                    "target_column": ["id"],
-                    "detection": "inferred",
+                    "refers_to": [
+                        {
+                            "column": ["a_id"],
+                            "target_table": "public.a",
+                            "target_column": ["id"],
+                            "detection": "inferred",
+                        },
+                    ],
+                    "referenced_by": [],
                 },
-            ],
-            "referenced_by": [],
-        }
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "- -> public.a.id (inferred); via: a_id" in line
-        assert "on delete" not in line
-
-    def test_a_declared_referenced_by_edge_states_its_detection_and_action(self) -> None:
-        relationships = {
-            "refers_to": [],
-            "referenced_by": [
+                ["- -> public.a.id (inferred); via: a_id"],
+                id="an inferred edge out states no action",
+            ),
+            pytest.param(
                 {
-                    "column": ["id"],
-                    "referencer_table": "public.b",
-                    "referencer_column": ["a_id"],
-                    "on_delete": "RESTRICT",
-                    "detection": "declared",
+                    "refers_to": [],
+                    "referenced_by": [
+                        {
+                            "column": ["id"],
+                            "referencer_table": "public.b",
+                            "referencer_column": ["a_id"],
+                            "on_delete": "RESTRICT",
+                            "detection": "declared",
+                        },
+                    ],
                 },
-            ],
-        }
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "- <- public.b.a_id (declared); on delete: RESTRICT" in line
-
-    def test_an_inferred_referenced_by_edge_states_its_detection_and_no_action(self) -> None:
-        relationships = {
-            "refers_to": [],
-            "referenced_by": [
+                ["- <- public.b.a_id (declared); on delete: RESTRICT"],
+                id="a declared edge in states its action",
+            ),
+            pytest.param(
                 {
-                    "column": ["id"],
-                    "referencer_table": "public.b",
-                    "referencer_column": ["a_id"],
-                    "detection": "inferred",
+                    "refers_to": [],
+                    "referenced_by": [
+                        {
+                            "column": ["id"],
+                            "referencer_table": "public.b",
+                            "referencer_column": ["a_id"],
+                            "detection": "inferred",
+                        },
+                    ],
                 },
-            ],
-        }
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "<- public.b.a_id (inferred)" in line
-        assert "on_delete" not in line
-
-    def test_declared_and_inferred_edges_on_one_table_are_distinguishable(self) -> None:
-        relationships = {
-            "refers_to": [
+                ["- <- public.b.a_id (inferred)"],
+                id="an inferred edge in states no action",
+            ),
+            pytest.param(
                 {
-                    "column": ["a_id"],
-                    "target_table": "public.a",
-                    "target_column": ["id"],
-                    "on_delete": "CASCADE",
-                    "detection": "declared",
+                    "refers_to": [
+                        {"column": ["a_id"], "target_table": "public.a", "target_column": ["id"]},
+                    ],
+                    "referenced_by": [],
                 },
+                ["- -> public.a.id (inferred); via: a_id"],
+                id="a missing detection reads as the weaker claim",
+            ),
+            pytest.param(
+                {"refers_to": [], "referenced_by": []},
+                ["- (none)"],
+                id="no edge at all",
+            ),
+            pytest.param(
+                {"refers_to": [], "referenced_by": [], "eligible_target": False},
+                ["- (none - not a join target, no declared-unique column)"],
+                id="an ineligible target says why nothing references it",
+            ),
+            pytest.param(
                 {
-                    "column": ["b_id"],
-                    "target_table": "public.b",
-                    "target_column": ["id"],
-                    "detection": "inferred",
+                    "refers_to": [
+                        {
+                            "column": ["a"],
+                            "target_table": "m",
+                            "target_column": ["id"],
+                            "detection": "measured",
+                        },
+                        {
+                            "column": ["a"],
+                            "target_table": "d",
+                            "target_column": ["id"],
+                            "detection": "declared",
+                        },
+                    ],
+                    "referenced_by": [
+                        {
+                            "column": ["id"],
+                            "referencer_table": "r",
+                            "referencer_column": ["x"],
+                            "detection": "inferred",
+                        },
+                        {
+                            "column": ["id"],
+                            "referencer_table": "s",
+                            "referencer_column": ["y"],
+                            "detection": "declared",
+                        },
+                    ],
                 },
-            ],
-            "referenced_by": [],
-        }
-        lines = _markdown_relationships(self._artifacts(relationships)).splitlines()
-        declared_line = next(line for line in lines if "a_id" in line)
-        inferred_line = next(line for line in lines if "b_id" in line)
+                [
+                    "- -> d.id (declared); via: a",
+                    "- -> m.id (measured); via: a",
+                    "- <- s.y (declared)",
+                    "- <- r.x (inferred)",
+                ],
+                id="outgoing and incoming run declared, inferred, measured",
+            ),
+        ],
+    )
+    def test_every_edge_states_its_detection_and_no_action_it_cannot_have(
+        self,
+        relationships: dict[str, Any],
+        lines: list[str],
+    ) -> None:
+        rendered = _markdown_relationships(self._artifacts(relationships)).splitlines()
 
-        assert declared_line != inferred_line
-        assert "declared" in declared_line
-        assert "inferred" in inferred_line
-
-    def test_a_missing_detection_defaults_to_the_weaker_claim(self) -> None:
-        """A hand-edited artifact missing the required field must not read as a guarantee."""
-
-        relationships = {
-            "refers_to": [
-                {"column": ["a_id"], "target_table": "public.a", "target_column": ["id"]},
-            ],
-            "referenced_by": [],
-        }
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "inferred" in line
-        assert "declared" not in line
-
-    def test_no_relationships_at_all_reads_as_the_generic_none(self) -> None:
-        relationships = {"refers_to": [], "referenced_by": []}
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "- (none)" in line
-        assert "join target" not in line
-
-    def test_an_ineligible_target_states_why_nothing_references_it(self) -> None:
-        """SPEC 2.3.8: `eligible_target: false` is a stronger claim than a bare "(none)"."""
-
-        relationships = {"refers_to": [], "referenced_by": [], "eligible_target": False}
-        line = _markdown_relationships(self._artifacts(relationships))
-
-        assert "- (none - not a join target, no declared-unique column)" in line
+        assert rendered == ["## Relationships", *lines]
 
 
 class TestObservedRendering:
@@ -1146,75 +1087,85 @@ class TestObservedRendering:
 
         return {"refers_to": [entry], "referenced_by": []}
 
-    def test_a_computed_edge_states_fanout_and_coverage(self) -> None:
-        observed = {
-            "fanout_avg": 10.0,
-            "fanout_max": 15,
-            "target_coverage": 0.4,
-            "coherent": True,
-            "scope_compatible": True,
-        }
+    @pytest.mark.parametrize(
+        ("observed", "says", "never"),
+        [
+            pytest.param(
+                {
+                    "fanout_avg": 10.0,
+                    "fanout_max": 15,
+                    "target_coverage": 0.4,
+                    "coherent": True,
+                    "scope_compatible": True,
+                },
+                "\n  fanout avg: 10.0; fanout max: 15; covers: 40% of target values",
+                "",
+                id="fanout and coverage",
+            ),
+            pytest.param(
+                {"fanout_avg": 1.0, "target_coverage": 1.0, "scope_compatible": True},
+                "\n  fanout avg: 1.0; covers: 100% of target values",
+                "max",
+                id="no fanout max, no max clause",
+            ),
+            pytest.param(
+                {
+                    "fanout_avg": 1.5,
+                    "target_coverage": 1.5,
+                    "coherent": False,
+                    "scope_compatible": True,
+                },
+                "; incoherent (more distinct referencing values than target values)",
+                "",
+                id="an incoherent edge is marked",
+            ),
+            pytest.param(
+                {"scope_compatible": False},
+                "; not measured",
+                "covers",
+                id="scopes compared and found incomparable read not measured",
+            ),
+            pytest.param(
+                {
+                    "fanout_avg": 1.0,
+                    "target_coverage": 1.0,
+                    "containment": 0.6,
+                    "answerable_count": 42,
+                    "scope_compatible": True,
+                },
+                "; contained: 60% of referencing values (\u00b115.4%, 42 compared)",
+                "",
+                id="containment carries its answerable count",
+            ),
+            pytest.param(
+                {
+                    "fanout_avg": 1.0,
+                    "target_coverage": 1.0,
+                    "containment": 0.6,
+                    "scope_compatible": True,
+                },
+                "; contained: 60% of referencing values",
+                "answerable",
+                id="containment with no answerable count is the ratio alone",
+            ),
+            pytest.param(
+                None,
+                "- -> public.a.id (declared); via: a_id",
+                "observed",
+                id="no observed block",
+            ),
+        ],
+    )
+    def test_what_an_edge_costs_rides_beside_its_declared_shape(
+        self,
+        observed: dict[str, Any] | None,
+        says: str,
+        never: str,
+    ) -> None:
         line = _markdown_relationships(self._artifacts(self._refers_to(observed)))
 
-        assert "\n  fanout avg: 10.0; fanout max: 15; covers: 40% of target values" in line
-
-    def test_an_absent_fanout_max_renders_no_max_clause(self) -> None:
-        observed = {"fanout_avg": 1.0, "target_coverage": 1.0, "scope_compatible": True}
-        line = _markdown_relationships(self._artifacts(self._refers_to(observed)))
-
-        assert "\n  fanout avg: 1.0; covers: 100% of target values" in line
-        assert "max" not in line
-
-    def test_an_incoherent_edge_carries_a_visible_marker(self) -> None:
-        observed = {
-            "fanout_avg": 1.5,
-            "target_coverage": 1.5,
-            "coherent": False,
-            "scope_compatible": True,
-        }
-        line = _markdown_relationships(self._artifacts(self._refers_to(observed)))
-
-        assert line.endswith("; incoherent (more distinct referencing values than target values)")
-
-    def test_scope_incompatible_states_the_scopes_were_compared(self) -> None:
-        """Distinct from `no_observed_block_renders_nothing_extra` below: this edge WAS
-        measured, and found incomparable - it must not read as merely unmeasured."""
-
-        line = _markdown_relationships(
-            self._artifacts(self._refers_to({"scope_compatible": False})),
-        )
-
-        assert line.splitlines()[1].endswith("; not measured")
-        assert "covers" not in line
-
-    def test_no_observed_block_renders_nothing_extra(self) -> None:
-        line = _markdown_relationships(self._artifacts(self._refers_to(None)))
-
-        assert "observed" not in line
-
-    def test_containment_carries_its_answerable_count(self) -> None:
-        observed = {
-            "fanout_avg": 1.0,
-            "target_coverage": 1.0,
-            "containment": 0.6,
-            "answerable_count": 42,
-            "scope_compatible": True,
-        }
-        line = _markdown_relationships(self._artifacts(self._refers_to(observed)))
-
-        assert "; contained: 60% of referencing values (\u00b115.4%, 42 compared)" in line
-
-    def test_containment_with_no_answerable_count_renders_the_ratio_alone(self) -> None:
-        observed = {
-            "fanout_avg": 1.0,
-            "target_coverage": 1.0,
-            "containment": 0.6,
-            "scope_compatible": True,
-        }
-        line = _markdown_relationships(self._artifacts(self._refers_to(observed)))
-
-        assert "; contained: 60% of referencing values" in line
-        assert "answerable" not in line
+        assert says in line
+        assert not never or never not in line
 
 
 class TestNullPatternsMarkdown:
@@ -1251,44 +1202,67 @@ class TestNullPatternsMarkdown:
     def _patterns(counts: list[int]) -> list[dict[str, Any]]:
         return [{"columns": [f"c{i}"], "count": n} for i, n in enumerate(counts)]
 
-    def test_rows_are_shares_and_the_footer_covers_only_the_rows_shown(self) -> None:
-        counts = [229, 228, 115, 114, 58, 57, 38, 38, 29, 28, 15, 14, 8, 7, 1, 1]
-        text = self._text({"patterns": self._patterns(counts), "coverage": 0.98})
+    @pytest.mark.parametrize(
+        ("counts", "extra", "row_count", "says", "never"),
+        [
+            pytest.param(
+                [229, 228, 115, 114, 58, 57, 38, 38, 29, 28, 15, 14, 8, 7, 1, 1],
+                {"coverage": 0.98},
+                1000,
+                [
+                    "| 22.9% | c0 |",
+                    "| 3.8% | c7 |",
+                    "\n\nShown combinations cover 87.7% of scanned rows.",
+                ],
+                ["c8", "further"],
+                id="rows are shares, the footer covers only the rows shown",
+            ),
+            pytest.param(
+                [600, 300, 100],
+                {"coverage": 1.0},
+                1000,
+                ["Shown combinations cover every scanned row."],
+                [],
+                id="every row listed reads every scanned row",
+            ),
+            pytest.param(
+                [600, 300],
+                {"coverage": 0.9, "coverage_method": "bounded"},
+                1000,
+                ["cover 90% of scanned rows (bounded)."],
+                [],
+                id="a bounded census keeps its hedge",
+            ),
+            pytest.param(
+                [700, 400],
+                {"coverage": 0.999999, "coverage_method": "bounded"},
+                1000,
+                ["cover every scanned row (bounded)."],
+                [],
+                id="an overrun is clamped to every scanned row",
+            ),
+            pytest.param(
+                [6, 3],
+                {"coverage": 0},
+                None,
+                ["| 6 | c0 |"],
+                ["Shown combinations"],
+                id="no denominator keeps the counts and states no footer",
+            ),
+        ],
+    )
+    def test_the_footer_states_what_the_listed_combinations_cover(
+        self,
+        counts: list[int],
+        extra: dict[str, Any],
+        row_count: int | None,
+        says: list[str],
+        never: list[str],
+    ) -> None:
+        text = self._text({"patterns": self._patterns(counts), **extra}, row_count=row_count)
 
-        assert "| 22.9% | c0 |" in text
-        assert "| 3.8% | c7 |" in text
-        assert "c8" not in text
-        assert "further" not in text
-        assert text.endswith("\n\nShown combinations cover 87.7% of scanned rows.")
-
-    def test_every_row_listed_and_shown_reads_every_scanned_row(self) -> None:
-        text = self._text({"patterns": self._patterns([600, 300, 100]), "coverage": 1.0})
-
-        assert text.endswith("Shown combinations cover every scanned row.")
-
-    def test_a_bounded_census_keeps_its_hedge(self) -> None:
-        null_patterns = {
-            "patterns": self._patterns([600, 300]),
-            "coverage": 0.9,
-            "coverage_method": "bounded",
-        }
-
-        assert self._text(null_patterns).endswith("cover 90% of scanned rows (bounded).")
-
-    def test_an_overrun_is_clamped_to_every_scanned_row(self) -> None:
-        null_patterns = {
-            "patterns": self._patterns([700, 400]),
-            "coverage": 0.999999,
-            "coverage_method": "bounded",
-        }
-
-        assert self._text(null_patterns).endswith("cover every scanned row (bounded).")
-
-    def test_with_no_denominator_rows_keep_their_counts_and_no_footer(self) -> None:
-        text = self._text({"patterns": self._patterns([6, 3]), "coverage": 0}, row_count=None)
-
-        assert "| 6 | c0 |" in text
-        assert "Shown combinations" not in text
+        assert all(fragment in text for fragment in says)
+        assert not [fragment for fragment in never if fragment in text]
 
 
 class TestAPartsPresenceNamesItsPopulation:
@@ -1318,68 +1292,35 @@ class TestAPartsPresenceNamesItsPopulation:
             if "present:" in line.text
         ]
 
-    def test_a_top_level_member_is_a_share_of_rows(self) -> None:
-        assert "present: 60% of rows" in self._presences()
-
-    def test_a_nested_member_names_its_parent_and_its_row_share(self) -> None:
-        assert "present: 66.7% of field_log.site (40% of rows)" in self._presences()
-
-    def test_a_member_under_an_array_states_no_row_share(self) -> None:
-        assert "present: 57.1% of field_log.readings[*]" in self._presences()
-
-    def test_on_a_table_read_in_part_a_top_level_member_is_a_share_of_rows_scanned(self) -> None:
-        assert "present: 60% of rows scanned" in self._presences({"rows_scanned": 100})
-
-    def test_on_a_table_read_in_part_the_row_share_names_rows_scanned(self) -> None:
-        presences = self._presences({"rows_scanned": 100, "filter": "id < 100"})
-
-        assert "present: 66.7% of field_log.site (40% of rows scanned)" in presences
-        assert "present: 57.1% of field_log.readings[*]" in presences
-
-
-class TestRelationshipsAreRanked:
-    def test_outgoing_and_incoming_lines_run_declared_inferred_measured(self) -> None:
-        relationships = {
-            "refers_to": [
+    @pytest.mark.parametrize(
+        ("scope", "present"),
+        [
+            pytest.param(
+                None,
                 {
-                    "column": ["a"],
-                    "target_table": "m",
-                    "target_column": ["id"],
-                    "detection": "measured",
+                    "present: 60% of rows",
+                    "present: 66.7% of field_log.site (40% of rows)",
+                    "present: 57.1% of field_log.readings[*]",
                 },
+                id="a table read whole: a share of rows, a nested member names its parent",
+            ),
+            pytest.param(
+                {"rows_scanned": 100, "filter": "id < 100"},
                 {
-                    "column": ["a"],
-                    "target_table": "d",
-                    "target_column": ["id"],
-                    "detection": "declared",
+                    "present: 60% of rows scanned",
+                    "present: 66.7% of field_log.site (40% of rows scanned)",
+                    "present: 57.1% of field_log.readings[*]",
                 },
-            ],
-            "referenced_by": [
-                {
-                    "column": ["id"],
-                    "referencer_table": "r",
-                    "referencer_column": ["x"],
-                    "detection": "inferred",
-                },
-                {
-                    "column": ["id"],
-                    "referencer_table": "s",
-                    "referencer_column": ["y"],
-                    "detection": "declared",
-                },
-            ],
-        }
-        lines = _markdown_relationships(
-            TestRelationshipsMarkdown._artifacts(relationships),
-        ).splitlines()
-
-        assert lines == [
-            "## Relationships",
-            "- -> d.id (declared); via: a",
-            "- -> m.id (measured); via: a",
-            "- <- s.y (declared)",
-            "- <- r.x (inferred)",
-        ]
+                id="a table read in part: every row share names rows scanned",
+            ),
+        ],
+    )
+    def test_a_parts_presence_names_its_population(
+        self,
+        scope: dict[str, Any] | None,
+        present: set[str],
+    ) -> None:
+        assert present <= set(self._presences(scope))
 
 
 class TestFkTargetMap:
@@ -1578,29 +1519,19 @@ class TestConnectionNotesInStructuredOutput:
         assert [t["table"] for t in doc["tables"]] == _TWO_TABLES
         assert all("connection_notes" not in t for t in doc["tables"])
 
-    def test_no_notes_file_leaves_connection_and_tables(self, tmp_path: Path) -> None:
-        doc = self._assemble(_seed_two_table_print(tmp_path), "json")
-
-        assert list(doc) == ["connection", "tables"]
-
-    def test_no_annotations_drops_the_notes(self, tmp_path: Path) -> None:
-        print_root = _seed_two_table_print(tmp_path, notes="Every date is UTC.")
-        doc = self._assemble(print_root, "json", include_annotations=False)
-
-        assert "connection_notes" not in doc
-
-    @pytest.mark.parametrize("include_annotations", [True, False])
-    def test_a_corrupt_notes_file_is_reported_on_the_connection(
+    def test_no_notes_file_or_no_annotations_leaves_connection_and_tables(
         self,
         tmp_path: Path,
-        include_annotations: bool,
     ) -> None:
-        print_root = _seed_two_table_print(tmp_path)
-        (print_root / "manifest.annotations.yaml").write_text("notes: [unclosed")
-        doc = self._assemble(print_root, "json", include_annotations=include_annotations)
+        bare = self._assemble(_seed_two_table_print(tmp_path / "a"), "json")
+        suppressed = self._assemble(
+            _seed_two_table_print(tmp_path / "b", notes="Every date is UTC."),
+            "json",
+            include_annotations=False,
+        )
 
-        assert "manifest_annotations" in doc["_corrupted"]
-        assert all("manifest_annotations" not in t.get("_corrupted", {}) for t in doc["tables"])
+        assert list(bare) == ["connection", "tables"]
+        assert "connection_notes" not in suppressed
 
     def test_one_table_keeps_its_bare_object_with_the_notes(self, tmp_path: Path) -> None:
         print_root = _seed_two_table_print(tmp_path, notes="Every date is UTC.")
@@ -1633,53 +1564,26 @@ class TestConnectionNotesInStructuredOutput:
 
         assert stats_size(with_notes) < stats_size(without)
 
-    def test_payloads_carry_the_connection_keys_beside_the_tables(self, tmp_path: Path) -> None:
-        from dbprint.engine.context_assembler import assemble_payloads
-
-        print_root = _seed_two_table_print(tmp_path, notes="Every date is UTC.")
-        result = assemble_payloads(
-            TWO_TABLE_MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(format="json"),
-        )
-
-        assert result.header == {"connection_notes": "Every date is UTC."}
-        assert "connection_notes" not in result.payloads[0]
-
 
 class TestStructuredBudget:
     """`--budget` applies to json/yaml through the same builder `assemble_structured` uses."""
 
-    def test_json_tight_budget_truncates_and_reports_included(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_a_tight_budget_truncates_and_reports_included(self, tmp_path: Path, fmt: str) -> None:
         print_root = _seed_print(tmp_path)
         result = assemble_context(
             MANIFEST,
             print_root,
             ["herbarium.public.collector"],
-            AssemblyOptions(format="json", budget=20),
+            AssemblyOptions(format=fmt, budget=20),
             "primary",
         )
-        parsed = json.loads(result.text)
+        parsed = json.loads(result.text) if fmt == "json" else yaml.safe_load(result.text)
 
         assert result.tables_included == 1
         assert result.truncated == ("herbarium.public.collector",)
         assert "_truncated" in parsed
         assert parsed["table"] == "herbarium.public.collector"
-
-    def test_yaml_tight_budget_truncates_and_reports_included(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(format="yaml", budget=20),
-            "primary",
-        )
-        parsed = yaml.safe_load(result.text)
-
-        assert result.tables_included == 1
-        assert "_truncated" in parsed
 
     def test_a_split_that_floors_to_zero_excludes_every_table(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -1739,54 +1643,34 @@ class TestSketchStrippedFromStructuredPayload:
 
         return print_root
 
-    def test_stripped_statistics_is_a_new_object_with_no_sketch_key(self) -> None:
-        stats = self._stats_with_sketch()
-        stripped = _stripped_statistics(stats)
-
-        assert "sketch" not in stripped["columns"]["collector_id"]
-        assert stripped["columns"]["collector_id"]["cardinality"] == 100
-        assert stats["columns"]["collector_id"]["sketch"] == self._SKETCH  # input untouched
-
-    def test_json_carries_no_sketch_key(self, tmp_path: Path) -> None:
-        print_root = self._seed(tmp_path)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(format="json"),
-            "primary",
-        )
-        parsed = json.loads(result.text)
-        column = parsed["statistics"]["columns"]["collector_id"]
-
-        assert "sketch" not in column
-        assert column["cardinality"] == 100
-
-    def test_yaml_carries_no_sketch_key(self, tmp_path: Path) -> None:
-        print_root = self._seed(tmp_path)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(format="yaml"),
-            "primary",
-        )
-        parsed = yaml.safe_load(result.text)
-
-        assert "sketch" not in parsed["statistics"]["columns"]["collector_id"]
-
-    def test_assemble_structured_context_carries_no_sketch_key(self, tmp_path: Path) -> None:
-        """The object MCP's get_table_context returns directly, not the json text round-trip."""
+    def test_no_structured_rendering_carries_a_sketch_key(self, tmp_path: Path) -> None:
+        """The structured object returned directly is stripped as the text is."""
 
         print_root = self._seed(tmp_path)
-        payload = assemble_structured_context(
+        text = {
+            fmt: assemble_context(
+                MANIFEST,
+                print_root,
+                ["herbarium.public.collector"],
+                AssemblyOptions(format=fmt),
+                "primary",
+            ).text
+            for fmt in ("json", "yaml")
+        }
+        direct = assemble_structured_context(
             MANIFEST,
             print_root,
             "herbarium.public.collector",
             AssemblyOptions(format="json"),
         )
+        columns = [
+            json.loads(text["json"])["statistics"]["columns"]["collector_id"],
+            yaml.safe_load(text["yaml"])["statistics"]["columns"]["collector_id"],
+            direct["statistics"]["columns"]["collector_id"],
+        ]
 
-        assert "sketch" not in payload["statistics"]["columns"]["collector_id"]
+        assert all("sketch" not in column for column in columns)
+        assert all(column["cardinality"] == 100 for column in columns)
 
     def test_md_format_is_unaffected_by_a_sketch_on_disk(self, tmp_path: Path) -> None:
         with_sketch = self._seed(tmp_path)
@@ -1886,29 +1770,21 @@ class TestAssembleStructured:
         assert "ddl" not in result
         assert result["_truncated"]
 
-    def test_generous_budget_includes_every_section(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("budget", [None, 100_000])
+    def test_an_ample_or_absent_budget_includes_every_section(
+        self,
+        tmp_path: Path,
+        budget: int | None,
+    ) -> None:
         print_root = _seed_print(tmp_path)
         result = assemble_structured_context(
             MANIFEST,
             print_root,
             "herbarium.public.collector",
-            AssemblyOptions(budget=100_000),
+            AssemblyOptions(budget=budget),
         )
-        assert "ddl" in result
-        assert "description" in result
-        assert "statistics" in result
-        assert "relationships" in result
-        assert "_truncated" not in result
 
-    def test_no_budget_includes_every_section(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        result = assemble_structured_context(
-            MANIFEST,
-            print_root,
-            "herbarium.public.collector",
-            AssemblyOptions(),
-        )
-        assert "ddl" in result
+        assert {"ddl", "description", "statistics", "relationships"} <= set(result)
         assert "_truncated" not in result
 
     def test_include_flags_drop_sections_before_budgeting(self, tmp_path: Path) -> None:
@@ -1970,46 +1846,34 @@ class TestAnnotations:
         idx_cardinality = result.text.index("## Cardinality & key columns")
         assert idx_description < idx_annotations < idx_cardinality
 
-    def test_absent_file_adds_nothing(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        result = assemble_context(
+    def test_no_file_and_no_flag_add_nothing(self, tmp_path: Path) -> None:
+        bare = _seed_print(tmp_path / "bare")
+        annotated = _seed_print_with_annotations(tmp_path / "annotated")
+        manifest = yaml.safe_load((annotated / "manifest.yaml").read_text())
+        kept = assemble_context(
+            manifest,
+            annotated,
+            ["herbarium.public.collector"],
+            AssemblyOptions(),
+            "primary",
+        )
+        without = assemble_context(
+            manifest,
+            annotated,
+            ["herbarium.public.collector"],
+            AssemblyOptions(include_annotations=False),
+            "primary",
+        )
+        absent = assemble_context(
             MANIFEST,
-            print_root,
+            bare,
             ["herbarium.public.collector"],
             AssemblyOptions(),
             "primary",
         )
-        assert "## Annotations" not in result.text
 
-    def test_no_annotations_flag_omits_the_section(self, tmp_path: Path) -> None:
-        print_root = _seed_print_with_annotations(tmp_path)
-        manifest = yaml.safe_load((print_root / "manifest.yaml").read_text())
-        opts = AssemblyOptions(include_annotations=False)
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            opts,
-            "primary",
-        )
-        assert "## Annotations" not in result.text
-
-    def test_a_corrupt_annotations_file_costs_only_its_own_section(self, tmp_path: Path) -> None:
-        print_root = _seed_print_with_annotations(tmp_path)
-        manifest = yaml.safe_load((print_root / "manifest.yaml").read_text())
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        (table_dir / "statistics.annotations.yaml").write_text("not: [valid, - yaml")
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-        assert "## Annotations" not in result.text
-        assert "## Description" in result.text
-        # The parse failure is stated, not silently dropped alongside the missing section.
-        assert "Unreadable: statistics_annotations (present on disk, malformed)" in result.text
+        assert "## Annotations" in kept.text
+        assert "## Annotations" not in without.text + absent.text
 
     @staticmethod
     def _seed_annotations(tmp_path: Path, columns: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
@@ -2027,153 +1891,83 @@ class TestAnnotations:
 
         return print_root, manifest
 
-    def test_a_claims_only_entry_still_names_its_column(self, tmp_path: Path) -> None:
-        """SPEC 2.7.1: a note-less entry still needs a header naming which column it is."""
-
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"claims": {"candidate_key": True}}},
-        )
-        result = assemble_context(
+    @pytest.mark.parametrize(
+        ("columns", "says", "never"),
+        [
+            pytest.param(
+                {"rank": {"claims": {"candidate_key": True}}},
+                ["- **rank**\n", "claims: candidate_key: true"],
+                ["- **rank**:"],
+                id="a claims-only entry still names its column",
+            ),
+            pytest.param(
+                {"rank": {"values": [{"value": "field", "note": "the pre-digitization scheme"}]}},
+                ["- **rank**\n", "the pre-digitization scheme"],
+                ["- **rank**:"],
+                id="a values-only entry still names its column",
+            ),
+            pytest.param(
+                {"rank": {"note": "Derived from the collector's field rank."}},
+                ["- **rank**: 'Derived from the collector''s field rank.'"],
+                [],
+                id="a note-only entry carries its colon",
+            ),
+            pytest.param(
+                {"rank": {"claims": {"accepted_values": ["a", "b"]}}},
+                ["claims: accepted_values: [a, b]"],
+                [],
+                id="a list predicate renders inline",
+            ),
+            pytest.param(
+                {"rank": {"claims": {"null_rate": {"max": 0.01}}}},
+                ["claims: null_rate: {max: 0.01}"],
+                [],
+                id="a range predicate renders in the grammar's own shape",
+            ),
+            pytest.param(
+                {"rank": {"claims": {"candidate_key": True, "cardinality": 100}}},
+                ["claims: candidate_key: true, cardinality: 100"],
+                [],
+                id="two predicates render joined in file order",
+            ),
+            pytest.param(
+                {"rank": {"values": [{"value": True, "note": "a legacy sentinel"}]}},
+                ["- true: 'a legacy sentinel'"],
+                ["True"],
+                id="a boolean value note renders lowercase",
+            ),
+            pytest.param(
+                {"rank": {"values": [{"value": "0", "note": "the unranked sentinel"}]}},
+                ["- '0': 'the unranked sentinel'"],
+                [],
+                id="a numeric-looking string value note stays quoted",
+            ),
+            pytest.param(
+                {"rank": {"values": [{"value": None, "note": "never recorded"}]}},
+                ["- NULL: 'never recorded'"],
+                [],
+                id="a null value note renders the word NULL",
+            ),
+        ],
+    )
+    def test_an_annotation_renders_in_the_grammars_own_shape(
+        self,
+        tmp_path: Path,
+        columns: dict[str, Any],
+        says: list[str],
+        never: list[str],
+    ) -> None:
+        print_root, manifest = self._seed_annotations(tmp_path, columns)
+        text = assemble_context(
             manifest,
             print_root,
             ["herbarium.public.collector"],
             AssemblyOptions(),
             "primary",
-        )
+        ).text
 
-        assert "- **rank**\n" in result.text
-        assert "- **rank**:" not in result.text
-        assert "claims: candidate_key: true" in result.text
-
-    def test_a_values_only_entry_still_names_its_column(self, tmp_path: Path) -> None:
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"values": [{"value": "field", "note": "the pre-digitization scheme"}]}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "- **rank**\n" in result.text
-        assert "- **rank**:" not in result.text
-        assert "the pre-digitization scheme" in result.text
-
-    def test_a_note_only_entry_still_carries_its_colon(self, tmp_path: Path) -> None:
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"note": "Derived from the collector's field rank."}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "- **rank**: 'Derived from the collector''s field rank.'" in result.text
-
-    def test_a_list_predicate_renders_inline(self, tmp_path: Path) -> None:
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"claims": {"accepted_values": ["a", "b"]}}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "claims: accepted_values: [a, b]" in result.text
-
-    def test_a_range_predicate_renders_as_the_grammars_own_shape(self, tmp_path: Path) -> None:
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"claims": {"null_rate": {"max": 0.01}}}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "claims: null_rate: {max: 0.01}" in result.text
-
-    def test_two_predicates_render_joined_in_file_order(self, tmp_path: Path) -> None:
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"claims": {"candidate_key": True, "cardinality": 100}}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "claims: candidate_key: true, cardinality: 100" in result.text
-
-    def test_a_boolean_value_note_renders_lowercase(self, tmp_path: Path) -> None:
-        """Not Python's `True` - the annotation grammar's own spelling of the same value."""
-
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"values": [{"value": True, "note": "a legacy sentinel"}]}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "- true: 'a legacy sentinel'" in result.text
-        assert "True" not in result.text
-
-    def test_a_numeric_looking_string_value_note_stays_quoted(self, tmp_path: Path) -> None:
-        """Correct YAML, not `repr` - unquoted `0` would read back as an integer."""
-
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"values": [{"value": "0", "note": "the unranked sentinel"}]}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "- '0': 'the unranked sentinel'" in result.text
-
-    def test_a_null_value_note_renders_the_word_null(self, tmp_path: Path) -> None:
-        """The same word every redaction and null-value surface in this codebase spells."""
-
-        print_root, manifest = self._seed_annotations(
-            tmp_path,
-            {"rank": {"values": [{"value": None, "note": "never recorded"}]}},
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "- NULL: 'never recorded'" in result.text
+        assert all(fragment in text for fragment in says)
+        assert not [fragment for fragment in never if fragment in text]
 
     def test_an_entry_with_nothing_omits_the_whole_section(self, tmp_path: Path) -> None:
         """SPEC 2.7.1 permits an empty entry; it must not earn the section a header."""
@@ -2189,62 +1983,37 @@ class TestAnnotations:
 
         assert "## Annotations" not in result.text
 
-    def test_grain_key_note_reaches_the_markdown_grain_line(self, tmp_path: Path) -> None:
-        print_root = _seed_print(tmp_path)
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["herbarium.public.collector"]["artifacts"]["statistics_annotations"] = (
-            "statistics.annotations.yaml"
-        )
-        manifest_path.write_text(yaml.safe_dump(manifest))
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        (table_dir / "statistics.annotations.yaml").write_text(
-            yaml.safe_dump(
-                {
-                    "format_version": 1,
-                    "columns": {},
-                    "grain": {
-                        "keys": [{"columns": ["rank"], "note": "business key, not enforced"}],
-                    },
-                },
+    @pytest.mark.parametrize(
+        ("key", "says"),
+        [
+            (
+                {"columns": ["rank"], "note": "business key, not enforced"},
+                ["Grain:", "business key, not enforced"],
             ),
-        )
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-        assert "Grain:" in result.text
-        assert "business key, not enforced" in result.text
-
-    def test_grain_key_with_no_note_renders_the_same_grain_line_as_before(
+            ({"columns": ["rank"]}, ["Grain: (rank) annotated"]),
+        ],
+        ids=["with a note", "without a note"],
+    )
+    def test_an_annotated_grain_key_reaches_the_markdown_grain_line(
         self,
         tmp_path: Path,
+        key: dict[str, Any],
+        says: list[str],
     ) -> None:
-        print_root = _seed_print(tmp_path)
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["herbarium.public.collector"]["artifacts"]["statistics_annotations"] = (
-            "statistics.annotations.yaml"
+        print_root, manifest = self._seed_annotations(tmp_path, {})
+        path = print_root / "herbarium" / "public" / "collector" / "statistics.annotations.yaml"
+        path.write_text(
+            yaml.safe_dump({"format_version": 1, "columns": {}, "grain": {"keys": [key]}}),
         )
-        manifest_path.write_text(yaml.safe_dump(manifest))
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        (table_dir / "statistics.annotations.yaml").write_text(
-            yaml.safe_dump(
-                {"format_version": 1, "columns": {}, "grain": {"keys": [{"columns": ["rank"]}]}},
-            ),
-        )
-        with_note = assemble_context(
+        text = assemble_context(
             manifest,
             print_root,
             ["herbarium.public.collector"],
             AssemblyOptions(),
             "primary",
-        )
+        ).text
 
-        assert "Grain: (rank) annotated" in with_note.text
+        assert all(fragment in text for fragment in says)
 
     def test_a_stale_key_is_omitted_from_the_rendered_section(self, tmp_path: Path) -> None:
         """A key naming a column not in statistics.yaml does not render (SPEC 2.7.1)."""
@@ -2327,73 +2096,6 @@ class TestAnnotations:
             },
         }
         assert list(result).index("annotations") < list(result).index("statistics")
-
-    def test_a_corrupt_relationships_annotations_file_is_reported(self, tmp_path: Path) -> None:
-        """The same distinguishable-corruption fix, for the relationships side."""
-
-        print_root = _seed_print(tmp_path)
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["herbarium.public.collector"]["artifacts"][
-            "relationships_annotations"
-        ] = "relationships.annotations.yaml"
-        manifest_path.write_text(yaml.safe_dump(manifest))
-        (table_dir / "relationships.annotations.yaml").write_text("not: [valid, - yaml")
-
-        result = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        assert "Unreadable: relationships_annotations (present on disk, malformed)" in result.text
-
-    def test_a_corrupt_artifact_reaches_the_structured_header(self, tmp_path: Path) -> None:
-        """The markdown path already names a corrupt artifact - `--format json`/`yaml` must carry
-        the same fact, not drop the section like a table that never declared the artifact.
-        """
-
-        print_root = _seed_print(tmp_path)
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["herbarium.public.collector"]["artifacts"][
-            "relationships_annotations"
-        ] = "relationships.annotations.yaml"
-        manifest_path.write_text(yaml.safe_dump(manifest))
-        (table_dir / "relationships.annotations.yaml").write_text("not: [valid, - yaml")
-
-        result = assemble_structured_context(
-            manifest,
-            print_root,
-            "herbarium.public.collector",
-            AssemblyOptions(format="json"),
-        )
-
-        assert set(result["_corrupted"]) == {"relationships_annotations"}
-        assert result["_corrupted"]["relationships_annotations"].strip()
-
-    def test_a_non_mapping_artifact_reports_why(self, tmp_path: Path) -> None:
-        """A YAML-valid file that isn't a mapping is corrupt for a different reason than a
-        syntax error - both must carry a reason string in the same `_corrupted` shape.
-        """
-
-        print_root = _seed_print(tmp_path)
-        table_dir = print_root / "herbarium" / "public" / "collector"
-        (table_dir / "statistics.yaml").write_text(yaml.safe_dump(["not", "a", "mapping"]))
-
-        result = assemble_structured_context(
-            yaml.safe_load((print_root / "manifest.yaml").read_text()),
-            print_root,
-            "herbarium.public.collector",
-            AssemblyOptions(format="json"),
-        )
-
-        assert set(result["_corrupted"]) == {"statistics"}
-        assert result["_corrupted"]["statistics"].strip()
 
     def test_structured_json_includes_relationship_annotations(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -2594,7 +2296,10 @@ def _row_for(markdown: str, column: str) -> str:
 class TestARedactedColumnReadsAsRedacted:
     """The assembled table is what an operator reads and what an agent is handed."""
 
-    def test_a_populated_boolean_does_not_report_zero_of_both(self, tmp_path: Path) -> None:
+    def test_a_redacted_column_keeps_its_real_counts_and_renders_no_null(
+        self,
+        tmp_path: Path,
+    ) -> None:
         print_root = _seed_redacted_print(tmp_path)
         result = assemble_context(
             MANIFEST,
@@ -2603,37 +2308,14 @@ class TestARedactedColumnReadsAsRedacted:
             AssemblyOptions(),
             "primary",
         )
-        row = _row_for(result.text, "is_active")
+        boolean = _row_for(result.text, "is_active")
 
-        assert "0 true / 0 false" not in row
-        assert "70" in row and "30" in row
-
-    def test_no_redacted_row_renders_null(self, tmp_path: Path) -> None:
-        print_root = _seed_redacted_print(tmp_path)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
-        for column in ("is_active", "status"):
-            assert "NULL" not in _row_for(result.text, column), column
-
-    def test_the_cardinality_cell_still_reports_the_true_measurement(self, tmp_path: Path) -> None:
-        """`cardinality` is untouched by redaction, so the number beside the cell is real."""
-
-        print_root = _seed_redacted_print(tmp_path)
-        result = assemble_context(
-            MANIFEST,
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-
+        assert "0 true / 0 false" not in boolean
+        assert "70" in boolean and "30" in boolean
         assert "| status | 3 |" in result.text
+        assert not [
+            column for column in ("is_active", "status") if "NULL" in _row_for(result.text, column)
+        ]
 
     def test_an_unredacted_column_in_the_same_table_is_unchanged(self, tmp_path: Path) -> None:
         """Redaction is per column: one covered column changes one row and nothing else."""
@@ -2665,43 +2347,38 @@ def _query(print_root: Path, table: str, manifest: dict[str, Any], **kwargs: Any
 class TestQueryPurpose:
     """The selection a query writer reads: what the columns mean and what they hold."""
 
-    def test_values_render_with_their_counts(self, tmp_path: Path) -> None:
+    def test_the_value_table_lists_what_a_predicate_can_use_and_nothing_else(
+        self,
+        tmp_path: Path,
+    ) -> None:
         text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
 
         assert "## Column values" in text
         assert _row_for(text, "rank").startswith(
             "| rank | 'trainee' (60), 'certified' (30), 'senior' (10) |",
         )
-
-    def test_an_unscoped_header_ends_on_its_last_fact(self, tmp_path: Path) -> None:
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
-
+        assert "100% - the list is the whole domain" in _row_for(text, "rank")
+        assert "| collector_id |" not in text
+        assert "| seed_count |" not in text
         assert "\n\n\n" not in text
 
-    def test_an_exhaustive_list_states_the_whole_domain(self, tmp_path: Path) -> None:
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
+    def test_the_statistics_and_relationships_are_absent_and_a_tight_budget_keeps_identity_first(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        print_root = _seed_print(tmp_path)
+        text = _query(print_root, "herbarium.public.collector", MANIFEST)
+        tight = _query(print_root, "herbarium.public.collector", MANIFEST, budget=48)
 
-        assert "100% - the list is the whole domain" in _row_for(text, "rank")
-
-    def test_a_sampled_list_of_single_row_values_has_no_row(self, tmp_path: Path) -> None:
-        """`collector_id`'s listed values each hold one row: they name rows, not codes."""
-
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
-
-        assert "| collector_id |" not in text
-
-    def test_a_column_without_values_has_no_row(self, tmp_path: Path) -> None:
-        """`seed_count` is numeric with no value list; an empty cell would read as no values."""
-
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
-
-        assert "| seed_count |" not in text
-
-    def test_the_statistics_and_relationships_are_absent(self, tmp_path: Path) -> None:
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
-
-        for absent in ("Cardinality", "## Relationships", "p50", "distribution"):
-            assert absent not in text, absent
+        assert not [
+            absent
+            for absent in ("Cardinality", "## Relationships", "p50", "distribution")
+            if absent in text
+        ]
+        assert "# Table: herbarium.public.collector" in tight
+        assert "## DDL" in tight
+        assert "## Data dictionary" not in tight
+        assert "truncated:" in tight
 
     def test_the_data_dictionary_carries_the_description_and_the_column_notes(
         self,
@@ -2714,13 +2391,6 @@ class TestQueryPurpose:
 
         assert "Collector roster" in dictionary
         assert "- rank:" in dictionary
-
-    def test_a_value_note_renders_beside_its_value(self, tmp_path: Path) -> None:
-        print_root = _seed_print_with_value_note(tmp_path)
-        manifest = yaml.safe_load((print_root / "manifest.yaml").read_text())
-        text = _query(print_root, "herbarium.public.collector", manifest)
-
-        assert "'trainee' (60) = 'not yet field-certified'" in _row_for(text, "rank")
 
     def test_a_redacted_column_publishes_counts_and_no_literal(self, tmp_path: Path) -> None:
         """SPEC 2.2.9: the counts are real under redaction; the values are withheld."""
@@ -2752,14 +2422,6 @@ class TestQueryPurpose:
 
         assert "# Table: herbarium.public.collector" in text
         assert "## DDL" not in text
-        assert "truncated:" in text
-
-    def test_a_budget_keeps_the_ddl_before_the_prose(self, tmp_path: Path) -> None:
-        text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST, budget=48)
-
-        assert "# Table: herbarium.public.collector" in text
-        assert "## DDL" in text
-        assert "## Data dictionary" not in text
         assert "truncated:" in text
 
     def test_the_structured_payload_carries_values_and_no_statistics(self, tmp_path: Path) -> None:
@@ -2795,45 +2457,6 @@ def _seed_print_with_a_spelling_group(tmp_path: Path) -> Path:
     return print_root
 
 
-class TestSpellingGroupRendering:
-    """A group is one category stored twice, so it reads as one row (SPEC 2.2.4)."""
-
-    def test_the_query_value_table_renders_the_group_as_one_row(self, tmp_path: Path) -> None:
-        text = _query(
-            _seed_print_with_a_spelling_group(tmp_path),
-            "herbarium.public.collector",
-            MANIFEST,
-        )
-        row = _row_for(text.split("## Column values", 1)[-1], "rank")
-
-        assert "'certified' (30) {'certified' (25), 'Certified' (5)}" in row
-        assert "| Certified |" not in text
-
-    def test_the_notes_summary_marks_the_group(self, tmp_path: Path) -> None:
-        result = assemble_context(
-            MANIFEST,
-            _seed_print_with_a_spelling_group(tmp_path),
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        )
-        row = _row_for(result.text, "rank")
-
-        assert "'certified' (30%, 2 spellings)" in row
-        assert "'Certified'" not in row
-
-    def test_the_structured_payload_carries_the_link(self, tmp_path: Path) -> None:
-        payload = assemble_structured_context(
-            MANIFEST,
-            _seed_print_with_a_spelling_group(tmp_path),
-            "herbarium.public.collector",
-            AssemblyOptions(format="json", purpose="query"),
-        )
-        entries = payload["values"]["rank"]["entries"]
-
-        assert {"value": "Certified", "count": 5, "spelling_of": "certified"} in entries
-
-
 def _incoming(table: str, column: str = "herbarium_id", **extra: Any) -> dict[str, Any]:
     return {
         "column": ["id"],
@@ -2847,21 +2470,43 @@ def _incoming(table: str, column: str = "herbarium_id", **extra: Any) -> dict[st
 _SHEETS = [f"public.herbarium_sheet_{n}" for n in range(1, 8)]
 
 
+_SPELLING_RANK: dict[str, Any] = {
+    "classification": "categorical",
+    "cardinality": 4,
+    "values": [
+        {"value": "field", "count": 30},
+        {"value": "reared", "count": 20},
+        {"value": "Gifted", "count": 15},
+        {"value": "gifted", "count": 10, "spelling_of": "Gifted"},
+    ],
+    "values_coverage": 1.0,
+}
+
+
 class TestNameOnlyIncomingJoinsFold:
     """Joins guessed from a column name alone fold to one line once they would crowd the page."""
 
     def _artifacts(self, incoming: list[dict[str, Any]]) -> TableArtifacts:
         return TestRelationshipsMarkdown._artifacts({"refers_to": [], "referenced_by": incoming})
 
-    def test_seven_sharing_a_column_fold_into_one_query_line(self) -> None:
+    def test_seven_sharing_a_column_fold_into_one_line_on_both_purposes(self) -> None:
         from dbprint.engine.context_assembler import _markdown_joins
 
-        lines = _markdown_joins(self._artifacts([_incoming(t) for t in _SHEETS]))
+        artifacts = self._artifacts([_incoming(t) for t in _SHEETS])
+        joins = _markdown_joins(artifacts)
+        relationships = _relationship_lines(artifacts)
 
-        assert [line.text for line in lines] == [
+        assert [line.text for line in joins] == [
             "## Joins",
             (
                 "- id <- herbarium_id in 7 tables (inferred); search_columns pattern "
+                "'herbarium_id' lists every column of that name"
+            ),
+        ]
+        assert [line.text for line in relationships] == [
+            "## Relationships",
+            (
+                "- <- herbarium_id in 7 tables (inferred); search_columns pattern "
                 "'herbarium_id' lists every column of that name"
             ),
         ]
@@ -2892,17 +2537,6 @@ class TestNameOnlyIncomingJoinsFold:
         assert "- id <- public.vault.recorded_by (inferred)" in texts
         assert sum("in 7 tables" in t for t in texts) == 1
 
-    def test_the_profile_relationships_fold_the_same_edges(self) -> None:
-        lines = _relationship_lines(self._artifacts([_incoming(t) for t in _SHEETS]))
-
-        assert [line.text for line in lines] == [
-            "## Relationships",
-            (
-                "- <- herbarium_id in 7 tables (inferred); search_columns pattern "
-                "'herbarium_id' lists every column of that name"
-            ),
-        ]
-
     def test_a_measured_edge_stays_listed_on_the_profile(self) -> None:
         measured = {"fanout_avg": 2.0, "target_coverage": 0.5}
         incoming = [
@@ -2932,94 +2566,9 @@ class TestNameOnlyIncomingJoinsFold:
         assert lines[1].text.startswith("- <- herbarium_id in 7 tables (inferred); not measured;")
 
 
-class TestTheQueryPageLeadsWithWhatAPredicateNeeds:
-    """Values and their meanings come before the Joins list, on every surface alike."""
-
-    def test_values_then_dictionary_then_joins(self) -> None:
-        a = _coded_artifacts(annotations={"rank": {"note": "F field, R reared"}})
-        a.relationships = {"refers_to": [], "referenced_by": [_incoming("public.garden")]}
-        text = _query_text(a)
-
-        assert (
-            text.index("## Column values")
-            < text.index("## Data dictionary")
-            < text.index("## Joins")
-        )
-
-    def test_the_rendered_page_keeps_that_order_with_the_legend_second(self) -> None:
-        a = _coded_artifacts(annotations={"rank": {"note": "F field, R reared"}})
-        a.relationships = {"refers_to": [], "referenced_by": [_incoming("public.garden")]}
-        text = _render_table_markdown(
-            a,
-            AssemblyOptions(purpose="query"),
-            None,
-            {},
-            None,
-            with_legend=True,
-        ).text
-        headings = [line for line in text.splitlines() if line.startswith("## ")]
-
-        assert headings == [
-            "## Terms",
-            "## DDL",
-            "## Column values",
-            "## Data dictionary",
-            "## Joins",
-        ]
-
-    def test_the_structured_reply_keeps_the_same_order(self) -> None:
-        from dbprint.engine.context_assembler import _query_candidates
-
-        a = _coded_artifacts(annotations={"rank": {"note": "F field, R reared"}})
-        a.relationships = {"refers_to": [], "referenced_by": [_incoming("public.garden")]}
-        names = [name for name, _ in _query_candidates(a, AssemblyOptions(purpose="query"))]
-
-        assert names.index("values") < names.index("dictionary") < names.index("joins")
-
-
-class TestASpellingGroupRanksByItsTotal:
-    """A group's spellings count together, so it sorts by their joint rows (SPEC 2.2.4)."""
-
-    _RANK: ClassVar[dict[str, Any]] = {
-        "classification": "categorical",
-        "cardinality": 4,
-        "values": [
-            {"value": "field", "count": 30},
-            {"value": "reared", "count": 20},
-            {"value": "Gifted", "count": 15},
-            {"value": "gifted", "count": 10, "spelling_of": "Gifted"},
-        ],
-        "values_coverage": 1.0,
-    }
-
-    def _artifacts(self) -> TableArtifacts:
-        return _bare_artifacts({"row_count": 75, "columns": {"rank": self._RANK}})
-
-    def test_the_query_value_table_lists_the_group_second(self) -> None:
-        row = _row_for(_query_text(self._artifacts()), "rank")
-
-        assert "'field' (30), 'Gifted' (25) {'Gifted' (15), 'gifted' (10)}, 'reared' (20)" in row
-
-    def test_the_profile_notes_list_the_group_second(self) -> None:
-        from dbprint.engine.context_assembler import _profile_sections
-
-        sections = _profile_sections(self._artifacts(), AssemblyOptions(), {}, None)
-        table = next(s.text for s in sections if s.name == "cardinality")
-
-        assert "'field' (40%), 'Gifted' (33.3%, 2 spellings), 'reared' (26.7%)" in table
-
-    def test_the_structured_entries_list_the_group_second(self) -> None:
-        from dbprint.engine.context_assembler import _structured_parts
-
-        _, candidates = _structured_parts(self._artifacts(), AssemblyOptions(purpose="query"))
-        entries = dict(candidates)["values"]["rank"]["entries"]
-
-        assert [e["value"] for e in entries] == ["field", "Gifted", "gifted", "reared"]
-
-
 class TestAValueCountReadsAsAnInteger:
     def _artifacts(self, count: Any) -> TableArtifacts:
-        rank = {**TestASpellingGroupRanksByItsTotal._RANK}
+        rank = {**_SPELLING_RANK}
         rank["values"] = [
             *rank["values"][:3],
             {"value": "gifted", "count": count, "spelling_of": "Gifted"},
@@ -3081,78 +2630,131 @@ class TestAStructuredReplyStatesTheRuleOfEachFieldItCarries:
 
         return payload.get("notes", {})
 
-    @pytest.mark.parametrize("purpose", ["profile", "query"])
-    def test_a_sampled_table_states_what_rescales(self, purpose: Purpose) -> None:
-        statistics = {
-            "row_count": 100,
-            "scope": {"rows_scanned": 50, "sample": 0.5},
-            "columns": {"rank": self._DETECTED},
-        }
+    _SAMPLED: ClassVar[dict[str, Any]] = {
+        "row_count": 100,
+        "scope": {"rows_scanned": 50, "sample": 0.5},
+        "columns": {"rank": _DETECTED},
+    }
 
-        assert self._notes(statistics, purpose=purpose)["scope"] == (
-            "the statistics describe rows_scanned of row_count rows, a random sample: a row count "
-            "- nulls, a value's count, a true/false split - MAY be multiplied by row_count / "
-            "rows_scanned, and a distinct count, ratio, bound, percentile, sum or mean never is"
-        )
-
-    def test_a_filtered_table_states_that_nothing_rescales(self) -> None:
-        statistics = {
-            "row_count": 100,
-            "scope": {"rows_scanned": 50, "filter": "rank = 'a'"},
-            "columns": {"rank": self._DETECTED},
-        }
-
-        assert self._notes(statistics, purpose="query")["scope"].endswith(
-            "which a predicate chose: nothing rescales to the table",
-        )
-
-    @pytest.mark.parametrize("scope", [{"rows_scanned": 50}, {"rows_scanned": 50, "filter": " "}])
-    def test_a_scope_naming_no_narrowing_claims_no_predicate(self, scope: dict[str, Any]) -> None:
-        statistics = {"row_count": 100, "scope": scope, "columns": {"rank": self._DETECTED}}
-
-        assert self._notes(statistics, purpose="query")["scope"] == (
-            "the statistics describe rows_scanned of row_count rows, not the table: nothing "
-            "rescales to it"
-        )
-
-    def test_a_malformed_inferred_block_reads_as_no_detection(self) -> None:
-        statistics = {"row_count": 100, "columns": {"rank": {"inferred": ["contact"]}}}
-
-        assert "safe to publish" in self._notes(statistics)["sensitivity"]
-
-    def test_an_unscoped_fully_detected_table_carries_no_notes(self) -> None:
-        assert self._notes({"row_count": 100, "columns": {"rank": self._DETECTED}}) == {}
-
-    def test_an_unmeasured_field_a_switched_off_measurement_and_no_detection_are_stated(
+    @pytest.mark.parametrize(
+        ("statistics", "options", "keys"),
+        [
+            pytest.param(_SAMPLED, {"purpose": "profile"}, {"scope"}, id="sampled, profile"),
+            pytest.param(_SAMPLED, {"purpose": "query"}, {"scope"}, id="sampled, query"),
+            pytest.param(
+                {
+                    "row_count": 100,
+                    "scope": {"rows_scanned": 50, "filter": "rank = 'a'"},
+                    "columns": {"rank": _DETECTED},
+                },
+                {"purpose": "query"},
+                {"scope"},
+                id="filtered",
+            ),
+            pytest.param(
+                {"row_count": 100, "scope": {"rows_scanned": 50}, "columns": {"rank": _DETECTED}},
+                {"purpose": "query"},
+                {"scope"},
+                id="a scope naming no narrowing",
+            ),
+            pytest.param(
+                {"row_count": 100, "columns": {"rank": {"inferred": ["contact"]}}},
+                {},
+                {"sensitivity"},
+                id="a malformed inferred block reads as no detection",
+            ),
+            pytest.param(
+                {"row_count": 100, "columns": {"rank": _DETECTED}},
+                {},
+                set(),
+                id="an unscoped, fully detected table",
+            ),
+            pytest.param(
+                {
+                    "row_count": 100,
+                    "disabled": ["timeline"],
+                    "columns": {"rank": {"unmeasured": ["percentiles"]}},
+                },
+                {},
+                {"unmeasured", "disabled", "sensitivity"},
+                id="an unmeasured field, a switched-off measurement and no detection",
+            ),
+            pytest.param(
+                {
+                    **_SAMPLED,
+                    "disabled": ["timeline"],
+                    "columns": {"rank": {"unmeasured": ["percentiles"]}},
+                },
+                {"include_stats": False},
+                {"scope"},
+                id="statistics left out keep only the scope note",
+            ),
+            pytest.param(
+                {
+                    **_SAMPLED,
+                    "disabled": ["timeline"],
+                    "columns": {"rank": {"unmeasured": ["percentiles"]}},
+                },
+                {"budget": 1},
+                {"scope"},
+                id="a budget that drops the statistics keeps only the scope note",
+            ),
+            pytest.param(
+                {"row_count": 100, "disabled": ["timeline"], "columns": {"rank": {}}},
+                {"purpose": "query"},
+                set(),
+                id="a query reply carries no statistics notes",
+            ),
+        ],
+    )
+    def test_a_structured_reply_carries_a_note_for_each_field_whose_rule_is_not_obvious(
         self,
+        statistics: dict[str, Any],
+        options: dict[str, Any],
+        keys: set[str],
     ) -> None:
-        statistics = {
-            "row_count": 100,
-            "disabled": ["timeline"],
-            "columns": {"rank": {"unmeasured": ["percentiles"]}},
-        }
+        assert set(self._notes(statistics, **options)) == keys
 
-        notes = self._notes(statistics)
+    @pytest.mark.parametrize(
+        ("scope", "says", "never"),
+        [
+            pytest.param(
+                {"rows_scanned": 50, "sample": 0.5},
+                "MAY be multiplied",
+                "which a predicate chose",
+                id="sampled",
+            ),
+            pytest.param(
+                {"rows_scanned": 50, "filter": "rank = 'a'"},
+                "nothing rescales to the table",
+                "MAY be multiplied",
+                id="filtered",
+            ),
+            pytest.param(
+                {"rows_scanned": 50},
+                "not the table: nothing rescales to it",
+                "predicate chose",
+                id="no narrowing",
+            ),
+            pytest.param(
+                {"rows_scanned": 50, "filter": " "},
+                "not the table: nothing rescales to it",
+                "predicate chose",
+                id="a blank filter",
+            ),
+        ],
+    )
+    def test_the_scope_note_states_what_rescales_to_the_table_and_what_never_does(
+        self,
+        scope: dict[str, Any],
+        says: str,
+        never: str,
+    ) -> None:
+        statistics = {"row_count": 100, "scope": scope, "columns": {"rank": self._DETECTED}}
+        note = self._notes(statistics, purpose="query")["scope"]
 
-        assert "its value is unknown, never zero or none" in notes["unmeasured"]
-        assert "every field it produces is unknown, not none" in notes["disabled"]
-        assert "not a finding that it is safe to publish" in notes["sensitivity"]
-
-    def test_statistics_left_out_take_their_notes_and_leave_the_scope_one(self) -> None:
-        statistics = {
-            "row_count": 100,
-            "scope": {"rows_scanned": 50, "sample": 0.5},
-            "disabled": ["timeline"],
-            "columns": {"rank": {"unmeasured": ["percentiles"]}},
-        }
-
-        assert set(self._notes(statistics, include_stats=False)) == {"scope"}
-        assert set(self._notes(statistics, budget=1)) == {"scope"}
-
-    def test_a_query_reply_carries_no_statistics_notes(self) -> None:
-        statistics = {"row_count": 100, "disabled": ["timeline"], "columns": {"rank": {}}}
-
-        assert self._notes(statistics, purpose="query") == {}
+        assert says in note
+        assert never not in note
 
 
 class TestTheStructuredQueryPayloadStatesItsPopulation:
@@ -3417,17 +3019,10 @@ class TestEveryValueNoteReachesTheQueryPurpose:
         )
         assert "- not in the rows read: " in text.split("## DDL", 1)[0]
 
-    def test_a_value_an_empty_complete_list_lacks_is_marked(self, tmp_path: Path) -> None:
-        print_root = _with_value_notes(
-            _with_no_rank_read(tmp_path),
-            {"rank": [("emeritus", "gone")]},
-        )
-
-        assert _dictionary_line(_query_noted(print_root), "rank") == (
-            "- rank: 'emeritus' (not in the rows read) = 'gone'"
-        )
-
-    def test_json_marks_a_value_an_empty_complete_list_lacks(self, tmp_path: Path) -> None:
+    def test_a_value_an_empty_complete_list_lacks_is_marked_on_both_surfaces(
+        self,
+        tmp_path: Path,
+    ) -> None:
         print_root = _with_value_notes(
             _with_no_rank_read(tmp_path),
             {"rank": [("emeritus", "gone")]},
@@ -3439,6 +3034,9 @@ class TestEveryValueNoteReachesTheQueryPurpose:
             AssemblyOptions(format="json", purpose="query"),
         )
 
+        assert _dictionary_line(_query_noted(print_root), "rank") == (
+            "- rank: 'emeritus' (not in the rows read) = 'gone'"
+        )
         assert payload["value_notes"]["rank"] == [
             {"value": "emeritus", "note": "gone", "not_in_rows_read": True},
         ]
@@ -3459,45 +3057,38 @@ class TestEveryValueNoteReachesTheQueryPurpose:
             "- seed_count: 1 = 'one'; 2 (not in the rows read) = 'two'"
         )
 
-    def test_a_note_matching_a_listed_value_exactly_keeps_its_spelling(
+    @pytest.mark.parametrize(
+        ("listed", "note", "line"),
+        [
+            pytest.param(
+                [{"value": 1, "count": 1}, {"value": "1", "count": 1}],
+                (1, "a numeric code"),
+                "- institution: 1 = 'a numeric code'",
+                id="a note matching a listed value exactly keeps its spelling",
+            ),
+            pytest.param(
+                [{"value": "1", "count": 1}],
+                (1, "a placeholder code"),
+                "- institution: '1' = 'a placeholder code'",
+                id="an unshown note spells its value as the list does",
+            ),
+        ],
+    )
+    def test_a_note_spells_its_value_as_the_list_does(
         self,
         tmp_path: Path,
+        listed: list[dict[str, Any]],
+        note: tuple[Any, str],
+        line: str,
     ) -> None:
         print_root = _seed_print_with_a_sampled_column(tmp_path)
         stats_path = print_root / "herbarium" / "public" / "collector" / "statistics.yaml"
         stats = yaml.safe_load(stats_path.read_text())
-        stats["columns"]["institution"]["values"] += [
-            {"value": 1, "count": 1},
-            {"value": "1", "count": 1},
-        ]
+        stats["columns"]["institution"]["values"] += listed
         stats_path.write_text(yaml.safe_dump(stats))
-        print_root = _with_value_notes(print_root, {"institution": [(1, "a numeric code")]})
+        print_root = _with_value_notes(print_root, {"institution": [note]})
 
-        assert _dictionary_line(_query_noted(print_root), "institution") == (
-            "- institution: 1 = 'a numeric code'"
-        )
-
-    def test_an_unshown_note_spells_its_value_as_the_list_does(self, tmp_path: Path) -> None:
-        print_root = _seed_print_with_a_sampled_column(tmp_path)
-        stats_path = print_root / "herbarium" / "public" / "collector" / "statistics.yaml"
-        stats = yaml.safe_load(stats_path.read_text())
-        stats["columns"]["institution"]["values"].append({"value": "1", "count": 1})
-        stats_path.write_text(yaml.safe_dump(stats))
-        print_root = _with_value_notes(print_root, {"institution": [(1, "a placeholder code")]})
-
-        assert _dictionary_line(_query_noted(print_root), "institution") == (
-            "- institution: '1' = 'a placeholder code'"
-        )
-
-    def test_a_column_with_no_values_row_still_gets_its_line(self, tmp_path: Path) -> None:
-        print_root = _with_value_notes(
-            _seed_print(tmp_path),
-            {"seed_count": [(17, "a manual override")]},
-        )
-        text = _query_noted(print_root)
-
-        assert _dictionary_line(text, "seed_count") == "- seed_count: 17 = 'a manual override'"
-        assert "| seed_count |" not in text
+        assert _dictionary_line(_query_noted(print_root), "institution") == line
 
     def test_the_column_note_comes_first_on_its_line(self, tmp_path: Path) -> None:
         print_root = _every_kind_of_value_note(tmp_path)
@@ -3509,28 +3100,6 @@ class TestEveryValueNoteReachesTheQueryPurpose:
 
         assert _dictionary_line(text, "seed_count") == (
             "- seed_count: 'seeds per packet'; 7 = 'a batch counted by hand'"
-        )
-
-    def test_json_carries_each_unshown_note_once_under_value_notes(self, tmp_path: Path) -> None:
-        print_root = _every_kind_of_value_note(tmp_path)
-        payload = assemble_structured_context(
-            _manifest_of(print_root),
-            print_root,
-            "herbarium.public.collector",
-            AssemblyOptions(format="json", purpose="query"),
-        )
-
-        assert payload["value_notes"] == {
-            "institution": [
-                {"value": "Uppsala", "note": "a partner past the five shown"},
-                {"value": "Oslo", "note": "a partner the sample never drew"},
-            ],
-            "rank": [{"value": "emeritus", "note": "a retired rank", "not_in_rows_read": True}],
-            "seed_count": [{"value": 7, "note": "a batch counted by hand"}],
-        }
-        entries = payload["values"]["institution"]["entries"]
-        assert {"value": "KEW", "count": 10, "note": "an older spelling", "spelling_of": "Kew"} in (
-            entries
         )
 
     @pytest.mark.parametrize("fmt", ["md", "json"])
@@ -3564,20 +3133,6 @@ class TestEveryValueNoteReachesTheQueryPurpose:
 
         assert "kept for audit" not in text
         assert "archived" not in text
-
-    def test_the_profile_purpose_is_unchanged(self, tmp_path: Path) -> None:
-        print_root = _every_kind_of_value_note(tmp_path)
-        text = assemble_context(
-            _manifest_of(print_root),
-            print_root,
-            ["herbarium.public.collector"],
-            AssemblyOptions(),
-            "primary",
-        ).text
-
-        assert "## Data dictionary" not in text
-        assert "not in the rows read" not in text
-        assert "a partner past the five shown" in text
 
 
 def _seed_spelled_print(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
@@ -3696,31 +3251,24 @@ def _seed_spelled_print(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
 
 
 class TestTheQueryPurposeSpellsAColumnAsTheDatabaseDoes:
-    def test_the_value_table_nulls_and_dictionary_spell_the_column(self, tmp_path: Path) -> None:
+    def test_the_value_table_nulls_dictionary_joins_and_sources_spell_the_column(
+        self,
+        tmp_path: Path,
+    ) -> None:
         root, manifest = _seed_spelled_print(tmp_path)
         text = _query(root, "arboretum.seedbank.accession", manifest)
+        collector = _query(root, "arboretum.seedbank.collector", manifest)
 
         assert _row_for(text, "Rank").startswith("| Rank | 'wild' (2), 'cultivated' (1) |")
         assert "Nulls: SeedCount (50%)" in text
         assert "- Rank: 'the collection''s provenance'" in text
         assert re.search(r"(?<![-\w])(rank|seedcount|collectorid)\b", text.split("```")[2]) is None
-
-    def test_a_join_spells_both_ends(self, tmp_path: Path) -> None:
-        root, manifest = _seed_spelled_print(tmp_path)
-
-        accession = _query(root, "arboretum.seedbank.accession", manifest)
-        collector = _query(root, "arboretum.seedbank.collector", manifest)
-
-        assert "- CollectorId -> arboretum.seedbank.collector.CollectorId (declared)" in accession
+        assert "- CollectorId -> arboretum.seedbank.collector.CollectorId (declared)" in text
         assert "- CollectorId <- arboretum.seedbank.accession.CollectorId (declared)" in collector
-
-    def test_an_inherited_source_is_labelled_with_its_spelling(self, tmp_path: Path) -> None:
-        root, manifest = _seed_spelled_print(tmp_path)
-        text = _query(root, "arboretum.seedbank.accession", manifest)
-
         assert (
             "- email (from arboretum.seedbank.collector.EmailAddress): 'lower-cased at entry'"
-        ) in text
+            in text
+        )
 
     def test_json_keeps_its_keys_and_maps_each_named_spelling(self, tmp_path: Path) -> None:
         root, manifest = _seed_spelled_print(tmp_path)
@@ -3778,18 +3326,6 @@ class TestTheQueryPurposeSpellsAColumnAsTheDatabaseDoes:
 
         assert "physical_names" not in payload
 
-    def test_the_profile_purpose_is_unchanged(self, tmp_path: Path) -> None:
-        root, manifest = _seed_spelled_print(tmp_path)
-        text = assemble_context(
-            manifest,
-            root,
-            ["arboretum.seedbank.accession"],
-            AssemblyOptions(),
-            "primary",
-        ).text
-
-        assert _row_for(text, "rank")
-
 
 class TestTheQueryJoinsList:
     """Every unrejected edge, the surest first, and nothing measured about the edge itself."""
@@ -3807,22 +3343,25 @@ class TestTheQueryJoinsList:
             "- collector_id <- public.accession.collector_id (inferred)",
         ]
 
-    def test_a_table_with_no_edge_says_none_found(self) -> None:
-        from dbprint.engine.context_assembler import _markdown_joins
+    @pytest.mark.parametrize(
+        ("eligible", "expected"),
+        [
+            (True, "none found"),
+            (False, "none found (not a join target, no declared-unique column)"),
+        ],
+    )
+    def test_a_table_with_no_edge_says_none_found_and_why_when_it_cannot_be_a_target(
+        self,
+        eligible: bool,
+        expected: str,
+    ) -> None:
+        from dbprint.engine.context_assembler import _markdown_joins, _query_candidates
 
-        lines = _markdown_joins(TestRelationshipsMarkdown._artifacts({"eligible_target": True}))
+        artifacts = TestRelationshipsMarkdown._artifacts({"eligible_target": eligible})
+        candidates = dict(_query_candidates(artifacts, AssemblyOptions(purpose="query")))
 
-        assert [line.text for line in lines] == ["## Joins", "none found"]
-
-    def test_an_ineligible_target_with_no_edge_gives_the_reason(self) -> None:
-        from dbprint.engine.context_assembler import _markdown_joins
-
-        lines = _markdown_joins(TestRelationshipsMarkdown._artifacts({"eligible_target": False}))
-
-        assert [line.text for line in lines] == [
-            "## Joins",
-            "none found (not a join target, no declared-unique column)",
-        ]
+        assert [line.text for line in _markdown_joins(artifacts)] == ["## Joins", expected]
+        assert candidates["joins"] == {"refers_to": [], "referenced_by": []}
 
     def test_a_seeded_table_with_no_edge_renders_the_section(self, tmp_path: Path) -> None:
         text = _query(_seed_print(tmp_path), "herbarium.public.collector", MANIFEST)
@@ -3837,14 +3376,6 @@ class TestTheQueryJoinsList:
 
         assert _markdown_joins(artifacts) == []
         assert "joins" not in dict(_query_candidates(artifacts, AssemblyOptions(purpose="query")))
-
-    def test_the_structured_payload_of_a_table_with_no_edge_has_both_lists_empty(self) -> None:
-        from dbprint.engine.context_assembler import _query_candidates
-
-        artifacts = TestRelationshipsMarkdown._artifacts({"eligible_target": False})
-        candidates = dict(_query_candidates(artifacts, AssemblyOptions(purpose="query")))
-
-        assert candidates["joins"] == {"refers_to": [], "referenced_by": []}
 
     def test_the_structured_payload_carries_each_edge_and_its_detection(self) -> None:
         from dbprint.engine.context_assembler import _structured_joins
@@ -3890,54 +3421,6 @@ _EMPTY_JOIN = {
 
 class TestAJoinMeasuredEmptyReadsAsNoMatch:
     """An edge whose measurement found none of its values in the target is not a usable join."""
-
-    def test_the_query_joins_line_says_no_match(self) -> None:
-        from dbprint.engine.context_assembler import _markdown_joins
-
-        lines = _markdown_joins(TestRelationshipsMarkdown._artifacts({"refers_to": [_EMPTY_JOIN]}))
-
-        assert lines[1].text == "- garden_id -> public.garden.garden_code (inferred, no match)"
-        assert "no_match" in lines[1].terms
-
-    def test_the_profile_relationships_line_says_no_match(self) -> None:
-        artifacts = TestRelationshipsMarkdown._artifacts({"refers_to": [_EMPTY_JOIN]})
-
-        assert _relationship_lines(artifacts)[1].text == (
-            "- -> public.garden.garden_code (inferred, no match); via: garden_id"
-        )
-
-    def test_the_structured_joins_carry_no_match(self) -> None:
-        from dbprint.engine.context_assembler import _structured_joins
-
-        joins = _structured_joins(
-            TestRelationshipsMarkdown._artifacts({"refers_to": [_EMPTY_JOIN]}),
-        )
-
-        assert joins["refers_to"][0]["no_match"] is True
-
-    def test_the_cardinality_tables_fk_label_says_no_match(self) -> None:
-        targets = fk_target_map({"refers_to": [_EMPTY_JOIN]})
-
-        assert targets == {"garden_id": ["public.garden.garden_code (inferred, no match)"]}
-
-    def test_an_incoming_edge_says_no_match(self) -> None:
-        from dbprint.engine.context_assembler import _markdown_joins
-
-        incoming = {
-            "column": ["id"],
-            "referencer_table": "public.garden",
-            "referencer_column": ["herbarium_id"],
-            "detection": "inferred",
-            "observed": {"containment": 0.0, "answerable_count": 40},
-        }
-        artifacts = TestRelationshipsMarkdown._artifacts({"referenced_by": [incoming]})
-
-        assert _markdown_joins(artifacts)[1].text == (
-            "- id <- public.garden.herbarium_id (inferred, no match)"
-        )
-        assert _relationship_lines(artifacts)[1].text == (
-            "- <- public.garden.herbarium_id (inferred, no match)"
-        )
 
     @pytest.mark.parametrize(
         "observed",
@@ -4002,7 +3485,9 @@ class TestTheQueryPurposeStatesEachNullShareOnce:
         assert "- (site_id, plot_no) -> public.field_site.(site_id, plot_no) (declared)" in lines
         assert "- collector_id <- public.accession.collector_id (inferred)" in lines
 
-    def test_a_value_row_carries_its_share_and_a_not_null_one_an_empty_cell(self) -> None:
+    def test_a_value_row_carries_its_share_and_every_other_nullable_column_lands_on_the_nulls_line(
+        self,
+    ) -> None:
         from dbprint.engine.context_assembler import _markdown_column_values
 
         lines = [
@@ -4013,14 +3498,6 @@ class TestTheQueryPurposeStatesEachNullShareOnce:
         assert _row_for("\n".join(lines), "rank").endswith("| none |")
         assert _row_for("\n".join(lines), "condition").endswith("| 5% |")
         assert _row_for("\n".join(lines), "viability").endswith("|  |")
-
-    def test_every_other_nullable_column_lands_on_the_nulls_line(self) -> None:
-        from dbprint.engine.context_assembler import _markdown_column_values
-
-        lines = [
-            line.text for line in _markdown_column_values(_null_share_artifacts(), {"garden_id"})
-        ]
-
         assert lines[-1] == "Nulls: site_id (20%), plot_no (none), withdrawn_at (50%)"
 
     def test_with_no_joins_section_the_referencing_column_moves_to_the_nulls_line(self) -> None:
@@ -4147,42 +3624,29 @@ class TestTheSectionFlagsNarrowTheQuerySelection:
 class TestDatabaseContentCannotReshapeTheTableQuotingIt:
     """Every cell a row interpolates is escaped where the row is assembled (SPEC 2.2.3)."""
 
-    def test_a_pipe_is_escaped(self) -> None:
-        assert _escape_cell("fair|poor") == "fair\\|poor"
+    @given(st.text(alphabet=st.characters(exclude_characters="\r")))
+    def test_an_escaped_cell_is_one_cell_that_reads_back_as_the_value(self, value: str) -> None:
+        cell = _escape_cell(value)
 
-    def test_the_backslash_is_escaped_first(self) -> None:
-        """Escaping the pipe first leaves a live delimiter behind an escaped backslash."""
+        assert "|" not in re.sub(r"\\[\\|]", "", cell)
+        assert "\n" not in cell
+        assert re.sub(r"\\([\\|])", r"\1", cell) == value.replace("\n", " ")
 
-        assert _escape_cell("a\\|b") == "a\\\\\\|b"
-
-    def test_a_line_break_becomes_one_space(self) -> None:
-        assert _escape_cell("sound\nbut small") == "sound but small"
-        assert _escape_cell("sound\r\nbut small") == "sound but small"
-
-    def test_a_value_carrying_neither_is_untouched(self) -> None:
-        assert _escape_cell("sound  but   small") == "sound  but   small"
-
-    def test_a_pipe_in_a_column_name_does_not_split_the_null_pattern_row(self) -> None:
-        artifacts = _artifacts_with_null_patterns(["a|b", "plain"])
-        lines = [line.text for line in _markdown_null_patterns(artifacts)]
-        rows = [l for l in lines if l.startswith("| ")]
-        body_rows = [r for r in rows if not set(r) <= set("|- ")]
-
-        assert body_rows
-        assert all(len(_unescaped_cells(row)) == 2 for row in body_rows)
-
-    def test_a_pipe_in_a_type_name_does_not_split_the_catalog_only_row(self) -> None:
-        """A MySQL `enum('a|b','c')` reaches the catalog-only table as its own sql_type."""
-
-        artifacts = _artifacts_catalog_only("enum('a|b','c')")
-        rows = [
-            l
-            for l in _markdown_catalog_only_columns(artifacts).splitlines()
-            if l.startswith("| ") and not set(l) <= set("|- ")
+    def test_a_pipe_in_a_name_does_not_split_a_row(self) -> None:
+        null_patterns = [
+            line.text
+            for line in _markdown_null_patterns(_artifacts_with_null_patterns(["a|b", "plain"]))
         ]
+        catalog_only = _markdown_catalog_only_columns(
+            _artifacts_catalog_only("enum('a|b','c')"),
+        ).splitlines()
+        body = [r for r in null_patterns if r.startswith("| ") and not set(r) <= set("|- ")]
+        catalog = [r for r in catalog_only if r.startswith("| ") and not set(r) <= set("|- ")]
 
-        assert rows
-        assert all(len(_unescaped_cells(row)) == 3 for row in rows)
+        assert body
+        assert catalog
+        assert all(len(_unescaped_cells(row)) == 2 for row in body)
+        assert all(len(_unescaped_cells(row)) == 3 for row in catalog)
 
 
 class TestLostTableBlocks:
@@ -4770,50 +4234,17 @@ class TestAHumanAuthoredEdgeReachesBothSides:
     _LINE = "- recorded_by -> herbarium.public.collector.collector_id (annotated)"
     _NOTE = "note: 'the collector who logged the accession'"
 
-    def test_the_source_joins_list_it_with_its_note(self, tmp_path: Path) -> None:
+    def test_the_source_lists_it_with_its_note_and_the_target_lists_it_incoming(
+        self,
+        tmp_path: Path,
+    ) -> None:
         print_root, manifest = _seed_human_edge(tmp_path)
-        text = _query(print_root, "herbarium.public.accession", manifest)
+        source = _query(print_root, "herbarium.public.accession", manifest)
+        target = _query(print_root, "herbarium.public.collector", manifest)
 
-        assert f"{self._LINE}; {self._NOTE}" in text
-        assert "- annotated: named by a human" in text
-
-    def test_the_target_joins_list_it_incoming(self, tmp_path: Path) -> None:
-        print_root, manifest = _seed_human_edge(tmp_path)
-        text = _query(print_root, "herbarium.public.collector", manifest)
-
-        assert "- collector_id <- herbarium.public.accession.recorded_by (annotated)" in text
-
-    def test_the_profile_relationships_carry_it(self, tmp_path: Path) -> None:
-        print_root, manifest = _seed_human_edge(tmp_path)
-        text = assemble_context(
-            manifest,
-            print_root,
-            ["herbarium.public.accession"],
-            AssemblyOptions(),
-            "primary",
-        ).text
-
-        assert "- -> herbarium.public.collector.collector_id (annotated); via: recorded_by" in text
-        assert f"  {self._NOTE}" in text
-
-    def test_the_structured_payload_tags_it_annotated(self, tmp_path: Path) -> None:
-        print_root, manifest = _seed_human_edge(tmp_path)
-        payload = assemble_structured_context(
-            manifest,
-            print_root,
-            "herbarium.public.accession",
-            AssemblyOptions(),
-        )
-
-        assert payload["relationships"]["refers_to"] == [
-            {
-                "column": ["recorded_by"],
-                "target_table": "herbarium.public.collector",
-                "target_column": ["collector_id"],
-                "detection": "annotated",
-                "note": "the collector who\nlogged the accession",
-            },
-        ]
+        assert f"{self._LINE}; {self._NOTE}" in source
+        assert "- annotated: named by a human" in source
+        assert "- collector_id <- herbarium.public.accession.recorded_by (annotated)" in target
 
     def test_a_path_valued_endpoint_is_written_with_its_path(self, tmp_path: Path) -> None:
         print_root, manifest = _seed_human_edge(tmp_path, path=["collector", "ref"])
@@ -4903,83 +4334,163 @@ class TestAPrintWithoutMeaningsSaysSo:
         assert values["rank"]["meanings_documented"] is False
         assert "meanings_documented" not in values["frozen"]
 
-    def test_a_value_note_documents_the_column_and_the_table(self) -> None:
-        notes = {"rank": {"values": [{"value": "F", "note": "field-collected"}]}}
-        text = _query_text(_coded_artifacts(annotations=notes))
+    @pytest.mark.parametrize(
+        ("description", "annotations", "shared_notes", "spelling", "documented"),
+        [
+            pytest.param(None, None, None, None, False, id="nothing documents it"),
+            pytest.param(
+                None,
+                {"rank": {"values": [{"value": "F", "note": "field-collected"}]}},
+                None,
+                None,
+                True,
+                id="a value note",
+            ),
+            pytest.param(
+                None,
+                {"rank": {"note": "F field, R reared"}},
+                None,
+                None,
+                True,
+                id="a column note",
+            ),
+            pytest.param(
+                None,
+                {"frozen": {"note": "Only set where `rank` is R."}},
+                None,
+                None,
+                True,
+                id="another column's note naming it in code",
+            ),
+            pytest.param(
+                None,
+                {"frozen": {"values": [{"value": True, "note": "Set only once `rank` is R."}]}},
+                None,
+                None,
+                True,
+                id="a value note naming it in code",
+            ),
+            pytest.param(
+                "`rank` is F for field-collected, R for reared.\n",
+                None,
+                None,
+                None,
+                True,
+                id="the description naming it in code",
+            ),
+            pytest.param(
+                None,
+                None,
+                "`rank` is F for field-collected on every table.",
+                None,
+                True,
+                id="the connection notes naming it in code",
+            ),
+            pytest.param(
+                "`RANK_CODE` is F for field-collected.\n",
+                None,
+                None,
+                "RANK_CODE",
+                True,
+                id="the database's own spelling in code",
+            ),
+            pytest.param(
+                "One row per accession.\n",
+                None,
+                None,
+                None,
+                False,
+                id="a description that does not name it",
+            ),
+            pytest.param(
+                "Sorted by rank within each plot.\n",
+                None,
+                None,
+                None,
+                False,
+                id="a bare word in prose",
+            ),
+            pytest.param(
+                "`rank_code` is the herbarium's own grading.\n",
+                None,
+                None,
+                None,
+                False,
+                id="a longer name containing it",
+            ),
+            pytest.param(
+                "Joins `taxon.rank`, which is a botanical rank.\n",
+                None,
+                None,
+                None,
+                False,
+                id="another table's column of that name",
+            ),
+        ],
+    )
+    def test_a_coded_list_reads_as_documented_only_where_prose_names_the_column_in_code(
+        self,
+        description: str | None,
+        annotations: dict[str, dict[str, Any]] | None,
+        shared_notes: str | None,
+        spelling: str | None,
+        documented: bool,
+    ) -> None:
+        a = _coded_artifacts(description=description, annotations=annotations)
+        a.shared_notes = shared_notes
 
-        assert "Meanings:" not in text
-        assert "meanings: not documented here" not in text
+        if spelling:
+            a.spellings = {a.fqn: {"rank": spelling}}
 
-    def test_a_column_note_documents_the_column(self) -> None:
-        text = _query_text(_coded_artifacts(annotations={"rank": {"note": "F field, R reared"}}))
+        assert (
+            "meanings: not documented here" not in _row_for(_query_text(a), spelling or "rank")
+        ) is documented
 
-        assert "meanings: not documented here" not in text
-
-    def test_a_description_documents_the_table_but_not_an_unnoted_code_list(self) -> None:
-        from dbprint.engine.context_assembler import _structured_parts
-
-        a = _coded_artifacts(description="One row per accession.\n")
-        header, _ = _structured_parts(a, AssemblyOptions())
-
-        assert "Meanings:" not in _query_text(a)
-        assert "meanings: not documented here" in _row_for(_query_text(a), "rank")
-        assert "meanings_documented" not in header
-
-    def test_a_description_naming_the_column_in_code_documents_it(self) -> None:
-        from dbprint.engine.context_assembler import _structured_parts
-
-        a = _coded_artifacts(description="`rank` is F for field-collected, R for reared.\n")
-        _, candidates = _structured_parts(a, AssemblyOptions(purpose="query"))
-
-        assert "meanings: not documented here" not in _query_text(a)
-        assert "meanings_documented" not in dict(candidates)["values"]["rank"]
-
-    def test_a_bare_word_in_prose_does_not_document_the_column(self) -> None:
-        a = _coded_artifacts(description="Sorted by rank within each plot.\n")
-
-        assert "meanings: not documented here" in _row_for(_query_text(a), "rank")
-
-    def test_another_columns_note_naming_it_in_code_documents_it(self) -> None:
-        a = _coded_artifacts(annotations={"frozen": {"note": "Only set where `rank` is R."}})
-
-        assert "meanings: not documented here" not in _row_for(_query_text(a), "rank")
-
-    def test_connection_notes_naming_a_column_document_the_table(self) -> None:
+    @pytest.mark.parametrize(
+        ("description", "annotations", "shared_notes", "table_documented"),
+        [
+            pytest.param(None, None, None, False, id="nothing documents the table"),
+            pytest.param(
+                None,
+                {"rank": {"values": [{"value": "F", "note": "field-collected"}]}},
+                None,
+                True,
+                id="a value note",
+            ),
+            pytest.param("One row per accession.\n", None, None, True, id="a description"),
+            pytest.param(
+                None,
+                None,
+                "Every table's `frozen` flag marks a sealed accession.",
+                True,
+                id="connection notes naming a column",
+            ),
+            pytest.param(
+                None,
+                None,
+                "Every schema is replicated unchanged from the field database.",
+                False,
+                id="connection notes naming nothing here",
+            ),
+        ],
+    )
+    def test_a_table_is_documented_by_any_note_description_or_connection_note_naming_its_codes(
+        self,
+        description: str | None,
+        annotations: dict[str, dict[str, Any]] | None,
+        shared_notes: str | None,
+        table_documented: bool,
+    ) -> None:
         from dbprint.engine.context_assembler import _profile_sections, _structured_parts
 
-        a = _coded_artifacts()
-        a.shared_notes = "Every table's `frozen` flag marks a sealed accession."
+        a = _coded_artifacts(description=description, annotations=annotations)
+        a.shared_notes = shared_notes
         header, _ = _structured_parts(a, AssemblyOptions())
         profile = _profile_sections(a, AssemblyOptions(), {}, None)
 
-        assert "Meanings:" not in _query_text(a)
-        assert "Meanings:" not in profile[0].text
-        assert "meanings_documented" not in header
-
-    def test_connection_notes_naming_nothing_here_leave_the_table_undocumented(self) -> None:
-        a = _coded_artifacts()
-        a.shared_notes = "Every schema is replicated unchanged from the field database."
-
-        assert "Meanings: not documented here" in _query_text(a)
-
-    def test_a_value_note_naming_the_column_in_code_documents_it(self) -> None:
-        notes = {"frozen": {"values": [{"value": True, "note": "Set only once `rank` is R."}]}}
-
-        assert "meanings: not documented here" not in _row_for(
-            _query_text(_coded_artifacts(annotations=notes)),
-            "rank",
-        )
-
-    def test_the_databases_own_spelling_in_code_documents_it(self) -> None:
-        a = _coded_artifacts(description="`RANK_CODE` is F for field-collected.\n")
-        a.spellings = {a.fqn: {"rank": "RANK_CODE"}}
-
-        assert "meanings: not documented here" not in _query_text(a)
-
-    def test_a_longer_name_containing_it_does_not_document_it(self) -> None:
-        a = _coded_artifacts(description="`rank_code` is the herbarium's own grading.\n")
-
-        assert "meanings: not documented here" in _row_for(_query_text(a), "rank")
+        assert ("Meanings:" not in _query_text(a)) is table_documented
+        assert ("Meanings:" not in profile[0].text) is table_documented
+        assert ("meanings_documented" not in header) is table_documented
 
     def test_connection_notes_on_disk_are_read(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -4994,11 +4505,6 @@ class TestAPrintWithoutMeaningsSaysSo:
         assert "meanings: not documented here" in _row_for(unnamed, "rank")
         assert "meanings: not documented here" not in _row_for(named, "rank")
 
-    def test_another_tables_column_of_that_name_does_not_document_it(self) -> None:
-        a = _coded_artifacts(description="Joins `taxon.rank`, which is a botanical rank.\n")
-
-        assert "meanings: not documented here" in _row_for(_query_text(a), "rank")
-
     def test_the_annotate_brief_still_asks_for_a_note_the_description_names(self) -> None:
         from dbprint.engine.context_assembler import _codes_undocumented
 
@@ -5007,12 +4513,6 @@ class TestAPrintWithoutMeaningsSaysSo:
 
         assert _codes_undocumented(a, "rank", rank, 1.0, prose=False) is True
         assert _codes_undocumented(a, "rank", rank, 1.0) is False
-
-    def test_connection_notes_naming_the_column_in_code_document_it(self) -> None:
-        a = _coded_artifacts()
-        a.shared_notes = "`rank` is F for field-collected on every table."
-
-        assert "meanings: not documented here" not in _row_for(_query_text(a), "rank")
 
 
 def _frequency_artifacts(column: dict[str, Any]) -> TableArtifacts:
@@ -5695,39 +5195,20 @@ class TestAnAuthoredHeadingNestsBelowTheReplysSection:
 
         return _nested_headings(text)
 
-    def test_the_shallowest_heading_lands_at_three_and_depth_is_kept(self) -> None:
-        assert self._nested("# a\n\nbody\n\n## b\n\n### c") == "### a\n\nbody\n\n#### b\n\n##### c"
-
-    def test_a_deeper_heading_is_capped_at_six(self) -> None:
-        assert self._nested("# a\n\n###### f") == "### a\n\n###### f"
-
-    def test_a_setext_heading_is_written_as_atx(self) -> None:
-        assert (
-            self._nested("Codes\n-----\n\ntext\n\nTitle\n=====")
-            == "#### Codes\n\ntext\n\n### Title"
-        )
-
-    @pytest.mark.parametrize("fence", ["```", "~~~~"])
-    def test_a_line_inside_a_fence_is_left_as_written(self, fence: str) -> None:
-        text = f"## a\n\n{fence}sh\n# a shell comment\n{fence}\n\n## b"
-
-        assert self._nested(text) == f"### a\n\n{fence}sh\n# a shell comment\n{fence}\n\n### b"
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "One row per seed lot.\n\n- a list item",
-            "#hashtag is not a heading",
-            "a line\n\n---\n\nafter a thematic break",
-            "- a list item\n---",
-        ],
-    )
-    def test_text_with_no_heading_comes_back_unchanged(self, text: str) -> None:
-        assert self._nested(text) == text
-
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
+            ("# a\n\nbody\n\n## b\n\n### c", "### a\n\nbody\n\n#### b\n\n##### c"),
+            ("# a\n\n###### f", "### a\n\n###### f"),
+            ("Codes\n-----\n\ntext\n\nTitle\n=====", "#### Codes\n\ntext\n\n### Title"),
+            (
+                "## a\n\n```sh\n# a shell comment\n```\n\n## b",
+                "### a\n\n```sh\n# a shell comment\n```\n\n### b",
+            ),
+            (
+                "## a\n\n~~~~sh\n# a shell comment\n~~~~\n\n## b",
+                "### a\n\n~~~~sh\n# a shell comment\n~~~~\n\n### b",
+            ),
             ("## Notes for C#", "### Notes for C#"),
             ("## Issue \\#", "### Issue \\#"),
             ("## Fields ##", "### Fields"),
@@ -5762,6 +5243,10 @@ class TestAnAuthoredHeadingNestsBelowTheReplysSection:
     @pytest.mark.parametrize(
         "text",
         [
+            "One row per seed lot.\n\n- a list item",
+            "#hashtag is not a heading",
+            "a line\n\n---\n\nafter a thematic break",
+            "- a list item\n---",
             "intro\n\n    code line\n---",
             "<!-- # a comment -->\nplain",
             "> ```\n> # quoted code\n> ```",

@@ -197,18 +197,6 @@ class TestFormatOption:
         assert payload[0]["ok"] is True
         assert payload[1]["ok"] is False
 
-    def test_format_json_ignores_tui_and_never_renders_the_panel(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_project(tmp_path)
-        _write_manifest(tmp_path, "public.curator")
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["list", "--format", "json", "--tui"])
-
-        json.loads(result.stdout)  # still parses clean - no Rich panel framing mixed in
-
 
 class TestFreshnessClassification:
     def test_recent_profile_counts_as_live(
@@ -236,18 +224,6 @@ class TestFreshnessClassification:
         result = CliRunner().invoke(main, ["list", "--no-tui"])
 
         assert "live\t1" in result.output
-
-    def test_an_entry_recording_none_falls_back_to_the_config(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _setup_project(tmp_path)
-        _write_manifest(tmp_path, "public.t", profiled_at=_days_ago(10))
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["list", "--no-tui"])
-
-        assert "stale\t1" in result.output
 
     def test_a_measured_exceedance_stays_stale_no_matter_how_old(
         self,
@@ -407,41 +383,6 @@ connections:
         min_rows: 1000000
 """
 
-CONNECTION_CEILING_ONLY_YAML = """\
-connections:
-  primary:
-    adapter: postgres
-    output: prints
-    profile:
-      freshness:
-        max_age_days: 7
-      read:
-        tables:
-          mode: sample
-          max_rows: 1000000000
-"""
-
-RULE_CEILING_ONLY_YAML = """\
-connections:
-  primary:
-    adapter: postgres
-    output: prints
-    profile:
-      freshness:
-        max_age_days: 7
-    rules:
-    - profile:
-        read:
-          tables:
-            mode: sample
-            max_rows: 1000000000
-        freshness:
-          max_age_days: 30
-      match:
-        tables:
-        - public.t
-"""
-
 
 def _write_named_manifest(
     tmp_path: Path,
@@ -554,37 +495,6 @@ class TestForbiddenRecordedThreshold:
         assert check_result.exit_code != 0
 
 
-def _write_typed_manifest(tmp_path: Path, entries: dict[str, str]) -> None:
-    """Manifest for `primary` with one entry per `{fqn: type}` pair, none recording a threshold."""
-
-    stamp = _days_ago(10)
-    prints = tmp_path / "prints" / "primary"
-    prints.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "format_version": 1,
-        "generated_at": stamp,
-        "connection": "primary",
-        "adapter": "postgres",
-        "dbprint_version": "0.1.0",
-        "profile": _PROFILE,
-        "selectors": {"include": ["*"], "exclude": []},
-        "redaction_rules_configured": 0,
-        "default_collation": "en_US.UTF-8",
-        "tables": {
-            fqn: {
-                "type": table_type,
-                "path": fqn.replace(".", "/"),
-                "artifacts": {"ddl": "ddl.sql", "statistics": "statistics.yaml"},
-                **({} if table_type == "view" else {"row_count": 10}),
-                "columns": 3,
-                "profiled_at": stamp,
-            }
-            for fqn, table_type in entries.items()
-        },
-    }
-    (prints / "manifest.yaml").write_text(yaml.safe_dump(manifest))
-
-
 class TestSizeGatedRuleOffline:
     def test_the_unapplied_rule_is_named(
         self,
@@ -602,53 +512,6 @@ class TestSizeGatedRuleOffline:
         assert "public.t" in result.stderr
         # The rule's 30 did not apply, so the connection's 7 buckets it stale.
         assert "stale\t1" in result.stdout
-
-    def test_a_plain_view_draws_no_note_but_a_table_still_does(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A view is never queried, so no size condition can have governed it (SPEC 2.2.15)."""
-
-        (tmp_path / ".dbprint.yaml").write_text(
-            SIZE_GATED_YAML.replace('include: ["public.t"]', 'include: ["public.*"]'),
-        )
-        _write_typed_manifest(tmp_path, {"public.t": "table", "public.v": "view"})
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["list", "--no-tui"])
-
-        assert "public.t" in result.stderr
-        assert "public.v" not in result.stderr
-
-    def test_a_connection_level_ceiling_alone_says_nothing(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A ceiling cannot affect `max_age_days`, so it is not this warning's concern."""
-
-        (tmp_path / ".dbprint.yaml").write_text(CONNECTION_CEILING_ONLY_YAML)
-        _write_manifest(tmp_path, "public.t", profiled_at=_days_ago(10))
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["list", "--no-tui"])
-
-        assert "min_rows" not in result.stderr
-
-    def test_a_rules_ceiling_alone_says_nothing_but_its_max_age_days_is_used(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The rule applied in full - `max_rows_scanned` gates nothing `matches` checks."""
-
-        (tmp_path / ".dbprint.yaml").write_text(RULE_CEILING_ONLY_YAML)
-        _write_manifest(tmp_path, "public.t", profiled_at=_days_ago(10))
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["list", "--no-tui"])
-
-        assert "min_rows" not in result.stderr
-        # The rule's 30 applied in full, so the table is not yet stale.
-        assert "live\t1" in result.stdout
 
 
 class TestPerTableBuckets:

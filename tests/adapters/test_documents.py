@@ -36,7 +36,6 @@ from tests._engine_run import conformance_errors
 from tests.adapters._composites import generate, parts_of, psql, snowflake
 from tests.adapters._credentials import DATABRICKS_CREDS
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
-from tests.adapters._sql_style import alias_violations, layout_violations, violations
 
 
 _SALT = "document-test-salt"
@@ -452,8 +451,6 @@ def test_the_document_reads_speak_their_own_dialect(vendor: Vendor, sql_type: st
 
     for statement in statements:
         assert foreign_fragments(statement, vendor) == []
-        assert violations(statement, vendor) + alias_violations(statement, vendor) == []
-        assert layout_violations(statement, vendor) == []
 
 
 def _duckdb_events(

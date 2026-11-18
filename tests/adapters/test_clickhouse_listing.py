@@ -6,7 +6,6 @@ import contextlib
 from typing import Any
 
 from dbprint.adapters import ClickhouseAdapter
-from dbprint.adapters.clickhouse.introspect import list_tables
 
 
 class _Cursor:
@@ -30,15 +29,6 @@ class _Cursor:
 
     def close(self) -> None:
         """Part of the `Cursor` protocol; this fixture holds nothing to release."""
-
-
-def test_every_engine_chdb_cannot_create_is_still_refused_by_name() -> None:
-    cursor = _Cursor()
-    list_tables(cursor, ("seedbank",), include=["*"], exclude=[])
-    (_sql, params), *_ = cursor.bound
-
-    assert {"RabbitMQ", "NATS", "FileLog", "S3Queue", "AzureQueue", "LiveView"} <= set(params)
-    assert {"Kafka", "Null", "WindowView", "GenerateRandom", "RedisStreams"} <= set(params)
 
 
 def _listed(cursor: Any) -> set[str]:

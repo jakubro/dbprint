@@ -1,12 +1,17 @@
-"""The house SQL style (GUIDELINES.md 2, `adapters`), checked on one statement by token and parse tree.
+"""Fail on hand-written SQL that breaks the house style: `.sql` files and the adapter pages' fences.
 
-An opaque command (`SHOW`, `DESCRIBE`) is held to casing alone; layout binds queries and DML only.
+The style (GUIDELINES.md 2, `adapters`) is checked on one statement by token and parse tree. An
+opaque command (`SHOW`, `DESCRIBE`) is held to casing alone; layout binds queries and DML only.
 """
 
 from __future__ import annotations
 
+import logging
+import re
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import sqlglot
 from sqlglot import exp
@@ -520,3 +525,51 @@ def _case_breaks(tokens: list[Token]) -> list[str]:
 
 def _starts_line(tokens: list[Token], index: int) -> bool:
     return index <= 0 or index >= len(tokens) or tokens[index - 1].line < tokens[index].line
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FENCE = re.compile(r"```sql\n(.*?)```", re.DOTALL)
+PLACEHOLDER = re.compile(r"<[a-z_]+>")
+
+
+def files_written_by_hand() -> list[tuple[Path, str]]:
+    files = [(path, "postgres") for path in sorted((ROOT / "scripts/sql").glob("*.sql"))]
+    files += [
+        (path, "postgres") for path in sorted((ROOT / "tests/integration/fixtures").glob("*.sql"))
+    ]
+    files += [
+        (path, "mysql") for path in sorted((ROOT / "tests/adapters/fixtures/mysql").glob("*.sql"))
+    ]
+
+    for vendor_dir in sorted((ROOT / "tests/live/fixtures").iterdir()):
+        files += [(path, vendor_dir.name) for path in sorted(vendor_dir.glob("*.sql"))]
+
+    return files
+
+
+logging.getLogger("sqlglot").setLevel(logging.ERROR)
+problems = []
+
+for path, dialect in files_written_by_hand():
+    text = path.read_text(encoding="utf-8")
+    problems += [
+        f"{path.relative_to(ROOT)}: {found}"
+        for found in file_violations(text, dialect) + file_layout_violations(text, dialect)
+    ]
+
+for page in sorted((ROOT / "docs/adapters").glob("*.md")):
+    for index, fence in enumerate(FENCE.findall(page.read_text(encoding="utf-8"))):
+        casing_only = bool(PLACEHOLDER.search(fence))
+        problems += [
+            f"{page.relative_to(ROOT)} sql fence {index}: {found}"
+            for found in file_violations(
+                PLACEHOLDER.sub("x", fence),
+                page.stem,
+                casing_only=casing_only,
+            )
+        ]
+
+if problems:
+    print("hand-written SQL departs from the house style:", file=sys.stderr)
+    print("\n".join(problems), file=sys.stderr)
+    sys.exit(1)

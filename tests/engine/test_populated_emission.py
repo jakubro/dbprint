@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
+import pytest
 
 from dbprint.adapters import (
     ColumnStats,
@@ -23,98 +23,42 @@ from dbprint.config import (
     TimelineProfile,
 )
 from dbprint.engine import Engine
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import artifact
 from tests._prints import columns, mock_table
 
 
 class TestAnchorReuse:
-    def test_absent_when_compute_timeline_is_disabled(self, tmp_path: Path) -> None:
-        """`populated` is gated on `timeline`'s own presence, not re-derived independently."""
-
-        payload = _generate(tmp_path, compute_timeline=False)
-
-        assert "populated" not in payload["columns"]["added_later"]
-
-    def test_absent_under_scope(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, sample=0.5)
-
-        assert "populated" not in payload["columns"]["added_later"]
-
-    def test_absent_with_no_anchor_column(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, anchor_sql_type="text")
-
-        assert "populated" not in payload["columns"]["added_later"]
-
-
-class TestSuppression:
-    def test_a_fully_populated_column_carries_no_field(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, added_later_null_count=0)
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"compute_timeline": False}, id="timeline switched off"),
+            pytest.param({"sample": 0.5}, id="a narrowed read"),
+            pytest.param({"anchor_sql_type": "text"}, id="no temporal anchor column"),
+            pytest.param({"added_later_null_count": 0}, id="a fully populated column"),
+            pytest.param({"added_later_null_count": 200}, id="an all-null column"),
+        ],
+    )
+    def test_populated_is_absent_wherever_it_cannot_be_stated(
+        self,
+        tmp_path: Path,
+        kwargs: dict[str, Any],
+    ) -> None:
+        payload = _generate(tmp_path, **kwargs)
 
         assert "populated" not in payload["columns"]["added_later"]
 
-    def test_an_all_null_column_carries_no_field(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, added_later_null_count=200)
-
-        assert "populated" not in payload["columns"]["added_later"]
-
-    def test_an_eligible_column_carries_its_stated_window(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path)
-
-        assert payload["columns"]["added_later"]["populated"] == {
-            "from": "2026-03-04T00:00:00",
-            "to": "2026-08-27T00:00:00",
-        }
-
-
-class TestContentAndConsistency:
-    def test_two_eligible_columns_publish_distinguishable_windows(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path)
-
-        added_later = payload["columns"]["added_later"]["populated"]
-        abandoned = payload["columns"]["abandoned"]["populated"]
-
-        assert added_later != abandoned
-
-    def test_the_anchor_itself_is_never_a_subject_when_fully_populated(
+    def test_an_eligible_column_carries_its_window_and_the_anchor_none(
         self,
         tmp_path: Path,
     ) -> None:
-        payload = _generate(tmp_path)
+        columns_ = _generate(tmp_path)["columns"]
 
-        assert "populated" not in payload["columns"]["created_at"]
-
-
-class TestContextRendering:
-    def test_the_notes_cell_states_the_window(self, tmp_path: Path) -> None:
-        text = _context(tmp_path)
-
-        assert "populated: '2026-03-04T00:00:00' -> '2026-08-27T00:00:00'" in text
-
-    def test_a_fully_populated_column_carries_no_populated_suffix(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, added_later_null_count=0)
-
-        assert "2026-03-04T00:00:00 to 2026-08-27T00:00:00" not in text
-
-
-class TestStructuredFormats:
-    def test_the_structured_yaml_carries_the_field_whole(self, tmp_path: Path) -> None:
-        _generate(tmp_path)
-        root = tmp_path / "w"
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-        rendered = yaml.safe_load(
-            assemble(
-                manifest,
-                root,
-                ["fixture.backfilled"],
-                AssemblyOptions(format="yaml", include_ddl=False),
-            ).text,
-        )
-
-        assert rendered["statistics"]["columns"]["added_later"]["populated"] == {
+        assert columns_["added_later"]["populated"] == {
             "from": "2026-03-04T00:00:00",
             "to": "2026-08-27T00:00:00",
         }
+        assert columns_["abandoned"]["populated"] != columns_["added_later"]["populated"]
+        assert "populated" not in columns_["created_at"]
 
 
 def _generate(
@@ -149,19 +93,6 @@ def _generate(
     Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
     return artifact(tmp_path / "w", "fixture.backfilled")
-
-
-def _context(tmp_path: Path, **kwargs: Any) -> str:
-    _generate(tmp_path, **kwargs)
-    root = tmp_path / "w"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(
-        manifest,
-        root,
-        ["fixture.backfilled"],
-        AssemblyOptions(format="md", include_ddl=False),
-    ).text
 
 
 def _fixture(

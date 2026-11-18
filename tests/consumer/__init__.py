@@ -1,1 +1,1 @@
-"""The shared consumer-surface claims register and its per-surface application."""
+"""Each consumer surface asserted against the states of the adversarial print."""

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -20,12 +19,10 @@ from dbprint.spec.artifacts import (
     opened_paths,
     walkable_tables,
 )
+from dbprint.spec.fqn import PATH_SEGMENT_RE
 from .issue import Issue
 from .progress import TableSink
 from .yaml_utils import load_yaml
-
-
-PATH_SEGMENT_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]*$")
 
 
 def check(print_root: Path) -> tuple[list[Issue], dict | None]:

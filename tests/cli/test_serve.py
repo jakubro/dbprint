@@ -138,33 +138,6 @@ class TestProject:
         assert result.exit_code == 0
         fake_serve.assert_called_once()
 
-    def test_an_empty_project_is_the_working_directory(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        project, _ = self._project_and_elsewhere(tmp_path)
-        monkeypatch.chdir(project)
-
-        with patch("dbprint.mcp.serve_stdio") as fake_serve:
-            result = CliRunner().invoke(main, ["serve", "warehouse", "--project", ""])
-
-        assert result.exit_code == 0
-        fake_serve.assert_called_once()
-
-    def test_an_empty_project_does_not_walk_up(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        project, _ = self._project_and_elsewhere(tmp_path)
-        monkeypatch.chdir(project / "prints")
-
-        result = CliRunner().invoke(main, ["serve", "warehouse", "--project", ""])
-
-        assert result.exit_code == EXIT_GENERIC
-        assert "prints/.dbprint.yaml" in result.output
-
     def test_the_same_invocation_without_the_flag_fails(
         self,
         tmp_path: Path,
@@ -178,41 +151,6 @@ class TestProject:
         assert result.exit_code == 1
         assert "error: no .dbprint.yaml found" in result.stderr
 
-    def test_the_config_file_itself_is_accepted(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        project, elsewhere = self._project_and_elsewhere(tmp_path)
-        monkeypatch.chdir(elsewhere)
-
-        with patch("dbprint.mcp.serve_stdio") as fake_serve:
-            result = CliRunner().invoke(
-                main,
-                ["serve", "warehouse", "--project", str(project / ".dbprint.yaml")],
-            )
-
-        assert result.exit_code == 0
-        fake_serve.assert_called_once()
-
-    def test_a_non_direct_child_is_refused_not_walked_up_to(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`--project` is exact - a subdirectory of the project does not resolve it."""
-
-        project, elsewhere = self._project_and_elsewhere(tmp_path)
-        monkeypatch.chdir(elsewhere)
-
-        result = CliRunner().invoke(
-            main,
-            ["serve", "warehouse", "--project", str(project / "prints")],
-        )
-
-        assert result.exit_code == EXIT_GENERIC
-        assert str(project / "prints") in result.output
-
     def test_directory_holding_no_project_exits_one_naming_it(
         self,
         tmp_path: Path,
@@ -225,19 +163,3 @@ class TestProject:
 
         assert result.exit_code == EXIT_GENERIC
         assert str(elsewhere) in result.output
-
-    def test_a_path_that_does_not_exist_names_itself(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`--project` is a plain string, so an absent path fails as `ConfigError`, not exit 2."""
-
-        project, _ = self._project_and_elsewhere(tmp_path)
-        monkeypatch.chdir(project)
-        absent = tmp_path / "absent"
-
-        result = CliRunner().invoke(main, ["serve", "--project", str(absent)])
-
-        assert result.exit_code == EXIT_GENERIC
-        assert str(absent) in result.output

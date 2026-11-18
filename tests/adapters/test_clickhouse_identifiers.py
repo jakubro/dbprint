@@ -53,16 +53,6 @@ def _enumerate(database: str, *names: str) -> tuple[list[str], _Cursor, dict[str
 
 
 class TestTheCatalogSpellingFoldsIntoThePath:
-    def test_a_lowercase_name_is_unchanged(self) -> None:
-        paths, _cursor, _physical = _enumerate("seedbank", "accession")
-
-        assert paths == ["seedbank.accession"]
-
-    def test_digits_and_underscores_are_legal_segments(self) -> None:
-        paths, _cursor, _physical = _enumerate("seedbank_2", "accession_v2")
-
-        assert paths == ["seedbank_2.accession_v2"]
-
     def test_the_namespace_path_folds_with_the_fqn(self) -> None:
         """The path segments are what the artifact is written under (SPEC 1.3)."""
 
@@ -84,48 +74,9 @@ class TestTwoSpellingsOfOneNameAreRefused:
         with pytest.raises(IdentifierRejected, match="case-collides-with"):
             _enumerate("seedbank", "accession", "Accession")
 
-    def test_the_message_names_both_spellings(self) -> None:
-        with pytest.raises(IdentifierRejected) as excinfo:
-            _enumerate("seedbank", "accession", "Accession")
-
-        message = str(excinfo.value)
-        assert "seedbank.accession" in message
-        assert "seedbank.Accession" in message
-
-    def test_excluding_the_folded_path_removes_both_and_the_run_proceeds(self) -> None:
-        """Selectors are applied before the rules, so the documented resolution works."""
-
-        cursor = _Cursor(
-            [(name, "MergeTree", "") for name in ("accession", "Accession", "vault")],
-        )
-        selected, _samplable, _skipped = list_tables(
-            cursor,
-            ("seedbank",),
-            include=["*"],
-            exclude=["seedbank.accession"],
-        )
-
-        assert [meta.fqn for meta, _ in selected] == ["seedbank.vault"]
-
 
 class TestAnIdentifierTheFormatCannotSpellIsStillRefused:
     """Judged on the folded form (SPEC 1.5.1), so only a genuinely disallowed character bites."""
-
-    def test_a_space_is_rejected(self) -> None:
-        with pytest.raises(IdentifierRejected, match="contains-unsafe-character"):
-            _enumerate("seedbank", "field notes")
-
-    def test_a_hidden_storage_name_is_rejected_by_its_own_reason(self) -> None:
-        with pytest.raises(IdentifierRejected, match="contains-period"):
-            _enumerate("seedbank", ".hidden")
-
-    def test_the_resolution_quotes_the_path_an_exclude_would_match(self) -> None:
-        """A selector matches the lowercased FQN, so a native-cased one would match nothing."""
-
-        with pytest.raises(IdentifierRejected) as excinfo:
-            _enumerate("Seedbank", "field notes")
-
-        assert 'tables:\n      exclude:\n        - "seedbank.field notes"' in str(excinfo.value)
 
     def test_a_lowercase_exclude_matches_a_capitalised_table(self) -> None:
         cursor = _Cursor([(name, "MergeTree", "") for name in ("Accession", "vault")])

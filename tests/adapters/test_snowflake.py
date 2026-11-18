@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import logging
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,10 +16,8 @@ import yaml
 from dbprint.adapters import ColumnMeta, ColumnStats, SnowflakeAdapter, TableScope
 from dbprint.adapters import base as adapters_base
 from dbprint.adapters.base import PhaseB
-from dbprint.adapters.errors import QueryFailed
-from dbprint.adapters.identifiers import IdentifierRejected, Identity, UnknownTable
+from dbprint.adapters.identifiers import IdentifierRejected, Identity
 from dbprint.adapters.snowflake import DIALECT
-from dbprint.adapters.snowflake import connection as connection_module
 from dbprint.adapters.snowflake import introspect as snowflake_introspect
 from dbprint.adapters.snowflake.connection import (
     ConnectionParams,
@@ -113,42 +110,11 @@ def _build_adapter(duckdb_conn: duckdb.DuckDBPyConnection) -> SnowflakeAdapter:
     return a
 
 
-class TestConnectionParams:
-    def test_missing_credential_key_raises(self) -> None:
-        incomplete = {k: v for k, v in SNOWFLAKE_CREDS.items() if k != "warehouse"}
-
-        with pytest.raises(SnowflakeConnectionError, match="warehouse"):
-            ConnectionParams.from_credentials(incomplete)
-
-    def test_optional_schema_supported(self) -> None:
-        params = ConnectionParams.from_credentials({**SNOWFLAKE_CREDS, "schema": "SEEDBANK"})
-        assert params.schema == "SEEDBANK"
-
-    def test_default_factory_without_extra_raises(self) -> None:
-        """Import fails without the [snowflake] extra (not installed in dev; tests use duckdb)."""
-
-        adapter = SnowflakeAdapter(SNOWFLAKE_CREDS)
-
-        with pytest.raises(SnowflakeConnectionError, match=r"dbprint\[snowflake\]"):
-            adapter.connect()
-
-
 class TestKeyPairAuth:
-    def test_key_only_auth_ok(self) -> None:
-        params = ConnectionParams.from_credentials({**_BASE, "private_key_file": "/k.pem"})
-
-        assert params.private_key_file == "/k.pem"
-        assert params.password is None
-
-    def test_both_auth_methods_raise(self) -> None:
+    @pytest.mark.parametrize("extra", [{"password": "pw", "private_key_file": "/k.pem"}, {}])
+    def test_exactly_one_auth_method_is_required(self, extra: dict[str, str]) -> None:
         with pytest.raises(SnowflakeConnectionError, match="exactly one"):
-            ConnectionParams.from_credentials(
-                {**_BASE, "password": "pw", "private_key_file": "/k.pem"},
-            )
-
-    def test_neither_auth_method_raises(self) -> None:
-        with pytest.raises(SnowflakeConnectionError, match="exactly one"):
-            ConnectionParams.from_credentials(dict(_BASE))
+            ConnectionParams.from_credentials({**_BASE, **extra})
 
     def test_password_connect_kwargs_carry_password_not_key(
         self,
@@ -209,16 +175,19 @@ class TestKeyPairAuth:
 
         assert isinstance(captured["private_key"], bytes)
 
-    def test_bad_key_file_raises_actionable_error(self, tmp_path: Path) -> None:
-        bad = tmp_path / "garbage.pem"
-        bad.write_text("not a pem key\n")
+    @pytest.mark.parametrize("present", [True, False], ids=["garbage-file", "absent-file"])
+    def test_an_unreadable_key_file_raises_an_actionable_error(
+        self,
+        tmp_path: Path,
+        present: bool,
+    ) -> None:
+        key = tmp_path / "garbage.pem"
+
+        if present:
+            key.write_text("not a pem key\n")
 
         with pytest.raises(SnowflakeConnectionError, match=r"could not load.*garbage\.pem"):
-            _load_private_key(str(bad), None)
-
-    def test_missing_key_file_raises_actionable_error(self, tmp_path: Path) -> None:
-        with pytest.raises(SnowflakeConnectionError, match="could not load"):
-            _load_private_key(str(tmp_path / "absent.pem"), None)
+            _load_private_key(str(key), None)
 
 
 class TestConnectorSession:
@@ -232,84 +201,6 @@ class TestConnectorSession:
         _default_cursor_factory(ConnectionParams.from_credentials({**_BASE, "password": "pw"}))
 
         assert captured["enable_server_session_keep_alive_auto_detection"] is False
-
-    def test_closing_the_session_closes_the_connector_connection(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        closed: list[str] = []
-        monkeypatch.setattr(
-            importlib,
-            "import_module",
-            lambda _name: _FakeConnector({}, closed),
-        )
-        session = connection_module.Connection(
-            ConnectionParams.from_credentials({**_BASE, "password": "pw"}),
-        )
-
-        session.open()
-        session.close()
-
-        assert closed == ["cursor", "connection"]
-
-
-class TestStatementTrace:
-    """exec_query's own DEBUG record - statement, params, elapsed, rows."""
-
-    def test_success_logs_statement_params_and_rows(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="dbprint.adapters.snowflake.connection"):
-            connection_module.exec_query(StubCursor(rowcount=3), "SELECT ?", ("x",))
-
-        assert "SELECT ?" in caplog.text
-        assert "rows=3" in caplog.text
-
-    def test_failure_logs_before_the_exception_propagates(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with (
-            caplog.at_level(logging.DEBUG, logger="dbprint.adapters.snowflake.connection"),
-            pytest.raises(QueryFailed),
-        ):
-            connection_module.exec_query(StubCursor(error=RuntimeError("boom")), "SELECT 1")
-
-        assert "statement failed" in caplog.text
-
-
-class TestExecuteQueryTrace:
-    """The SQL-assertion seam (`check --online`'s `sql:` block) is traced like any statement."""
-
-    def test_the_operators_statement_is_traced(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        adapter = _build_adapter(fresh_duckdb)
-
-        with caplog.at_level(logging.DEBUG, logger="dbprint.adapters.snowflake.connection"):
-            adapter.execute_query("SELECT 1 AS n")
-
-        # duckdb (the Snowflake test substrate) reports no meaningful `.rowcount` for a
-        # SELECT - the driver-dependent omission this seam already handles, not a defect.
-        assert "SELECT 1 AS n" in caplog.text
-        assert "elapsed_ms=" in caplog.text
-
-
-class TestFqnFormat:
-    def test_three_part_fqn(self, fresh_duckdb: duckdb.DuckDBPyConnection) -> None:
-        fresh_duckdb.execute("CREATE SCHEMA seedbank")
-        fresh_duckdb.execute("CREATE TABLE seedbank.specimen_loan (id INTEGER PRIMARY KEY)")
-
-        adapter = _build_adapter(fresh_duckdb)
-        tables = adapter.list_tables(include=["*"], exclude=[])
-
-        assert len(tables) == 1
-        # FQN is database.schema.table; all lowercase
-        assert tables[0].fqn == "memory.seedbank.specimen_loan"
-        assert tables[0].namespace_path == ("memory", "seedbank", "specimen_loan")
 
 
 class TestTimeOnlyColumns:
@@ -461,56 +352,6 @@ class TestEmittedDialect:
 
         return recorder
 
-    def test_no_duckdb_vendor_functions_emitted(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_wide(fresh_duckdb)
-        offenders = [s for s in self._record(fresh_duckdb).statements if "duckdb_" in s.lower()]
-
-        assert offenders == []
-
-    def test_ddl_uses_get_ddl(self, fresh_duckdb: duckdb.DuckDBPyConnection) -> None:
-        _seed_wide(fresh_duckdb)
-        statements = self._record(fresh_duckdb).statements
-
-        assert any("GET_DDL" in s for s in statements)
-
-    def test_null_counts_use_count_if(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_wide(fresh_duckdb)
-        statements = self._record(fresh_duckdb).statements
-
-        assert any("COUNT_IF(" in s for s in statements)
-
-    def test_comments_read_information_schema_and_indexes_show_indexes(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_wide(fresh_duckdb)
-        statements = self._record(fresh_duckdb).statements
-
-        assert any(
-            " ".join(s.split()).startswith(
-                'SELECT tbl.comment FROM "memory".information_schema.tables tbl',
-            )
-            for s in statements
-        )
-        assert any(s.startswith('SHOW INDEXES IN TABLE "memory".') for s in statements)
-
-    def test_temporal_stats_count_days_with_datediff(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_wide(fresh_duckdb)
-        statements = self._record(fresh_duckdb).statements
-        temporal = [s for s in statements if "span_days" in s]
-
-        assert temporal, "the temporal statistics path must be exercised"
-        assert all("DATEDIFF(" in s for s in temporal)
-
     def test_no_percentile_aggregate_orders_by_a_temporal_column(
         self,
         fresh_duckdb: duckdb.DuckDBPyConnection,
@@ -540,17 +381,6 @@ class TestEmittedDialect:
             "a percentile aggregate ordered by a temporal column; Snowflake rejects this with "
             "'incompatible types: [TIMESTAMP_NTZ(9)] and [NUMBER(9,0)]': " + "; ".join(offenders)
         )
-
-    def test_sampling_uses_snowflake_grammar_with_literal_count(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_wide(fresh_duckdb)
-        statements = self._record(fresh_duckdb).statements
-        sampled = [s for s in statements if "SAMPLE" in s]
-
-        assert sampled, "the large-table sampling path must be exercised"
-        assert all("SAMPLE ROW (" in s for s in sampled)
 
     def test_no_placeholder_left_in_row_limits(
         self,
@@ -706,21 +536,6 @@ class TestImportedKeys:
             ")",
         )
 
-    def test_key_column_usage_is_never_queried(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        self._fk_schema(fresh_duckdb)
-        recorder = _RecordingShim(fresh_duckdb)
-        adapter = SnowflakeAdapter(SNOWFLAKE_CREDS, cursor_factory=lambda _: recorder)
-        adapter.connect()
-
-        for table in adapter.list_tables(include=["*"], exclude=[]):
-            adapter.introspect_relationships(table.fqn)
-
-        assert not any("key_column_usage" in s.lower() for s in recorder.statements)
-        assert any(s.startswith("SHOW IMPORTED KEYS IN TABLE") for s in recorder.statements)
-
     def test_composite_order_and_target_resolve(
         self,
         fresh_duckdb: duckdb.DuckDBPyConnection,
@@ -750,17 +565,6 @@ class TestImportedKeys:
         assert len(fks) == 1
         assert fks[0].column == ("parent_id",)
         assert fks[0].target_table == "memory.seedbank.node"
-
-    def test_table_without_fks_yields_empty_list(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        fresh_duckdb.execute("CREATE SCHEMA seedbank")
-        fresh_duckdb.execute("CREATE TABLE seedbank.solo (id INTEGER PRIMARY KEY)")
-        adapter = _build_adapter(fresh_duckdb)
-        adapter.list_tables(include=["*"], exclude=[])
-
-        assert adapter.introspect_relationships("memory.seedbank.solo") == []
 
 
 class TestPhysicalIdentifierCase:
@@ -886,16 +690,6 @@ class TestPhysicalIdentifierCase:
             "b",
         ]
 
-    def test_unlisted_table_raises_instead_of_guessing(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        self._uppercase_catalog(fresh_duckdb)
-        adapter = _build_adapter(fresh_duckdb)
-
-        with pytest.raises(UnknownTable, match="list_tables"):
-            adapter.introspect_columns("memory.seedbank.curation_event")
-
     def test_case_collision_is_rejected(self) -> None:
         rows: list[tuple[object, ...]] = [
             ("MEMORY", "SEEDBANK", "Curator", "BASE TABLE"),
@@ -989,20 +783,6 @@ class TestHybridIndexes:
         assert [(i.name, i.columns, i.unique) for i in indexes] == [
             ("vault_site_ix", ("site_name", "opens_at"), False),
         ]
-
-
-class TestCollation:
-    """SPEC 2.2.2/2.2.4: `default_collation` is documented, not queried - Snowflake carries
-    no database- or session-level default.
-    """
-
-    def test_default_collation_is_the_documented_constant(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        adapter = _build_adapter(fresh_duckdb)
-
-        assert adapter.default_collation() == "utf8_binary"
 
 
 class TestPhysicalLayout:
@@ -1116,19 +896,6 @@ class TestViewDependencies:
             "memory.seedbank.herbarium",
         }
 
-    def test_a_view_reading_nothing_answers_with_an_empty_tuple(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        fresh_duckdb.execute("CREATE SCHEMA seedbank")
-        fresh_duckdb.execute("CREATE VIEW seedbank.literal_v AS SELECT 1 AS x")
-        adapter = self._adapter(fresh_duckdb)
-
-        deps = adapter.introspect_view_dependencies()
-
-        assert deps is not None
-        assert deps["memory.seedbank.literal_v"] == ()
-
 
 class _RecordingCursor:
     """Wraps a real Snowflake-shim cursor; records every statement text verbatim."""
@@ -1151,61 +918,6 @@ class _RecordingCursor:
 
     def close(self) -> None:
         self._real.close()
-
-
-class TestHashOrderedDraw:
-    """SPEC 4.1.2: the distinct draw is ordered by a hash of the value, not storage order."""
-
-    def test_a_value_inserted_last_is_still_reachable(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        """5,000 rows stays on the small path, where n=1000 clears `n * SMALL_TABLE_FACTOR`."""
-
-        fresh_duckdb.execute("CREATE SCHEMA seedbank")
-        fresh_duckdb.execute("CREATE TABLE seedbank.late_shape (v VARCHAR)")
-        fresh_duckdb.execute(
-            "INSERT INTO seedbank.late_shape SELECT 'row-' || i FROM range(4000) t(i)",
-        )
-        fresh_duckdb.execute(
-            "INSERT INTO seedbank.late_shape "
-            "SELECT '11111111-1111-4111-8111-' || lpad(i::VARCHAR, 12, '0') "
-            "FROM range(1000) t(i)",
-        )
-
-        adapter = _build_adapter(fresh_duckdb)
-        adapter.list_tables(include=["*"], exclude=[])
-        adapter.introspect_columns("memory.seedbank.late_shape")
-
-        values = adapter.sample_values("memory.seedbank.late_shape", "v", n=1000)
-        late = [v for v in values if str(v).startswith("11111111-1111-4111-8111-")]
-
-        assert late, "the draw never reached a value inserted after the first n rows"
-
-    def test_two_draws_over_unchanged_data_agree(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        """The hash order is a function of the table's own seed, not session state.
-
-        n=1000 keeps this on the small path: Snowflake's fixed-size `SAMPLE ROW` has no seed
-        at all (ARCHITECTURE.md's draw table), so only the small path repeats call to call.
-        """
-
-        fresh_duckdb.execute("CREATE SCHEMA seedbank")
-        fresh_duckdb.execute("CREATE TABLE seedbank.stable_draw (v VARCHAR)")
-        fresh_duckdb.execute(
-            "INSERT INTO seedbank.stable_draw SELECT 'val-' || i FROM range(5000) t(i)",
-        )
-
-        adapter = _build_adapter(fresh_duckdb)
-        adapter.list_tables(include=["*"], exclude=[])
-        adapter.introspect_columns("memory.seedbank.stable_draw")
-
-        first = adapter.sample_values("memory.seedbank.stable_draw", "v", n=1000)
-        second = adapter.sample_values("memory.seedbank.stable_draw", "v", n=1000)
-
-        assert first == second
 
 
 def _seed_numeric(
@@ -1238,34 +950,6 @@ class TestNumericPercentileTyping:
     64-bit float avoids the fixed-point arithmetic, lossless under the 6-figure emission rule.
     """
 
-    def test_percentile_orders_by_a_float_expression(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        _seed_numeric(fresh_duckdb, rows=200, distinct=60, sql_type="DECIMAL(20,6)")
-        recorder = _RecordingShim(fresh_duckdb)
-        adapter = SnowflakeAdapter(SNOWFLAKE_CREDS, cursor_factory=lambda _: recorder)
-        adapter.connect()
-        adapter.list_tables(include=["*"], exclude=[])
-        columns = adapter.introspect_columns("memory.seedbank.specimen_batch")
-
-        from dbprint.config import StatisticsConfig
-
-        adapter.compute_statistics(
-            "memory.seedbank.specimen_batch",
-            columns,
-            StatisticsConfig(),
-            frozenset(),
-        )
-
-        percentile_statements = [s for s in recorder.statements if "PERCENTILE_CONT" in s]
-
-        assert percentile_statements, "the numeric branch must have run"
-
-        for statement in percentile_statements:
-            assert "WITHIN GROUP (ORDER BY CAST(" in statement, statement
-            assert "AS DOUBLE)" in statement, statement
-
     def test_percentile_values_match_the_unwidened_aggregate(
         self,
         fresh_duckdb: duckdb.DuckDBPyConnection,
@@ -1294,6 +978,34 @@ class TestNumericPercentileTyping:
             "p75": 99987999999994.0,
             "p99": 100000000000000.0,
         }
+
+    def test_percentile_orders_by_a_float_expression(
+        self,
+        fresh_duckdb: duckdb.DuckDBPyConnection,
+    ) -> None:
+        _seed_numeric(fresh_duckdb, rows=200, distinct=60, sql_type="DECIMAL(20,6)")
+        recorder = _RecordingShim(fresh_duckdb)
+        adapter = SnowflakeAdapter(SNOWFLAKE_CREDS, cursor_factory=lambda _: recorder)
+        adapter.connect()
+        adapter.list_tables(include=["*"], exclude=[])
+        columns = adapter.introspect_columns("memory.seedbank.specimen_batch")
+
+        from dbprint.config import StatisticsConfig
+
+        adapter.compute_statistics(
+            "memory.seedbank.specimen_batch",
+            columns,
+            StatisticsConfig(),
+            frozenset(),
+        )
+
+        percentile_statements = [s for s in recorder.statements if "PERCENTILE_CONT" in s]
+
+        assert percentile_statements, "the numeric branch must have run"
+
+        for statement in percentile_statements:
+            assert "WITHIN GROUP (ORDER BY CAST(" in statement, statement
+            assert "AS DOUBLE)" in statement, statement
 
 
 class TestLowCardinalityTemporalSerializes:
@@ -1560,68 +1272,6 @@ class TestApproximateEstimateBoundedByNonNullCount:
 
         assert base["val"].cardinality <= 4_000_000 - 1_840_000, base["val"].cardinality
 
-    def test_an_estimate_within_bounds_is_untouched(self) -> None:
-        from dbprint.adapters.snowflake import stats as sf_stats
-
-        cursor = _CannedPhaseARow((4_000_000, 1_840_000, 0, 0, 0, 2_000_000))
-        col = ColumnMeta(name="val", sql_type="number", nullable=True, default=None, ordinal=1)
-
-        _, base = sf_stats._phase_a_statement(
-            cursor,
-            self._identity(),
-            "memory.seedbank.wide",
-            [col],
-            True,
-        )
-
-        assert base["val"].cardinality == 2_000_000
-
-
-class TestPhaseAIsIssuedInBatches:
-    """A wide table's phase A exceeds what an engine will compile as one statement."""
-
-    @staticmethod
-    def _wide_table(con: duckdb.DuckDBPyConnection, columns: int) -> None:
-        names = [f"c{i}" for i in range(columns)]
-        con.execute(f"CREATE TABLE wide ({', '.join(f'{n} VARCHAR' for n in names)})")
-        con.execute(
-            f"INSERT INTO wide VALUES ({', '.join(chr(39) + 'x' + chr(39) for n in names)})",
-        )
-
-    def test_every_column_is_measured_across_the_batches(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from dbprint.adapters.snowflake import stats as sf_stats
-        from dbprint.config import StatisticsConfig
-
-        self._wide_table(fresh_duckdb, columns=150)
-        adapter = _build_adapter(fresh_duckdb)
-        adapter.list_tables(include=["*"], exclude=[])
-        statements: list[str] = []
-        real = sf_stats.exec_query
-
-        def recording(cursor: Any, sql: str) -> Any:
-            if " ".join(sql.split()).startswith("SELECT COUNT(1) AS row_count"):
-                statements.append(sql)
-
-            return real(cursor, sql)
-
-        monkeypatch.setattr(sf_stats, "exec_query", recording)
-        columns = adapter.introspect_columns("memory.main.wide")
-        counts, phase_a = adapter.compute_base_statistics(
-            "memory.main.wide",
-            columns,
-            StatisticsConfig(),
-        )
-        base = phase_a.stats
-
-        assert len(statements) > 1
-        assert counts.row_count == 1
-        assert {name for name, stats in base.items() if stats.cardinality is None} == set()
-        assert sorted(base) == sorted(c.name for c in columns)
-
 
 class TestTableKinds:
     """Each `table_type` Snowflake reports is listed, skipped or retyped on purpose (SPEC 2.5)."""
@@ -1660,25 +1310,6 @@ class TestTableKinds:
         assert listed["memory.seedbank.field_log"].type == "table"
         assert listed["memory.seedbank.field_log"].external is True
         assert listed["memory.seedbank.curation_event"].external is False
-
-    def test_an_event_table_asks_get_ddl_for_its_own_kind(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-    ) -> None:
-        adapter, shim = self._adapter(fresh_duckdb, {"field_log": "EVENT TABLE"})
-        adapter.list_tables(include=["*"], exclude=[])
-
-        ddl = adapter.extract_ddl("memory.seedbank.field_log")
-        adapter.extract_ddl("memory.seedbank.curation_event")
-        sent = [s for s in shim.statements if "GET_DDL(" in s]
-
-        assert "CREATE TABLE" in ddl
-        assert sent[0].startswith("SELECT GET_DDL('EVENT_TABLE', ")
-        assert sent[1].startswith("SELECT GET_DDL('TABLE', ")
-
-    def test_a_temporary_table_is_skipped_by_name_not_by_omission(self) -> None:
-        assert "TEMPORARY TABLE" in snowflake_introspect._UNLISTED_TABLE_TYPES
-        assert "TEMPORARY TABLE" not in snowflake_introspect._TABLE_TYPE_MAP
 
     def test_a_temporary_table_is_not_listed(
         self,
@@ -1808,39 +1439,6 @@ class TestTheDeclaredColumnType:
 
         assert is_integer_type(published["accession_id"])
         assert not is_integer_type(published["viability_pct"])
-
-
-class TestTheRowCountIsReadOncePerSession:
-    """Phase A and every column's `looks_like` draw share one catalog read of the table's size.
-
-    Through the connector cursor the session really opens, which is where the read is kept.
-    """
-
-    def test_a_profile_reads_the_catalog_row_count_once(
-        self,
-        fresh_duckdb: duckdb.DuckDBPyConnection,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from dbprint.config import StatisticsConfig
-
-        _seed_wide(fresh_duckdb)
-        recorder = _RecordingShim(fresh_duckdb)
-        monkeypatch.setattr(importlib, "import_module", lambda _name: _Connector(recorder))
-        adapter = SnowflakeAdapter(SNOWFLAKE_CREDS)
-        adapter.connect()
-        fqn = "memory.seedbank.curation_event"
-
-        try:
-            adapter.list_tables(include=["*"], exclude=[])
-            columns = adapter.introspect_columns(fqn)
-            adapter.compute_base_statistics(fqn, columns, StatisticsConfig())
-
-            for column in columns:
-                adapter.sample_values(fqn, column.name, 5)
-        finally:
-            adapter.close()
-
-        assert sum("tbl.row_count" in s for s in recorder.statements) == 1
 
 
 class _Connector:

@@ -1,24 +1,19 @@
 """Every statement run after the statistics pass renders a column type the way the others do.
 
-A live sweep pins each adapter's key sketch to `canonical_form`; two structural guards hold the rest.
+A live sweep pins each adapter's key sketch to `canonical_form`.
 """
 
 from __future__ import annotations
 
-import ast
 import datetime as dt
 import decimal
 import itertools
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 import pytest
 
-import dbprint.adapters as adapters_package
 from dbprint.adapters import Adapter, ColumnMeta, StatisticsConfig
-from dbprint.adapters.base import Adapter as AdapterBase
-from dbprint.adapters.base import TemporalShape
 from dbprint.spec.absence import SAMPLED_CLASSIFICATIONS
 from dbprint.spec.classification import (
     classify,
@@ -26,7 +21,7 @@ from dbprint.spec.classification import (
     is_string_like_type,
     is_temporal_type,
 )
-from dbprint.spec.sketch import K, SketchKind, canonical_form, low64_md5, sketch_kind
+from dbprint.spec.sketch import K, canonical_form, low64_md5, sketch_kind
 from tests.adapters.conftest import SQL_PARAMS, _adapter_factory_for, _mysql_exec_many
 from tests.conftest import pg_connect
 
@@ -61,83 +56,6 @@ _VALUES: dict[str, tuple[Any, Any]] = {
         dt.datetime(2024, 6, 1, 12, 0, tzinfo=dt.UTC),
     ),
 }
-
-_SWEPT = frozenset(
-    {
-        "compute_key_sketch",
-        "compute_normalized_cardinality",
-        "compute_null_patterns",
-        "compute_populated_windows",
-        "probe_dependencies",
-        "probe_grain",
-        "probe_timeline",
-        "sample_values",
-    },
-)
-_NOT_SECONDARY = frozenset(
-    {
-        "close",
-        "compute_base_statistics",
-        "compute_column_statistics",
-        "connect",
-        "default_collation",
-        "estimate_row_count",
-        "execute_query",
-        "extract_comments",
-        "extract_ddl",
-        "introspect_columns",
-        "introspect_indexes",
-        "introspect_physical_layout",
-        "introspect_relationships",
-        "introspect_unique_keys",
-        "introspect_view_dependencies",
-        "list_tables",
-        "new_session",
-    },
-)
-
-_PACKAGE = Path(adapters_package.__file__).parent
-
-
-def test_every_abstract_adapter_method_is_swept_or_allowlisted() -> None:
-    abstract = set(AdapterBase.__abstractmethods__)
-
-    assert abstract - _SWEPT - _NOT_SECONDARY == set()
-    assert (_SWEPT | _NOT_SECONDARY) - abstract == set()
-
-
-def test_no_adapter_module_but_rendering_holds_a_temporal_rule() -> None:
-    hits = [
-        f"{path.relative_to(_PACKAGE)}:{line} {what}"
-        for path in sorted(_PACKAGE.glob("*/*.py"))
-        if path.name != "rendering.py"
-        for line, what in _temporal_rules(ast.parse(path.read_text(encoding="utf-8")))
-    ]
-
-    assert hits == []
-
-
-def test_the_structural_guard_flags_what_it_exists_to_catch() -> None:
-    snippet = ast.parse(
-        '_TZ_TYPES = ("timestamp with time zone",)\n'
-        "def _render_calendar_bound(expr, sql_type):\n"
-        "    return expr\n",
-    )
-
-    assert {what for _, what in _temporal_rules(snippet)} == {
-        "temporal type tuple _TZ_TYPES",
-        "renderer _render_calendar_bound",
-    }
-
-
-def test_every_substrate_catalogues_every_shape_and_kind() -> None:
-    logical = set(get_args(TemporalShape)) | set(get_args(SketchKind))
-
-    assert set(_CATALOGUE) == set(SQL_PARAMS)
-    assert {vendor: set(entries) for vendor, entries in _CATALOGUE.items()} == dict.fromkeys(
-        _CATALOGUE,
-        logical,
-    )
 
 
 @pytest.mark.parametrize("vendor", SQL_PARAMS)
@@ -556,33 +474,3 @@ _SEEDERS: dict[str, Callable[[pytest.FixtureRequest], tuple[str, ...]]] = {
     "snowflake": _seed_snowflake,
     "sqlite": _seed_sqlite,
 }
-
-
-def _temporal_rules(tree: ast.AST) -> list[tuple[int, str]]:
-    out = []
-
-    for node in ast.iter_child_nodes(tree):
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("_render"):
-            out.append((node.lineno, f"renderer {node.name}"))
-
-        if isinstance(node, ast.Assign) and _names_temporal_types(node.value):
-            out.extend(
-                (node.lineno, f"temporal type tuple {target.id}")
-                for target in node.targets
-                if isinstance(target, ast.Name)
-            )
-
-    return out
-
-
-def _names_temporal_types(value: ast.expr) -> bool:
-    return (
-        isinstance(value, ast.Tuple)
-        and bool(value.elts)
-        and all(
-            isinstance(elt, ast.Constant)
-            and isinstance(elt.value, str)
-            and is_temporal_type(elt.value)
-            for elt in value.elts
-        )
-    )

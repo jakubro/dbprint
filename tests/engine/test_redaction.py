@@ -159,38 +159,28 @@ class TestAMostlyAddressColumn:
 
 
 class TestNoRulesChangeNothing:
-    def test_no_redact_block_leaves_no_redacted_marker(self, tmp_path: Path) -> None:
-        plain = _generate(tmp_path / "a")
-
-        assert "redacted" not in _herbarium_id(yaml.safe_load(plain))
-
-    def test_a_redacted_run_still_differs_from_a_plain_one(self, tmp_path: Path) -> None:
-        """The comparison above only means something if a real difference survives it."""
-
+    def test_no_redact_block_leaves_no_redacted_marker_and_a_rule_changes_the_print(
+        self,
+        tmp_path: Path,
+    ) -> None:
         plain = _generate(tmp_path / "a")
         masked = _generate(tmp_path / "b", RedactRule(columns=("*.herbarium_id",), with_="mask"))
 
+        assert "redacted" not in _herbarium_id(yaml.safe_load(plain))
         assert normalize_instants(plain) != normalize_instants(masked)
 
 
 class TestMask:
-    def test_literals_are_replaced(self, tmp_path: Path) -> None:
-        col = _herbarium_id(_run(tmp_path, RedactRule(columns=("*.herbarium_id",), with_="mask")))
-
-        assert {e["value"] for e in col["values"]} == {MASK_PLACEHOLDER}
-
-    def test_the_marker_declares_the_primitive(self, tmp_path: Path) -> None:
-        col = _herbarium_id(_run(tmp_path, RedactRule(columns=("*.herbarium_id",), with_="mask")))
-
-        assert col["redacted"] == "mask"
-
-    def test_every_measurement_survives(self, tmp_path: Path) -> None:
+    def test_literals_are_replaced_and_every_measurement_survives(self, tmp_path: Path) -> None:
         """Counts, ratios, coverage and distribution describe data without disclosing it."""
 
         plain = _herbarium_id(_run(tmp_path / "a"))
         masked = _herbarium_id(
             _run(tmp_path / "b", RedactRule(columns=("*.herbarium_id",), with_="mask")),
         )
+
+        assert masked["redacted"] == "mask"
+        assert {e["value"] for e in masked["values"]} == {MASK_PLACEHOLDER}
 
         for field in (
             "null_count",
@@ -215,58 +205,29 @@ class TestDrop:
 
 
 class TestHash:
-    def test_distinct_values_stay_distinct(self, tmp_path: Path) -> None:
-        col = _herbarium_id(
-            _run(tmp_path, RedactRule(columns=("*.herbarium_id",), with_="hash"), salt="pepper"),
-        )
-        digests = [e["value"] for e in col["values"]]
+    def test_digests_stay_distinct_and_follow_the_salt(self, tmp_path: Path) -> None:
+        rule = RedactRule(columns=("*.herbarium_id",), with_="hash")
+        first = _herbarium_id(_run(tmp_path / "a", rule, salt="pepper"))["values"]
+        again = _herbarium_id(_run(tmp_path / "b", rule, salt="pepper"))["values"]
+        other = _herbarium_id(_run(tmp_path / "c", rule, salt="s2"))["values"]
+        digests = [e["value"] for e in first]
 
         assert len(set(digests)) == len(digests)
         assert MASK_PLACEHOLDER not in digests
-
-    def test_a_stable_salt_gives_a_stable_artifact(self, tmp_path: Path) -> None:
-        first = _run(
-            tmp_path / "a",
-            RedactRule(columns=("*.herbarium_id",), with_="hash"),
-            salt="s",
-        )
-        second = _run(
-            tmp_path / "b",
-            RedactRule(columns=("*.herbarium_id",), with_="hash"),
-            salt="s",
-        )
-
-        assert _herbarium_id(first)["values"] == _herbarium_id(second)["values"]
-
-    def test_a_different_salt_gives_different_digests(self, tmp_path: Path) -> None:
-        one = _run(tmp_path / "a", RedactRule(columns=("*.herbarium_id",), with_="hash"), salt="s1")
-        two = _run(tmp_path / "b", RedactRule(columns=("*.herbarium_id",), with_="hash"), salt="s2")
-
-        assert _herbarium_id(one)["values"] != _herbarium_id(two)["values"]
+        assert again == first
+        assert other != first
 
 
 class TestSaltIsAPrecondition:
-    def test_hash_without_a_salt_is_refused(self, tmp_path: Path) -> None:
-        """An unsalted digest of an email is reversible, so it is refused not defaulted."""
-
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                redact=(RedactRule(columns=("*.herbarium_id",), with_="hash"),),
-            ),
-        )
-
-        with pytest.raises(ConfigError, match="redaction_salt"):
-            bind_redaction_salt(conn, None)
-
-    @pytest.mark.parametrize("salt", ["", "   "])
-    def test_hash_with_a_salt_carrying_no_material_is_refused(
+    @pytest.mark.parametrize("salt", [None, "", "   "])
+    def test_hash_without_a_salt_carrying_material_is_refused(
         self,
         tmp_path: Path,
-        salt: str,
+        salt: str | None,
     ) -> None:
-        """A variable exported empty resolves to a string, and hashes exactly as no salt does."""
+        """An unsalted digest of an email is reversible, so it is refused not defaulted; a variable
+        exported empty resolves to a string, and hashes exactly as no salt does.
+        """
 
         conn = replace(
             conn_config(tmp_path),
@@ -279,64 +240,56 @@ class TestSaltIsAPrecondition:
         with pytest.raises(ConfigError, match="redaction_salt"):
             bind_redaction_salt(conn, salt)
 
-    def test_mask_needs_no_salt(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
+    def test_mask_needs_no_salt_and_a_salt_is_stored_as_configured(self, tmp_path: Path) -> None:
+        """Trimming a salt would change every digest of a secret whose whitespace is its own; a
+        blank one reaches the config as no salt, one representation of "nothing".
+        """
+
+        base = conn_config(tmp_path)
+        masking = replace(
+            base,
             profile=replace(
-                conn_config(tmp_path).profile,
+                base.profile,
                 redact=(RedactRule(columns=("*.herbarium_id",), with_="mask"),),
             ),
         )
-
-        assert bind_redaction_salt(conn, None).redaction_salt is None
-
-    def test_a_blank_salt_reaches_the_config_as_no_salt(self, tmp_path: Path) -> None:
-        """One representation downstream, whichever spelling of "nothing" arrived."""
-
-        conn = replace(
-            conn_config(tmp_path),
+        hashing = replace(
+            base,
             profile=replace(
-                conn_config(tmp_path).profile,
-                redact=(RedactRule(columns=("*.herbarium_id",), with_="mask"),),
-            ),
-        )
-
-        assert bind_redaction_salt(conn, "   ").redaction_salt is None
-
-    def test_a_salt_is_stored_as_configured(self, tmp_path: Path) -> None:
-        """Trimming it would change every digest of a secret whose whitespace is its own."""
-
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
+                base.profile,
                 redact=(RedactRule(columns=("*.herbarium_id",), with_="hash"),),
             ),
         )
 
-        assert bind_redaction_salt(conn, " pepper ").redaction_salt == " pepper "
+        assert bind_redaction_salt(masking, None).redaction_salt is None
+        assert bind_redaction_salt(masking, "   ").redaction_salt is None
+        assert bind_redaction_salt(hashing, " pepper ").redaction_salt == " pepper "
 
 
 class TestTheDigestRefusesASaltWithNoMaterial:
     """The config gate makes this unreachable from the CLI, and the artifact cannot show it."""
 
     @pytest.mark.parametrize("salt", [None, "", "   "])
-    def test_hashing_without_material_raises(self, salt: str | None) -> None:
+    def test_hashing_without_material_raises_and_masking_is_unaffected(
+        self,
+        salt: str | None,
+    ) -> None:
         with pytest.raises(ValueError, match="redaction_salt"):
             redact_value("alpha", "hash", salt)
 
-    @pytest.mark.parametrize("salt", [None, ""])
-    def test_masking_is_unaffected(self, salt: str | None) -> None:
         assert redact_value("alpha", "mask", salt) == MASK_PLACEHOLDER
 
 
 class TestTargeting:
-    def test_a_rule_targets_by_sensitivity(self, tmp_path: Path) -> None:
-        col = _herbarium_id(
-            _run(tmp_path, RedactRule(sensitivity=("personal_name",), with_="mask")),
+    def test_a_rule_that_matches_no_column_leaves_it_untouched(self, tmp_path: Path) -> None:
+        other_category = _run(
+            tmp_path / "a",
+            RedactRule(sensitivity=("personal_name",), with_="mask"),
         )
+        other_name = _run(tmp_path / "b", RedactRule(columns=("*.no_such_column",), with_="mask"))
 
-        assert "redacted" not in col
+        assert "redacted" not in _herbarium_id(other_category)
+        assert "redacted" not in _herbarium_id(other_name)
 
     def test_a_rule_targets_by_looks_like(self, tmp_path: Path) -> None:
         payload = _run_contacts(tmp_path, RedactRule(looks_like=("email",), with_="mask"))
@@ -344,11 +297,6 @@ class TestTargeting:
 
         assert col["redacted"] == "mask"
         assert {e["value"] for e in col["values"]} == {MASK_PLACEHOLDER}
-
-    def test_an_unmatched_column_is_untouched(self, tmp_path: Path) -> None:
-        payload = _run(tmp_path, RedactRule(columns=("*.no_such_column",), with_="mask"))
-
-        assert "redacted" not in _herbarium_id(payload)
 
     def test_the_last_matching_rule_decides(self, tmp_path: Path) -> None:
         payload = _run(
@@ -365,34 +313,25 @@ class TestASmallColumnIsCoveredByASensitivityRule:
     contact tokens, detection runs on the value shapes alone.
     """
 
-    def test_the_shape_and_the_category_are_both_reported(self, tmp_path: Path) -> None:
+    def test_the_shape_and_the_category_are_both_reported_and_detection_alone_withholds_nothing(
+        self,
+        tmp_path: Path,
+    ) -> None:
         col = _run_contacts(tmp_path)["columns"]["institution"]
 
         assert col["inferred"]["looks_like"] == "email"
         assert col["inferred"]["sensitivity"] == "contact"
+        assert "redacted" not in col
+        assert all("@" in e["value"] for e in col["values"])
 
-    def test_a_sensitivity_rule_masks_it(self, tmp_path: Path) -> None:
+    def test_a_sensitivity_rule_masks_it_and_no_address_reaches_disk(self, tmp_path: Path) -> None:
         payload = _run_contacts(tmp_path, RedactRule(sensitivity=("contact",), with_="mask"))
         col = payload["columns"]["institution"]
+        written = (tmp_path / "primary" / "seedbank" / "collector" / "statistics.yaml").read_text()
 
         assert col["redacted"] == "mask"
         assert {e["value"] for e in col["values"]} == {MASK_PLACEHOLDER}
-
-    def test_no_address_reaches_disk(self, tmp_path: Path) -> None:
-        """The leak is what the file contains, so the file is what gets asserted on."""
-
-        _run_contacts(tmp_path, RedactRule(sensitivity=("contact",), with_="mask"))
-        written = (tmp_path / "primary" / "seedbank" / "collector" / "statistics.yaml").read_text()
-
         assert "@" not in written
-
-    def test_without_a_rule_the_literals_are_still_written(self, tmp_path: Path) -> None:
-        """Detection and redaction stay separate - the shape alone withholds nothing."""
-
-        col = _run_contacts(tmp_path)["columns"]["institution"]
-
-        assert "redacted" not in col
-        assert all("@" in e["value"] for e in col["values"])
 
 
 def _credential_probe() -> tuple[dict[str, MockTable], list[str]]:
@@ -462,45 +401,31 @@ class TestADefaultsRuleReachesTheArtifact:
 
         return artifact(tmp_path / "prints" / "primary", "seedbank.collector")
 
-    def test_a_defaults_rule_redacts_the_print(self, tmp_path: Path) -> None:
+    def test_a_defaults_rule_redacts_the_print_and_no_address_reaches_disk(
+        self,
+        tmp_path: Path,
+    ) -> None:
         payload = self._generate(
             tmp_path,
             """\
-defaults:
-  profile:
-    redact:
-    - sensitivity:
-      - contact
-      with: drop
-connections:
-  primary:
-    adapter: postgres
-""",
+    defaults:
+      profile:
+        redact:
+        - sensitivity:
+          - contact
+          with: drop
+    connections:
+      primary:
+        adapter: postgres
+    """,
         )
         col = payload["columns"]["institution"]
-
-        assert col["redacted"] == "drop"
-        assert all("value" not in e for e in col["values"])
-
-    def test_no_address_reaches_disk_under_a_defaults_rule(self, tmp_path: Path) -> None:
-        self._generate(
-            tmp_path,
-            """\
-defaults:
-  profile:
-    redact:
-    - sensitivity:
-      - contact
-      with: drop
-connections:
-  primary:
-    adapter: postgres
-""",
-        )
         written = (
             tmp_path / "prints" / "primary" / "seedbank" / "collector" / "statistics.yaml"
         ).read_text()
 
+        assert col["redacted"] == "drop"
+        assert all("value" not in e for e in col["values"])
         assert "@" not in written
 
     def test_a_connection_rule_changes_the_primitive_a_defaults_rule_set(
@@ -531,20 +456,6 @@ connections:
 
 
 class TestConformance:
-    def test_a_redacted_print_validates(self, tmp_path: Path) -> None:
-
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                redact=(RedactRule(columns=("*.herbarium_id",), with_="drop"),),
-            ),
-        )
-        Engine(MockAdapter(curator_fixture()), conn, tmp_path).generate()
-        errors = conformance_errors(tmp_path / "primary")
-
-        assert errors == []
-
     def test_a_rule_reaching_a_valueless_column_emits_no_marker(self, tmp_path: Path) -> None:
         """A `json` or `unsupported` column has no cell values, so there is nothing to redact."""
 
@@ -569,7 +480,9 @@ class TestConformance:
         self,
         tmp_path: Path,
     ) -> None:
-        """`field_notes` publishes no literal at all, and the marker still reports its cover."""
+        """`field_notes` publishes no literal at all, and the marker still reports its cover; the
+        prose exemption stops at `categorical`, which always carries a value list.
+        """
 
         conn = replace(
             conn_config(tmp_path),
@@ -590,6 +503,10 @@ class TestConformance:
         # The control: a non-prose column under the same rule keeps its value list.
         assert columns["institution"]["redacted"] == "mask"
         assert columns["institution"]["values"]
+        assert columns["status"]["classification"] == "categorical"
+        assert columns["status"]["inferred"]["looks_like"] == "prose"
+        assert columns["status"]["redacted"] == "mask"
+        assert columns["status"]["values"]
 
     def test_a_looks_like_targeted_rule_reaches_the_same_verdict(self, tmp_path: Path) -> None:
         """`looks_like: [prose]` matches `field_notes` and `status`; only the text one strips."""
@@ -634,27 +551,6 @@ class TestConformance:
         assert columns["institution"]["redacted"] == "mask"
         assert columns["institution"]["values"]
 
-    def test_a_rule_reaching_a_prose_categorical_column_keeps_its_marker(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """The prose exemption stops at `categorical`, which always carries a value list."""
-
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                redact=(RedactRule(columns=("*",), with_="mask"),),
-            ),
-        )
-        Engine(MockAdapter(prose_fixture()), conn, tmp_path).generate()
-        status = artifact(tmp_path / "primary", "public.curator_note")["columns"]["status"]
-
-        assert status["classification"] == "categorical"
-        assert status["inferred"]["looks_like"] == "prose"
-        assert status["redacted"] == "mask"
-        assert status["values"]
-
     def test_a_print_carrying_name_only_sensitivity_validates(self, tmp_path: Path) -> None:
         """`phone` classifies numeric, never sampled, so `contact` comes from its name alone."""
 
@@ -683,26 +579,14 @@ class TestACoveredColumnIsNeverSketched:
 
         return artifact(tmp_path / "primary", "seedbank.collector")["columns"]
 
-    def test_a_covered_prose_column_carries_no_sketch(self, tmp_path: Path) -> None:
-        """`field_notes` publishes no literal, so only the marker can exclude it."""
-
-        columns = self._columns(
-            tmp_path,
-            redact=(RedactRule(columns=("*.field_notes",), with_="mask"),),
-        )
-
-        assert columns["field_notes"]["redacted"] == "mask"
-        assert "values" not in columns["field_notes"]
-        assert "sketch" not in columns["field_notes"]
-        assert columns["institution"]["sketch"]["method"] == "kmv_md5_lo64"
-        assert "redacted" not in columns["institution"]
-
     @pytest.mark.parametrize("primitive", ["mask", "drop", "hash"])
-    def test_every_primitive_withholds_the_sketch(
+    def test_every_primitive_withholds_the_sketch_of_a_covered_prose_column(
         self,
         tmp_path: Path,
         primitive: Primitive,
     ) -> None:
+        """`field_notes` publishes no literal, so only the marker can exclude it."""
+
         columns = self._columns(
             tmp_path,
             redact=(RedactRule(columns=("*.field_notes",), with_=primitive),),
@@ -711,6 +595,8 @@ class TestACoveredColumnIsNeverSketched:
 
         assert columns["field_notes"]["redacted"] == primitive
         assert "sketch" not in columns["field_notes"]
+        assert columns["institution"]["sketch"]["method"] == "kmv_md5_lo64"
+        assert "redacted" not in columns["institution"]
 
     def test_the_flag_that_widens_the_population_does_not_widen_the_exclusion(
         self,
@@ -752,14 +638,20 @@ class TestBoundsUnderARedactedColumn:
     """
 
     @pytest.mark.parametrize("primitive", ["mask", "hash", "drop"])
-    def test_a_numeric_column_validates(self, tmp_path: Path, primitive: str) -> None:
-        assert _redacted_print_errors(tmp_path, _valueless_fixture(), "*.phone", primitive) == []
+    @pytest.mark.parametrize(
+        ("kind", "pattern"),
+        [("numeric", "*.phone"), ("temporal", "*.observed_at")],
+    )
+    def test_a_bound_bearing_column_validates(
+        self,
+        tmp_path: Path,
+        kind: str,
+        pattern: str,
+        primitive: str,
+    ) -> None:
+        fixture = {"numeric": _valueless_fixture, "temporal": _dated_fixture}[kind]()
 
-    @pytest.mark.parametrize("primitive", ["mask", "hash", "drop"])
-    def test_a_temporal_column_validates(self, tmp_path: Path, primitive: str) -> None:
-        errors = _redacted_print_errors(tmp_path, _dated_fixture(), "*.observed_at", primitive)
-
-        assert errors == []
+        assert _redacted_print_errors(tmp_path, fixture, pattern, primitive) == []
 
     def test_drop_removes_the_bounds_and_the_others_keep_them(self, tmp_path: Path) -> None:
         """Where the three primitives part company, and the measurements that do not."""
@@ -899,24 +791,28 @@ class TestAggregatesUnderARedactedColumn:
 
         return payload["columns"]["amount"]
 
-    def test_withheld_on_a_single_non_null_row(self, tmp_path: Path) -> None:
-        amount = self._amount(tmp_path, values=(42,))
+    @pytest.mark.parametrize(
+        "values",
+        [(42,), (10, 20, 30), (85,) * 480, (85,) * 479 + (86,)],
+        ids=["one-row", "many-distinct", "many-rows-one-distinct", "a-second-distinct-value"],
+    )
+    def test_every_aggregate_is_withheld_at_any_size_beside_the_value_counts(
+        self,
+        tmp_path: Path,
+        values: tuple[int, ...],
+    ) -> None:
+        """No threshold on rows or distinctness makes an aggregate safe."""
+
+        amount = self._amount(tmp_path, values=values)
 
         assert amount["classification"] == "numeric"
         assert amount["redacted"] == "mask"
-        assert "mean" not in amount
-        assert "sum" not in amount
-        # The bound itself is unaffected by this rule - `mask` substitutes it, never omits it.
-        assert amount["range"]["min"] == MASK_PLACEHOLDER
-
-    def test_withheld_over_many_distinct_values(self, tmp_path: Path) -> None:
-        amount = self._amount(tmp_path, values=(10, 20, 30))
-
-        assert amount["classification"] == "numeric"
-        assert amount["redacted"] == "mask"
+        assert amount["cardinality"] == len(set(values))
         assert not set(self.WITHHELD_NUMERIC) & amount.keys()
-        assert amount["cardinality"] == 3
-        assert [entry["count"] for entry in amount["values"]] == [1, 1, 1]
+        assert amount["range"]["min"] == MASK_PLACEHOLDER
+        assert sorted(entry["count"] for entry in amount["values"]) == sorted(
+            Counter(values).values(),
+        )
 
     def test_published_on_the_same_column_unredacted(self, tmp_path: Path) -> None:
         amount = self._amount(tmp_path, values=(10, 20, 30), redact=False)
@@ -962,40 +858,20 @@ class TestAggregatesUnderARedactedColumn:
 
         return payload["columns"]["institution"]
 
-    def test_length_is_withheld_on_one_distinct_value(self, tmp_path: Path) -> None:
-        """`min == max == avg` over one value is the withheld literal's own character count."""
+    @pytest.mark.parametrize("distinct", [1, 2])
+    def test_length_is_withheld_whatever_the_distinct_count(
+        self,
+        tmp_path: Path,
+        distinct: int,
+    ) -> None:
+        """With one value `min == max == avg` is the withheld literal's own character count."""
 
-        institution = self._institution(tmp_path, distinct=1)
+        institution = self._institution(tmp_path, distinct=distinct)
 
         assert institution["classification"] == "categorical"
         assert institution["redacted"] == "mask"
         assert "length" not in institution
-
-    def test_length_is_withheld_on_two_distinct_values(self, tmp_path: Path) -> None:
-        institution = self._institution(tmp_path, distinct=2)
-
-        assert institution["redacted"] == "mask"
-        assert "length" not in institution
-        assert [entry["count"] for entry in institution["values"]] == [240, 240]
-
-    def test_withheld_on_many_rows_carrying_one_distinct_value(self, tmp_path: Path) -> None:
-        """480 rows of one number: the mean is that number and the sum divides back to it."""
-
-        amount = self._amount(tmp_path, values=(85,) * 480)
-
-        assert amount["cardinality"] == 1
-        assert amount["redacted"] == "mask"
-        assert "mean" not in amount
-        assert "sum" not in amount
-
-    def test_withheld_once_a_second_distinct_value_appears(self, tmp_path: Path) -> None:
-        """No threshold on distinctness makes an aggregate safe beside the value counts."""
-
-        amount = self._amount(tmp_path, values=(85,) * 479 + (86,))
-
-        assert amount["cardinality"] == 2
-        assert amount["redacted"] == "mask"
-        assert not set(self.WITHHELD_NUMERIC) & amount.keys()
+        assert [entry["count"] for entry in institution["values"]] == [480 // distinct] * distinct
 
 
 class TestRedactedDayCounts:

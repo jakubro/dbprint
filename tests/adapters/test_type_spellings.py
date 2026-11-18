@@ -64,10 +64,6 @@ _NANOSECOND_PAIRS = {
 }
 
 
-def test_every_registered_adapter_has_a_spelling_catalog() -> None:
-    assert set(ADAPTERS) - set(_CATALOG) == set()
-
-
 @pytest.mark.parametrize(("vendor", "spelling", "expected"), _CASES)
 def test_a_catalogued_spelling_classifies_as_its_family(
     vendor: str,

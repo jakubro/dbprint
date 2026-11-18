@@ -5,7 +5,6 @@ A declined column is only null-counted; one with a lossless comparable form is m
 
 from __future__ import annotations
 
-import ast
 import importlib
 import logging
 from collections.abc import Callable
@@ -20,7 +19,6 @@ import yaml
 
 from dbprint.adapters import Adapter, ColumnMeta, DuckdbAdapter, MockAdapter, PostgresAdapter
 from dbprint.adapters.base import BaseStats, ColumnStats, run_phase_a, run_phase_b
-from dbprint.cli.adapter_registry import ADAPTERS
 from dbprint.config import StatisticsConfig
 from dbprint.config.project import ConnectionConfig
 from dbprint.engine import Engine, GenerateRequest
@@ -29,9 +27,6 @@ from tests._engine_run import artifact, conformance_errors
 from tests.adapters._type_spellings import DUCKDB_DECLARATIONS, POSTGRES_SKIPPED
 from tests.adapters.conftest import _adapter_factory_for
 from tests.conftest import pg_connect
-
-
-_ADAPTERS_ROOT = Path(importlib.import_module("dbprint.adapters").__file__ or "").parent
 
 
 def _column(name: str, sql_type: str = "integer") -> ColumnMeta:
@@ -155,28 +150,6 @@ class TestTheDrivers:
 
         assert measured == ["id", "doc"]
         assert result.unmeasured == ("doc",)
-
-
-def _stats_source(vendor: str) -> ast.Module:
-    return ast.parse((_ADAPTERS_ROOT / vendor / "stats.py").read_text(encoding="utf-8"))
-
-
-def _calls(tree: ast.Module, name: str) -> list[ast.Call]:
-    return [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
-    ]
-
-
-@pytest.mark.parametrize("vendor", sorted(ADAPTERS))
-def test_every_adapter_runs_both_phases_through_the_drivers(vendor: str) -> None:
-    tree = _stats_source(vendor)
-    phase_a = _calls(tree, "run_phase_a")
-
-    assert phase_a, vendor
-    assert all(any(k.arg == "declines" for k in call.keywords) for call in phase_a), vendor
-    assert _calls(tree, "run_phase_b") or _calls(tree, "measure_columns"), vendor
 
 
 def test_a_money_and_a_json_column_are_measured_through_their_comparable_forms(

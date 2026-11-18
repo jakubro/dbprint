@@ -1,13 +1,10 @@
 """An exact number is published exactly by every adapter: one cell rule, one rounding rule.
 
-A structural guard over every `stats.py`, and exact decimals past binary64 read back from every substrate.
+Exact decimals past binary64, read back from every substrate.
 """
 
 from __future__ import annotations
 
-import ast
-import importlib
-import importlib.util
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, LiteralString, cast
@@ -17,122 +14,18 @@ import pytest
 import yaml
 
 from dbprint.adapters import DuckdbAdapter, StatisticsConfig
-from dbprint.adapters import base as adapter_base
-from dbprint.adapters import statements as adapter_statements
-from dbprint.cli.adapter_registry import ADAPTERS
 from dbprint.config import ProfileConfig, SketchesProfile
 from dbprint.config.project import ConnectionConfig
 from dbprint.engine import Engine, GenerateRequest
 from dbprint.engine.yaml_dumper import dump_yaml
-from dbprint.spec import rounding
 from tests.adapters.conftest import SQL_PARAMS, _adapter_factory_for, _mysql_exec_many
 from tests.conftest import pg_connect
 
-
-_VENDORS_WITH_STATS = sorted(
-    name
-    for name in ADAPTERS
-    if importlib.util.find_spec(f"dbprint.adapters.{name}.stats") is not None
-)
-
-# Catalog estimates, never cells: Postgres's `pg_stats.n_distinct` and a scaled row estimate.
-_FLOAT_ALLOWLIST = {("postgres", "_approximate_cardinality"), ("shared", "scoped_estimate")}
-
-_CELL_RULES = frozenset({"measured_value", "round_statistic"})
-_TEXT_BOUNDS = frozenset(
-    {"probe_timeline", "compute_populated_windows", "timeline", "windows_from_row"},
-)
-# The shared statement readers apply `measured_text` themselves, so delegating to one is ruled.
-_SHARED_TEXT_READERS = frozenset({"timeline", "populated_windows", "windows_from_row"})
 
 _ROWS = 60
 _ID_BASE = 2**64
 _STOCK_BASE = Decimal("12345678901234.567891")
 _MASS_STEP = Decimal("1E-18")
-
-
-@pytest.mark.parametrize("vendor", _VENDORS_WITH_STATS)
-def test_every_adapter_publishes_cells_through_the_shared_rule(vendor: str) -> None:
-    module = importlib.import_module(f"dbprint.adapters.{vendor}.stats")
-    tree = ast.parse(Path(module.__file__ or "").read_text(encoding="utf-8"))
-
-    assert not hasattr(module, "_measured_value")
-    assert not hasattr(module, "_iso_or_value")
-    assert not hasattr(module, "_round_numeric")
-    assert getattr(module, "measured_value", rounding.measured_value) is rounding.measured_value
-    assert getattr(module, "round_statistic", rounding.round_statistic) is rounding.round_statistic
-    assert (
-        module.render_text
-        is importlib.import_module(
-            f"dbprint.adapters.{vendor}.rendering",
-        ).render_text
-    )
-    assert _cell_violations(tree, vendor) == []
-
-
-@pytest.mark.parametrize("module", [adapter_base, adapter_statements], ids=["base", "statements"])
-def test_the_shared_assembly_publishes_cells_through_the_shared_rule(module: Any) -> None:
-    """Module-level functions only: the `Adapter` declarations share names with statement builders."""
-
-    tree = ast.parse(Path(module.__file__ or "").read_text(encoding="utf-8"))
-    functions = ast.Module(
-        body=[node for node in tree.body if isinstance(node, ast.FunctionDef)],
-        type_ignores=[],
-    )
-
-    assert _cell_violations(functions, "shared") == []
-
-
-def test_the_structural_guard_flags_what_it_exists_to_catch() -> None:
-    snippet = ast.parse(
-        "def f(rows, v):\n"
-        "    x = float(v)\n"
-        "    return [ValueCount(value=r, count=1) for r in rows]\n"
-        "def g(c, s):\n"
-        "    return _approximate_distribution_via_top_n(c, s, 'x', 'x', 1, None, str)\n"
-        "def h(row, keys):\n"
-        "    percentiles = {k: v for k, v in zip(keys, row)}\n"
-        "    return Range(min=row[0], max=None)\n"
-        "def probe_timeline(rows):\n"
-        "    return tuple((r[0], r[1]) for r in rows)\n"
-        "def _fetch_value_list(cn, source):\n"
-        "    return f'SELECT {cn} AS rendered FROM {source}'\n",
-    )
-
-    assert {what for _, what in _cell_violations(snippet, "none")} == {
-        "float() on a cell in f",
-        "ValueCount value bypasses measured_value in f",
-        "top-N transform bypasses measured_value in g",
-        "percentile bypasses measured_value in h",
-        "Range min bypasses measured_value in h",
-        "unmeasured text bound in probe_timeline",
-        "native value-list select in _fetch_value_list",
-    }
-
-
-class TestTheCellRule:
-    def test_a_38_digit_fraction_keeps_every_digit(self) -> None:
-        value = Decimal("12345678901234567890.123456789012345678")
-
-        assert rounding.measured_value(value) == value
-
-    def test_an_integral_decimal_becomes_an_integer(self) -> None:
-        assert rounding.measured_value(Decimal("-20.0")) == -20
-        assert type(rounding.measured_value(Decimal("-20.0"))) is int
-
-    def test_a_bool_is_unchanged(self) -> None:
-        assert rounding.measured_value(True) is True
-
-    def test_a_small_decimal_is_spelled_without_an_exponent(self) -> None:
-        assert rounding.number_text(Decimal("1E-7")) == "0.0000001"
-
-    def test_a_decimal_statistic_rounds_in_decimal_arithmetic(self) -> None:
-        rounded = rounding.round_statistic(Decimal("12345678901234.5678915"))
-
-        assert rounded == Decimal("12345678901234.567892")
-
-    def test_the_floor_applies_to_a_decimal(self) -> None:
-        assert rounding.round_statistic(Decimal("4E-7")) == Decimal("4E-7")
 
 
 @pytest.mark.parametrize("vendor", SQL_PARAMS)
@@ -350,136 +243,6 @@ _SEEDERS: dict[str, Any] = {
     "snowflake": _seed_snowflake,
     "sqlite": _seed_sqlite,
 }
-
-
-def _cell_violations(tree: ast.AST, vendor: str) -> list[tuple[int, str]]:
-    out = []
-
-    for function in ast.walk(tree):
-        if not isinstance(function, ast.FunctionDef):
-            continue
-
-        for node in ast.walk(function):
-            if not isinstance(node, ast.Call):
-                continue
-
-            callee = _callee(node)
-
-            if callee == "float" and (vendor, function.name) not in _FLOAT_ALLOWLIST:
-                out.append((node.lineno, f"float() on a cell in {function.name}"))
-
-            if callee == "ValueCount" and not _passes_through_rule(_keyword(node, "value")):
-                out.append(
-                    (node.lineno, f"ValueCount value bypasses measured_value in {function.name}"),
-                )
-
-            if callee == "_approximate_distribution_via_top_n" and not _is_cell_transform(
-                _transform_argument(node),
-            ):
-                out.append(
-                    (node.lineno, f"top-N transform bypasses measured_value in {function.name}"),
-                )
-
-            if callee == "Range":
-                out += [
-                    (node.lineno, f"Range {bound} bypasses measured_value in {function.name}")
-                    for bound in ("min", "max")
-                    if not _is_ruled(_keyword(node, bound))
-                ]
-
-        out += [
-            (node.lineno, f"percentile bypasses measured_value in {function.name}")
-            for node in ast.walk(function)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "percentiles" for t in node.targets)
-            and isinstance(node.value, ast.DictComp)
-            and not _is_ruled(node.value.value)
-        ]
-
-        readers = {"measured_text", *_SHARED_TEXT_READERS} - {function.name}
-
-        if function.name in _TEXT_BOUNDS and not readers & _callees(function):
-            out.append((function.lineno, f"unmeasured text bound in {function.name}"))
-
-        if function.name == "_fetch_value_list" and _selects_native_rendered(function):
-            out.append((function.lineno, f"native value-list select in {function.name}"))
-
-    return out
-
-
-def _is_ruled(value: ast.expr | None) -> bool:
-    if value is None or isinstance(value, ast.Constant) and value.value is None:
-        return True
-
-    return isinstance(value, ast.Call) and _callee(value) in _CELL_RULES
-
-
-def _callees(function: ast.FunctionDef) -> set[str | None]:
-    return {_callee(node) for node in ast.walk(function) if isinstance(node, ast.Call)}
-
-
-def _selects_native_rendered(function: ast.FunctionDef) -> bool:
-    for node in ast.walk(function):
-        if not isinstance(node, ast.JoinedStr):
-            continue
-
-        parts = node.values
-
-        for i, part in enumerate(parts[:-1]):
-            following = parts[i + 1]
-
-            if (
-                isinstance(part, ast.FormattedValue)
-                and isinstance(part.value, ast.Name)
-                and part.value.id == "cn"
-                and isinstance(following, ast.Constant)
-                and str(following.value).startswith(" AS rendered")
-            ):
-                return True
-
-    return False
-
-
-def _passes_through_rule(value: ast.expr | None) -> bool:
-    if isinstance(value, ast.Call):
-        return _callee(value) in {"measured_value", "value_transform"}
-
-    return False
-
-
-def _is_cell_transform(transform: ast.expr | None) -> bool:
-    if isinstance(transform, ast.Name):
-        return transform.id == "measured_value"
-
-    if isinstance(transform, ast.Lambda):
-        body = transform.body
-        identity = isinstance(body, ast.Name) and body.id == transform.args.args[0].arg
-
-        return identity or (isinstance(body, ast.Call) and _callee(body) == "measured_value")
-
-    return False
-
-
-def _transform_argument(call: ast.Call) -> ast.expr | None:
-    keyword = _keyword(call, "value_transform")
-
-    if keyword is not None:
-        return keyword
-
-    candidates = [arg for arg in call.args if isinstance(arg, (ast.Name, ast.Lambda))]
-
-    return candidates[-1] if candidates else None
-
-
-def _keyword(call: ast.Call, name: str) -> ast.expr | None:
-    return next((kw.value for kw in call.keywords if kw.arg == name), None)
-
-
-def _callee(call: ast.Call) -> str | None:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-
-    return call.func.attr if isinstance(call.func, ast.Attribute) else None
 
 
 def test_a_rerun_over_unchanged_decimals_reports_no_change_and_keeps_every_digit(

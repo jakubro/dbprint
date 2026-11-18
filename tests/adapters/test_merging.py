@@ -16,7 +16,6 @@ from dbprint.config import RuleMatch, TablesConfig
 from dbprint.config.project import ConnectionConfig, RuleConfig
 from dbprint.conformance import validate_print
 from dbprint.engine import Engine
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import conformance_errors
 
 
@@ -186,32 +185,6 @@ def test_a_failed_read_names_the_block_unmeasured(
     assert "merging" in statistics["unmeasured"]
 
 
-def test_context_tells_the_query_writer_to_read_with_final(
-    clickhouse_native_connection: Any,
-    tmp_path: Path,
-) -> None:
-    cursor = clickhouse_native_connection
-    cursor.execute(
-        "CREATE TABLE seedbank.lot_state (lot_no UInt64) ENGINE = ReplacingMergeTree ORDER BY lot_no",
-    )
-    cursor.execute(
-        "CREATE TABLE seedbank.visit (visit_id UInt64, sign Int8) "
-        "ENGINE = CollapsingMergeTree(sign) ORDER BY visit_id",
-    )
-    _generate(cursor, tmp_path, "*.lot_state", "*.visit", count=2)
-    query = _context(tmp_path, "seedbank.lot_state", AssemblyOptions(purpose="query"))
-    profile = _context(tmp_path, "seedbank.visit", AssemblyOptions())
-
-    assert (
-        "Merging: ReplacingMergeTree on (lot_no) - rows counted here may repeat a key until "
-        "merged; query with FINAL, or GROUP BY lot_no, for one row per key"
-    ) in query
-    assert (
-        "Merging: CollapsingMergeTree on (visit_id) - rows counted here include state and "
-        "cancel rows not yet collapsed; query with FINAL for the collapsed rows"
-    ) in profile
-
-
 def test_a_hand_edited_key_column_fails_conformance(
     clickhouse_native_connection: Any,
     tmp_path: Path,
@@ -264,13 +237,6 @@ class _RowCursor:
 
 
 _IDENTITY = Identity.of(("seedbank", "lot_state"), DIALECT)
-
-
-def _context(tmp_path: Path, fqn: str, options: AssemblyOptions) -> str:
-    root = tmp_path / "primary"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(manifest, root, [fqn], options).text
 
 
 def _generate(

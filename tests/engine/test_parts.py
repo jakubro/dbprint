@@ -188,25 +188,23 @@ def test_a_rule_on_an_enclosing_parts_detection_masks_a_records_fields(tmp_path:
     assert "redacted" not in parts["[*]"]
 
 
-def test_a_print_written_before_the_rule_names_each_nested_part_stale(tmp_path: Path) -> None:
-    conn = _generated(tmp_path, fieldwork(items=items_with_home_address()))
-    ruled = replace(conn, profile=replace(conn.profile, redact=_POSTAL))
-    committed = CommittedPrint.load(tmp_path / "primary").tables["public.fieldwork"]
+def test_a_print_written_before_the_rule_names_each_nested_part_and_member_stale(
+    tmp_path: Path,
+) -> None:
+    records = tmp_path / "records"
+    documents = tmp_path / "documents"
+    record_conn = _generated(records, fieldwork(items=items_with_home_address()))
+    document_conn = _generated(documents, fieldwork(attrs=attrs_with_vault_address()))
+    record_ruled = replace(record_conn, profile=replace(record_conn.profile, redact=_POSTAL))
+    document_ruled = replace(document_conn, profile=replace(document_conn.profile, redact=_POSTAL))
+    record_print = CommittedPrint.load(records / "primary").tables["public.fieldwork"]
+    document_print = CommittedPrint.load(documents / "primary").tables["public.fieldwork"]
 
-    assert {m.column for m in redaction_mismatches(committed, ruled)} == {
+    assert {m.column for m in redaction_mismatches(record_print, record_ruled)} == {
         "items[*].home_address.line1",
         "items[*].home_address.town",
     }
-
-
-def test_a_document_print_written_before_the_rule_names_each_member_stale(
-    tmp_path: Path,
-) -> None:
-    conn = _generated(tmp_path, fieldwork(attrs=attrs_with_vault_address()))
-    ruled = replace(conn, profile=replace(conn.profile, redact=_POSTAL))
-    committed = CommittedPrint.load(tmp_path / "primary").tables["public.fieldwork"]
-
-    assert {m.column for m in redaction_mismatches(committed, ruled)} >= {
+    assert {m.column for m in redaction_mismatches(document_print, document_ruled)} >= {
         "attrs.vault_address[keys]",
         "attrs.vault_address.line1",
         "attrs.vault_address.city",
@@ -250,28 +248,23 @@ def test_a_rule_listing_any_enclosing_detection_covers_the_part_and_the_last_one
     assert conn.redaction_for_part("db.t.c", None, None, chain[:1]) is None
 
 
-def test_a_part_inside_a_sensitive_part_with_no_rule_warns(tmp_path: Path) -> None:
-    _columns(tmp_path, fieldwork(items=items_with_home_address()))
-    issues = validate_print(tmp_path / "primary")
+def test_an_unredacted_sensitive_part_warns_naming_the_part(tmp_path: Path) -> None:
+    _columns(tmp_path / "nested", fieldwork(items=items_with_home_address()))
+    _columns(tmp_path / "contact", fieldwork(attrs=attrs_with_contact()))
+    nested = validate_print(tmp_path / "nested" / "primary")
+    contact = validate_print(tmp_path / "contact" / "primary")
     warned = {
         i.path.rsplit("parts", 1)[-1]
-        for i in issues
+        for i in nested
         if i.code == "privacy.unredacted-sensitive" and "columns.items.parts" in i.path
     }
 
-    assert [i for i in issues if i.severity == "error"] == []
+    assert [i for i in nested + contact if i.severity == "error"] == []
     assert warned == {"[[*].home_address.line1]", "[[*].home_address.town]"}
-
-
-def test_an_unredacted_sensitive_part_warns_naming_the_part(tmp_path: Path) -> None:
-    _columns(tmp_path, fieldwork(attrs=attrs_with_contact()))
-    issues = validate_print(tmp_path / "primary")
-
-    assert [i for i in issues if i.severity == "error"] == []
     assert any(
         i.code == "privacy.unredacted-sensitive"
         and i.path.endswith("columns.attrs.parts[.contact]")
-        for i in issues
+        for i in contact
     )
 
 

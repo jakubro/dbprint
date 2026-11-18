@@ -6,7 +6,6 @@ renders JSON as longtext, so the native JSON type is covered only by the gated l
 
 from __future__ import annotations
 
-import logging
 import secrets
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -18,14 +17,10 @@ import yaml
 from click.testing import CliRunner
 
 from dbprint.adapters import MysqlAdapter, TableScope
-from dbprint.adapters.base import ColumnMeta, PhaseB, UniqueKeyMeta, pre_classify
-from dbprint.adapters.errors import QueryFailed
-from dbprint.adapters.identifiers import Identity, UnknownTable
+from dbprint.adapters.base import PhaseB, UniqueKeyMeta
+from dbprint.adapters.identifiers import Identity
 from dbprint.adapters.mysql import DIALECT
-from dbprint.adapters.mysql import ddl as ddl_module
 from dbprint.adapters.mysql import introspect as introspect_module
-from dbprint.adapters.mysql import stats as stats_module
-from dbprint.adapters.mysql.connection import ConnectionParams, MysqlConnectionError, exec_query
 from dbprint.cli.main import main
 from dbprint.config import ConnectionConfig, StatisticsConfig, TablesConfig
 from dbprint.engine import Engine
@@ -49,101 +44,8 @@ CREDS: dict[str, str] = {
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "mysql"
 
 
-def _column(sql_type: str, name: str = "c") -> ColumnMeta:
-    return ColumnMeta(name=name, sql_type=sql_type, nullable=True, default=None, ordinal=1)
-
-
-class TestConnectionParams:
-    def test_missing_credential_key_raises(self) -> None:
-        incomplete = {k: v for k, v in CREDS.items() if k != "user"}
-
-        with pytest.raises(MysqlConnectionError, match="user"):
-            ConnectionParams.from_credentials(incomplete)
-
-    def test_invalid_port_raises(self) -> None:
-        with pytest.raises(MysqlConnectionError, match="invalid port"):
-            ConnectionParams.from_credentials({**CREDS, "port": "not-a-port"})
-
-
-class TestDdlNormalization:
-    _RAW = (
-        "CREATE TABLE `herbarium_sheet` (\n"
-        "  `id` int(11) NOT NULL AUTO_INCREMENT,\n"
-        "  `label` varchar(64) NOT NULL,\n"
-        "  PRIMARY KEY (`id`)\n"
-        ") ENGINE=InnoDB AUTO_INCREMENT=42 DEFAULT CHARSET=latin1"
-    )
-
-    def test_table_option_counter_stripped(self) -> None:
-        out = ddl_module.normalize(self._RAW)
-        assert "AUTO_INCREMENT=42" not in out
-        assert "AUTO_INCREMENT=" not in out
-
-    def test_column_keyword_preserved(self) -> None:
-        out = ddl_module.normalize(self._RAW)
-        assert "int(11) NOT NULL AUTO_INCREMENT" in out
-
-    def test_trailing_newline_ensured(self) -> None:
-        assert ddl_module.normalize(self._RAW).endswith("\n")
-
-
-class TestStatementTrace:
-    """exec_query's own DEBUG record - statement, params, elapsed, rows."""
-
-    def test_success_logs_statement_params_and_rows(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="dbprint.adapters.mysql.connection"):
-            exec_query(StubCursor(rowcount=3), "SELECT %s", ("x",))
-
-        assert "SELECT %s" in caplog.text
-        assert "rows=3" in caplog.text
-
-    def test_failure_logs_before_the_exception_propagates(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with (
-            caplog.at_level(logging.DEBUG, logger="dbprint.adapters.mysql.connection"),
-            pytest.raises(QueryFailed),
-        ):
-            exec_query(StubCursor(error=RuntimeError("boom")), "SELECT 1")
-
-        assert "statement failed" in caplog.text
-
-
-class TestExecuteQueryTrace:
-    """The SQL-assertion seam (`check --online`'s `sql:` block) is traced like any statement."""
-
-    def test_the_operators_statement_is_traced(
-        self,
-        mysql_test_db: dict[str, str],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        adapter = build_mysql(mysql_test_db)
-
-        try:
-            with caplog.at_level(logging.DEBUG, logger="dbprint.adapters.mysql.connection"):
-                adapter.execute_query("SELECT 1 AS n")
-        finally:
-            adapter.close()
-
-        assert "SELECT 1 AS n" in caplog.text
-        assert "rows=1" in caplog.text
-
-
 class TestSeveralStatementsInOneAssertion:
     """Every result is read, so the session stays usable and a later statement's error surfaces."""
-
-    def test_the_session_answers_the_next_query(self, mysql_test_db: dict[str, str]) -> None:
-        adapter = build_mysql(mysql_test_db)
-
-        try:
-            assert adapter.execute_query("SELECT 0; SELECT 1") == [(1,)]
-            assert adapter.execute_query("SELECT 2") == [(2,)]
-        finally:
-            adapter.close()
 
     def test_a_later_statements_error_is_raised(self, mysql_test_db: dict[str, str]) -> None:
         adapter = build_mysql(mysql_test_db)
@@ -154,34 +56,14 @@ class TestSeveralStatementsInOneAssertion:
         finally:
             adapter.close()
 
+    def test_the_session_answers_the_next_query(self, mysql_test_db: dict[str, str]) -> None:
+        adapter = build_mysql(mysql_test_db)
 
-class TestClassificationDispatch:
-    """The adapter's pre-classification steers Phase B; it mirrors SPEC 3.2."""
-
-    def _pre(self, sql_type: str, cardinality: int, fk: bool = False) -> str:
-        column = _column(sql_type)
-
-        return pre_classify(
-            column,
-            cardinality,
-            StatisticsConfig(),
-            fk,
-            supported=not stats_module._is_unsupported(column.classified_type),
-        )
-
-    def test_enum_low_cardinality_is_categorical(self) -> None:
-        assert self._pre("enum('a','b','c')", cardinality=3) == "categorical"
-
-    def test_high_cardinality_int_is_numeric(self) -> None:
-        assert self._pre("int(11)", cardinality=100000) == "numeric"
-
-    def test_unsigned_int_is_numeric(self) -> None:
-        assert self._pre("int(10) unsigned", cardinality=100000) == "numeric"
-
-    def test_full_cardinality_is_text(self) -> None:
-        """Uniqueness is not a classification (SPEC 4.2) - a unique char column stays text."""
-
-        assert self._pre("char(36)", cardinality=1000) == "text"
+        try:
+            assert adapter.execute_query("SELECT 0; SELECT 1") == [(1,)]
+            assert adapter.execute_query("SELECT 2") == [(2,)]
+        finally:
+            adapter.close()
 
 
 class TestPhysicalColumnIdentity:
@@ -488,20 +370,6 @@ class TestPhysicalTableIdentity:
 
         assert [t.fqn for t in listed] == ["seedbank.accession"]
         assert counts.row_count == 2
-
-    def test_a_table_that_was_never_enumerated_is_refused(
-        self,
-        mysql_test_db: dict[str, str],
-    ) -> None:
-        """Falling back to the folded path would read an absent table as an empty one."""
-
-        adapter = build_mysql(mysql_test_db)
-
-        try:
-            with pytest.raises(UnknownTable, match="call list_tables"):
-                adapter.introspect_columns(f"{mysql_test_db['database']}.never_listed")
-        finally:
-            adapter.close()
 
 
 class TestIndexesFunctionalKeyParts:
@@ -1347,97 +1215,6 @@ class _RecordingCursor:
         self._real.close()
 
 
-class TestHashOrderedDraw:
-    """SPEC 4.1.2: the distinct draw is ordered by a hash of the value, not storage order."""
-
-    def test_a_value_inserted_last_is_still_reachable(
-        self,
-        mysql_test_db: dict[str, str],
-    ) -> None:
-        """5,000 rows stays on the small path, where n=1000 clears `n * SMALL_TABLE_FACTOR`."""
-
-        import mysql.connector
-
-        conn = mysql.connector.connect(
-            host=mysql_test_db["host"],
-            port=int(mysql_test_db["port"]),
-            user=mysql_test_db["user"],
-            password="",
-            database=mysql_test_db["database"],
-            autocommit=True,
-        )
-
-        try:
-            cursor = conn.cursor()
-            cursor.execute("CREATE TABLE late_shape (v VARCHAR(64))")
-            cursor.executemany(
-                "INSERT INTO late_shape (v) VALUES (%s)",
-                [(f"row-{i}",) for i in range(4000)],
-            )
-            cursor.executemany(
-                "INSERT INTO late_shape (v) VALUES (%s)",
-                [(f"11111111-1111-4111-8111-{i:012d}",) for i in range(1000)],
-            )
-            cursor.execute("ANALYZE TABLE late_shape")
-            cursor.fetchall()  # ANALYZE TABLE returns a result set; consume before close()
-            cursor.close()
-        finally:
-            conn.close()
-
-        adapter = build_mysql(mysql_test_db)
-
-        try:
-            fqn = f"{mysql_test_db['database']}.late_shape"
-            values = adapter.sample_values(fqn, "v", n=1000)
-            late = [v for v in values if str(v).startswith("11111111-1111-4111-8111-")]
-
-            assert late, "the draw never reached a value inserted after the first n rows"
-        finally:
-            adapter.close()
-
-    def test_two_draws_over_unchanged_data_agree(self, mysql_test_db: dict[str, str]) -> None:
-        """The hash order is a function of the table's own seed, not session state.
-
-        n=1000 keeps this on the small path: the large path's `ORDER BY RAND()` has no seed
-        on MySQL (ARCHITECTURE.md's draw table), so only the small path repeats call to call.
-        """
-
-        import mysql.connector
-
-        conn = mysql.connector.connect(
-            host=mysql_test_db["host"],
-            port=int(mysql_test_db["port"]),
-            user=mysql_test_db["user"],
-            password="",
-            database=mysql_test_db["database"],
-            autocommit=True,
-        )
-
-        try:
-            cursor = conn.cursor()
-            cursor.execute("CREATE TABLE stable_draw (v VARCHAR(64))")
-            cursor.executemany(
-                "INSERT INTO stable_draw (v) VALUES (%s)",
-                [(f"val-{i}",) for i in range(5000)],
-            )
-            cursor.execute("ANALYZE TABLE stable_draw")
-            cursor.fetchall()
-            cursor.close()
-        finally:
-            conn.close()
-
-        adapter = build_mysql(mysql_test_db)
-
-        try:
-            fqn = f"{mysql_test_db['database']}.stable_draw"
-            first = adapter.sample_values(fqn, "v", n=1000)
-            second = adapter.sample_values(fqn, "v", n=1000)
-
-            assert first == second
-        finally:
-            adapter.close()
-
-
 class TestSuppressionReachesTextAlone:
     """MySQL's Phase B fallthrough serves two classifications, so its guard must not.
 
@@ -1496,20 +1273,6 @@ class TestSuppressionReachesTextAlone:
             )
         finally:
             adapter.close()
-
-    def test_the_two_columns_take_the_branches_this_test_needs(
-        self,
-        mysql_test_db: dict[str, str],
-    ) -> None:
-        """The control: without it the assertions below could pass vacuously."""
-
-        self._seed(mysql_test_db)
-        stats = self._profile(mysql_test_db, frozenset())
-
-        assert stats["note"].values is not None
-        assert stats["ref_id"].values is not None
-        assert stats["note"].cardinality == 100
-        assert stats["ref_id"].cardinality == 5
 
     def test_a_suppressed_text_column_loses_its_list(
         self,

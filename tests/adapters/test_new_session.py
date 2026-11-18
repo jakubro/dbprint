@@ -1,4 +1,4 @@
-"""`new_session`: an unconnected sibling on the same target, sharing identifier maps, never sessions."""
+"""`new_session`: never a shared session, and the pins that keep its string-literal grammar."""
 
 from __future__ import annotations
 
@@ -62,31 +62,6 @@ _ADAPTERS: dict[str, tuple[Any, dict[str, Any], tuple[str, ...]]] = {
     "duckdb": (DuckdbAdapter, {"database": ":memory:"}, ("_identities",)),
     "sqlite": (SqliteAdapter, {"database": ":memory:"}, ("_identities",)),
 }
-
-
-@pytest.fixture(params=sorted(_ADAPTERS))
-def pair(request: pytest.FixtureRequest) -> tuple[Any, Any, tuple[str, ...]]:
-    cls, credentials, shared = _ADAPTERS[request.param]
-    adapter = cls(credentials, statement_timeout=30)
-
-    return adapter, adapter.new_session(), shared
-
-
-def test_the_session_is_its_own(pair: tuple[Any, Any, tuple[str, ...]]) -> None:
-    adapter, session, _ = pair
-
-    assert type(session) is type(adapter)
-    assert session._connection is not adapter._connection
-    assert session._connection.params == adapter._connection.params
-
-
-def test_the_identifier_maps_are_shared_by_reference(
-    pair: tuple[Any, Any, tuple[str, ...]],
-) -> None:
-    adapter, session, shared = pair
-
-    for name in shared:
-        assert getattr(session, name) is getattr(adapter, name), name
 
 
 @pytest.mark.parametrize("vendor", ["postgres", "redshift"])

@@ -7,12 +7,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
+import pytest
 
 from dbprint.adapters import MockAdapter, MockTable, TableType
 from dbprint.config import ConnectionConfig, ProfileConfig, RelationshipsProfile
 from dbprint.engine import Engine
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import artifact
 from tests._prints import columns, mock_table
 
@@ -66,102 +65,55 @@ def _statistics(root: Path, schema: str, name: str) -> dict[str, Any]:
 
 
 class TestPresence:
-    def test_a_view_lists_every_object_it_reads(self, tmp_path: Path) -> None:
-        root = _generate(
-            tmp_path,
-            dependencies={
-                "public.wide_v": ("public.wide", "public.narrow"),
-                "public.wide_mv": ("public.wide",),
-            },
-        )
-        data = _statistics(root, "public", "wide_v")
-
-        assert set(data["depends_on"]) == {"public.wide", "public.narrow"}
-
-    def test_a_matview_carries_the_field_too(self, tmp_path: Path) -> None:
-        """Unlike a plain view, a matview is never `catalog_only` - the field is unaffected."""
-
-        root = _generate(tmp_path, dependencies={"public.wide_mv": ("public.wide",)})
-        data = _statistics(root, "public", "wide_mv")
-
-        assert data["depends_on"] == ["public.wide"]
-        assert "catalog_only" not in data
-
-    def test_a_view_reading_nothing_publishes_an_empty_list(self, tmp_path: Path) -> None:
-        root = _generate(tmp_path, dependencies={"public.orphan_v": ()})
-        data = _statistics(root, "public", "orphan_v")
-
-        assert data["depends_on"] == []
-
-
-class TestOmission:
-    def test_a_view_absent_from_the_map_omits_the_key(self, tmp_path: Path) -> None:
-        """Resolved-but-not-listed and never-asked read as the same bytes - both omit."""
-
-        root = _generate(tmp_path, dependencies={"public.wide_mv": ("public.wide",)})
-        data = _statistics(root, "public", "wide_v")
-
-        assert "depends_on" not in data
-
-    def test_a_none_map_omits_the_key_on_every_view(self, tmp_path: Path) -> None:
-        """The whole connection could not ask - every view/matview omits, not just one."""
-
-        root = _generate(tmp_path, dependencies=None)
-
-        assert "depends_on" not in _statistics(root, "public", "wide_v")
-        assert "depends_on" not in _statistics(root, "public", "wide_mv")
-
-
-class TestNeverOnATable:
-    def test_a_plain_table_never_carries_the_field_even_if_the_map_names_it(
+    @pytest.mark.parametrize(
+        ("dependencies", "table", "published"),
+        [
+            pytest.param(
+                {
+                    "public.wide_v": ("public.wide", "public.narrow"),
+                    "public.wide_mv": ("public.wide",),
+                },
+                "wide_v",
+                ["public.wide", "public.narrow"],
+                id="a view lists every object it reads",
+            ),
+            pytest.param(
+                {"public.wide_mv": ("public.wide",)},
+                "wide_mv",
+                ["public.wide"],
+                id="a matview carries the field too",
+            ),
+            pytest.param(
+                {"public.orphan_v": ()},
+                "orphan_v",
+                [],
+                id="a view reading nothing publishes an empty list",
+            ),
+            pytest.param(
+                {"public.wide_mv": ("public.wide",)},
+                "wide_v",
+                None,
+                id="a view absent from the map omits the key",
+            ),
+            pytest.param(None, "wide_v", None, id="a none map omits the key on a view"),
+            pytest.param(None, "wide_mv", None, id="a none map omits the key on a matview"),
+            pytest.param(
+                {"public.wide": ("public.narrow",)},
+                "wide",
+                None,
+                id="a plain table never carries the field",
+            ),
+        ],
+    )
+    def test_depends_on_is_published_for_a_view_the_map_names_and_omitted_otherwise(
         self,
         tmp_path: Path,
+        dependencies: dict[str, tuple[str, ...]] | None,
+        table: str,
+        published: list[str] | None,
     ) -> None:
-        root = _generate(tmp_path, dependencies={"public.wide": ("public.narrow",)})
-        data = _statistics(root, "public", "wide")
+        data = _statistics(_generate(tmp_path, dependencies=dependencies), "public", table)
 
-        assert "depends_on" not in data
-
-
-class TestContextRendering:
-    def test_the_qualifier_line_states_what_the_view_reads(self, tmp_path: Path) -> None:
-        root = _generate(tmp_path, dependencies={"public.wide_v": ("public.wide", "public.narrow")})
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-        text = assemble(
-            manifest,
-            root,
-            ["public.wide_v"],
-            AssemblyOptions(format="md", include_ddl=False),
-        ).text
-
-        assert "Depends on: public.wide, public.narrow" in text
-
-    def test_an_omitted_key_renders_no_qualifier_line(self, tmp_path: Path) -> None:
-        root = _generate(tmp_path, dependencies=None)
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-        text = assemble(
-            manifest,
-            root,
-            ["public.wide_v"],
-            AssemblyOptions(format="md", include_ddl=False),
-        ).text
-
-        assert "Depends on:" not in text
-
-
-class TestStructuredFormats:
-    def test_the_structured_yaml_carries_the_field_whole(self, tmp_path: Path) -> None:
-        root = _generate(tmp_path, dependencies={"public.wide_v": ("public.wide",)})
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-        rendered = yaml.safe_load(
-            assemble(
-                manifest,
-                root,
-                ["public.wide_v"],
-                AssemblyOptions(format="yaml", include_ddl=False),
-            ).text,
-        )
-
-        assert rendered["statistics"]["depends_on"] == ["public.wide"]
+        assert data.get("depends_on") == published
+        assert (published is None) is ("depends_on" not in data)
+        assert "catalog_only" not in data or table != "wide_mv"

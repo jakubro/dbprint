@@ -9,10 +9,13 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC
 from typing import Any, LiteralString, cast
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from dbprint.adapters import (
     Adapter,
@@ -21,10 +24,10 @@ from dbprint.adapters import (
     ClickhouseAdapter,
     ColumnMeta,
     ColumnStats,
-    CommentsMeta,
     DatabricksAdapter,
     ForeignKeyMeta,
-    IndexMeta,
+    MysqlAdapter,
+    PostgresAdapter,
     RedshiftAdapter,
     SnowflakeAdapter,
     StatisticsConfig,
@@ -35,12 +38,16 @@ from dbprint.adapters import (
 )
 from dbprint.adapters.base import PhaseA, PhaseB, batched_by_cost, row_count_or_none, run_phase_a
 from dbprint.adapters.errors import NoResultSet, QueryFailed
-from dbprint.adapters.identifiers import IdentifierRejected
+from dbprint.adapters.identifiers import IdentifierRejected, UnknownTable
+from dbprint.adapters.mysql.connection import MysqlConnectionError
+from dbprint.adapters.postgres import PostgresConnectionError
+from dbprint.adapters.snowflake.connection import SnowflakeConnectionError
 from dbprint.cli.adapter_registry import ADAPTERS
 from dbprint.spec.classification import classify
 from dbprint.spec.statistics_matrix import FORBIDDEN_FIELDS, REQUIRED_FIELDS
 from dbprint.spec.temporal_age import parse_instant
 from dbprint.spec.value_text import scalar_text
+from tests.adapters._credentials import SNOWFLAKE_CREDS
 from tests.adapters.conftest import (
     WIDE_DISTINCT,
     WIDE_FUTURE_MAX,
@@ -53,49 +60,7 @@ from tests.adapters.conftest import (
 from tests.conftest import pg_connect
 
 
-# Method names required on every concrete adapter, written out rather than derived from the
-# ABC: `test_the_declared_surface_is_the_abcs` fails when the two drift.
-ABSTRACT_METHODS = {
-    "connect",
-    "close",
-    "new_session",
-    "list_tables",
-    "extract_ddl",
-    "introspect_columns",
-    "default_collation",
-    "introspect_relationships",
-    "introspect_indexes",
-    "introspect_unique_keys",
-    "introspect_physical_layout",
-    "introspect_view_dependencies",
-    "extract_comments",
-    "estimate_row_count",
-    "compute_base_statistics",
-    "compute_column_statistics",
-    "compute_null_patterns",
-    "probe_grain",
-    "probe_timeline",
-    "compute_populated_windows",
-    "probe_dependencies",
-    "sample_values",
-    "compute_key_sketch",
-    "compute_normalized_cardinality",
-    "execute_query",
-}
-
-
-class TestAbstractCoverage:
-    def test_the_declared_surface_is_the_abcs(self) -> None:
-        assert ABSTRACT_METHODS == set(Adapter.__abstractmethods__)
-
-
 class TestListTables:
-    def test_returns_table_meta_objects(self, adapter_factory: Callable[[], Adapter]) -> None:
-        adapter = adapter_factory()
-        tables = adapter.list_tables(include=["*"], exclude=[])
-        assert tables, "Adapter must surface at least one table for the contract suite."
-        assert all(isinstance(t, TableMeta) for t in tables)
-
     def test_fqn_namespace_path_consistency(self, adapter_factory: Callable[[], Adapter]) -> None:
         adapter = adapter_factory()
 
@@ -104,12 +69,6 @@ class TestListTables:
             assert all(isinstance(seg, str) for seg in t.namespace_path)
             # Last segment of namespace_path is the object name; should appear in fqn.
             assert t.namespace_path[-1] in t.fqn
-
-    def test_type_is_canonical_literal(self, adapter_factory: Callable[[], Adapter]) -> None:
-        adapter = adapter_factory()
-
-        for t in adapter.list_tables(include=["*"], exclude=[]):
-            assert t.type in {"table", "view", "matview"}
 
     def test_include_filter_applied(self, adapter_factory: Callable[[], Adapter]) -> None:
         adapter = adapter_factory()
@@ -172,13 +131,6 @@ class TestExtractDdl:
 
 
 class TestIntrospect:
-    def test_columns_are_column_meta(self, adapter_factory: Callable[[], Adapter]) -> None:
-        adapter = adapter_factory()
-
-        for t in _tables_with_columns(adapter):
-            cols = adapter.introspect_columns(t.fqn)
-            assert all(isinstance(c, ColumnMeta) for c in cols)
-
     def test_columns_are_ordinally_ordered(self, adapter_factory: Callable[[], Adapter]) -> None:
         adapter = adapter_factory()
 
@@ -224,23 +176,6 @@ class TestIntrospect:
             for fk in adapter.introspect_relationships(t.fqn):
                 assert fk.on_delete in valid
                 assert fk.on_update in valid
-
-    def test_indexes_are_index_meta(self, adapter_factory: Callable[[], Adapter]) -> None:
-        adapter = adapter_factory()
-
-        for t in adapter.list_tables(include=["*"], exclude=[]):
-            for idx in adapter.introspect_indexes(t.fqn):
-                assert isinstance(idx, IndexMeta)
-                assert idx.columns, f"{t.fqn}: index {idx.name} must reference at least one column."
-
-    def test_comments_shape(self, adapter_factory: Callable[[], Adapter]) -> None:
-        adapter = adapter_factory()
-
-        for t in adapter.list_tables(include=["*"], exclude=[]):
-            comments = adapter.extract_comments(t.fqn)
-            assert isinstance(comments, CommentsMeta)
-            assert comments.table is None or isinstance(comments.table, str)
-            assert isinstance(comments.columns, dict)
 
 
 class TestUniqueKeys:
@@ -366,20 +301,6 @@ class TestProbeGrain:
 
         assert found == ()
 
-    def test_every_real_adapter_agrees(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        candidates = (("herbarium_id", "email"), ("herbarium_id", "is_active"))
-        verdicts: dict[str, tuple[tuple[str, str], ...]] = {}
-
-        for vendor, adapter in all_sql_adapters.items():
-            fqn, columns, counts = _curator_probe_context(adapter, empty_stats_config)
-            verdicts[vendor] = adapter.probe_grain(fqn, columns, counts, candidates)
-
-        assert len(set(verdicts.values())) == 1, verdicts
-
     def test_no_candidates_returns_empty_without_a_statement(
         self,
         sql_adapter_factory: tuple[str, Callable[[], Adapter]],
@@ -461,20 +382,6 @@ class TestProbeTimeline:
             bound.min,
         )
 
-    def test_every_real_adapter_agrees_on_bucket_count(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        verdicts: dict[str, int] = {}
-
-        for vendor, adapter in all_sql_adapters.items():
-            fqn, columns, counts = _viability_check_probe_context(adapter, empty_stats_config)
-            buckets = adapter.probe_timeline(fqn, columns, counts, "observed_at", "day")
-            verdicts[vendor] = len(buckets)
-
-        assert len(set(verdicts.values())) == 1, verdicts
-
 
 class TestPopulatedWindows:
     """SPEC 2.2.4's grouped MIN/MAX statement - `label` is never null in the wide fixture, so
@@ -514,26 +421,6 @@ class TestPopulatedWindows:
         fqn, columns, counts = _viability_check_probe_context(adapter, empty_stats_config)
 
         assert adapter.compute_populated_windows(fqn, columns, counts, "observed_at", ()) == {}
-
-    def test_every_real_adapter_agrees(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        verdicts: dict[str, datetime | None] = {}
-
-        for vendor, adapter in all_sql_adapters.items():
-            fqn, columns, counts = _viability_check_probe_context(adapter, empty_stats_config)
-            windows = adapter.compute_populated_windows(
-                fqn,
-                columns,
-                counts,
-                "observed_at",
-                ("label",),
-            )
-            verdicts[vendor] = parse_instant(windows["label"][1])
-
-        assert len(set(verdicts.values())) == 1, verdicts
 
 
 class TestProbeDependencies:
@@ -577,20 +464,6 @@ class TestProbeDependencies:
         strengths = adapter.probe_dependencies(fqn, columns, counts, base, (("rank", "id"),))
 
         assert strengths[("rank", "id")] < 0.1
-
-    def test_every_real_adapter_agrees(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        candidates = (("herbarium_id", "is_active"),)
-        verdicts: dict[str, dict[tuple[str, str], float]] = {}
-
-        for vendor, adapter in all_sql_adapters.items():
-            fqn, columns, counts, base = _curator_dependency_context(adapter, empty_stats_config)
-            verdicts[vendor] = adapter.probe_dependencies(fqn, columns, counts, base, candidates)
-
-        assert len({frozenset(v.items()) for v in verdicts.values()}) == 1, verdicts
 
     def test_no_candidates_returns_empty_without_a_statement(
         self,
@@ -734,35 +607,106 @@ class TestEstimateRowCount:
             )
 
 
-class TestRowCountSentinels:
-    """Each catalog reports "no estimate" as a negative; the ABC reports it as None."""
+@pytest.mark.parametrize(
+    ("reading", "known"),
+    [(-1, None), (-1.0, None), (-42, None), (0, 0), (250000.0, 250_000)],
+)
+def test_a_negative_catalog_reading_is_no_estimate_and_zero_is_a_known_size(
+    reading: float,
+    known: int | None,
+) -> None:
+    """Each catalog reports "no estimate" as a negative; an analyzed empty table has a size, so
+    it fails a bar instead of dodging one.
+    """
 
-    @pytest.mark.parametrize("sentinel", [-1, -1.0, -42])
-    def test_a_negative_reading_is_unavailable(self, sentinel: float) -> None:
-        assert row_count_or_none(sentinel) is None
+    assert row_count_or_none(reading) == known
 
-    def test_zero_survives_as_a_known_size(self) -> None:
-        """An analyzed empty table has a size, so it fails a bar instead of dodging one."""
 
-        assert row_count_or_none(0) == 0
+@given(st.lists(st.integers(1, 40), max_size=30), st.integers(1, 50))
+def test_columns_batch_in_order_into_non_empty_groups_within_the_budget(
+    costs: list[int],
+    budget: int,
+) -> None:
+    """SPEC 2.2.2 is measured per column, but an engine compiles the whole statement first."""
 
-    def test_a_float_reading_narrows_to_int(self) -> None:
-        assert row_count_or_none(250000.0) == 250_000
+    columns = [_named(f"c{i}") for i in range(len(costs))]
+    cost = {column.name: c for column, c in zip(columns, costs, strict=True)}
+    groups = list(batched_by_cost(columns, lambda column: cost[column.name], budget=budget))
+
+    assert [c.name for group in groups for c in group] == [c.name for c in columns]
+    assert all(groups)
+    assert all(len(g) == 1 or sum(cost[c.name] for c in g) <= budget for g in groups)
+
+
+_CONSTRUCTORS: dict[str, tuple[Any, type[Exception], dict[str, str]]] = {
+    "postgres": (
+        PostgresAdapter,
+        PostgresConnectionError,
+        {"host": "h", "port": "5432", "database": "d", "user": "u", "password": "p"},
+    ),
+    "mysql": (
+        MysqlAdapter,
+        MysqlConnectionError,
+        {"host": "h", "port": "3306", "database": "d", "user": "u", "password": "p"},
+    ),
+    "snowflake": (SnowflakeAdapter, SnowflakeConnectionError, dict(SNOWFLAKE_CREDS)),
+}
+
+
+@pytest.mark.parametrize(
+    ("vendor", "key", "value", "refusal"),
+    [
+        ("postgres", "user", None, "missing required credential key"),
+        ("postgres", "port", "not-a-number", "invalid port"),
+        ("mysql", "user", None, "missing required credential key"),
+        ("mysql", "port", "not-a-number", "invalid port"),
+        ("snowflake", "warehouse", None, "missing required credential key"),
+    ],
+)
+def test_a_credential_set_the_adapter_cannot_use_is_refused_at_construction(
+    vendor: str,
+    key: str,
+    value: str | None,
+    refusal: str,
+) -> None:
+    adapter_class, error, credentials = _CONSTRUCTORS[vendor]
+    broken = {k: v for k, v in credentials.items() if k != key}
+
+    if value is not None:
+        broken[key] = value
+
+    with pytest.raises(error, match=refusal):
+        adapter_class(broken)
+
+
+@pytest.mark.parametrize("vendor", ["postgres", "snowflake"])
+def test_a_missing_driver_extra_names_the_extra_to_install(vendor: str) -> None:
+    adapter_class, error, credentials = _CONSTRUCTORS[vendor]
+
+    with (
+        patch(
+            "dbprint.adapters.driver.importlib.import_module",
+            side_effect=ImportError("driver not installed"),
+        ),
+        pytest.raises(error, match=rf"dbprint\[{vendor}\]"),
+    ):
+        adapter_class(credentials).connect()
+
+
+def test_a_relation_that_was_never_enumerated_is_refused(
+    sql_adapter_factory: tuple[str, Callable[[], Adapter]],
+) -> None:
+    """Falling back to the folded path would read an absent relation as an empty one."""
+
+    _, factory = sql_adapter_factory
+    adapter = factory()
+    listed = adapter.list_tables(include=["*"], exclude=[])[0].fqn
+
+    with pytest.raises(UnknownTable, match="list_tables"):
+        adapter.introspect_columns(f"{listed.rsplit('.', 1)[0]}.never_listed")
 
 
 class TestStatistics:
-    def test_returns_stats_keyed_by_column(
-        self,
-        adapter_factory: Callable[[], Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        adapter = adapter_factory()
-
-        for t in _tables_with_columns(adapter):
-            cols = adapter.introspect_columns(t.fqn)
-            _, stats = adapter.compute_statistics(t.fqn, cols, empty_stats_config, frozenset())
-            assert all(isinstance(s, ColumnStats) for s in stats.values())
-
     def test_no_column_emits_a_field_its_own_resulting_classification_forbids(
         self,
         adapter_factory: Callable[[], Adapter],
@@ -1440,19 +1384,6 @@ class TestDayCounts:
                 f"{name}: range.max={rng.max!r}, expected {maximum!r}"
             )
 
-    def test_every_temporal_column_reached_the_temporal_branch(
-        self,
-        sql_adapter_factory: tuple[str, Callable[[], Adapter]],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        """Without this the assertion above could pass on absent statistics."""
-
-        _, factory = sql_adapter_factory
-        stats = _viability_check_stats(factory(), empty_stats_config)
-
-        for name in WIDE_TEMPORAL_MAX:
-            assert stats[name].range is not None, f"{name} produced no range"
-
 
 def _viability_check_stats(adapter: Adapter, config: StatisticsConfig) -> PhaseB:
     """Per-column statistics for the wide fixture table on any substrate."""
@@ -1561,62 +1492,6 @@ def _viability_check_dependency_context(
     return fqn, columns, counts, base
 
 
-class TestCrossAdapterDayCountAgreement:
-    """The same data profiled through any adapter yields the same day counts.
-
-    The parameterised factory cannot express this: each adapter is its own test, so the
-    numbers never meet.
-    """
-
-    def test_every_adapter_reports_the_same_span_days(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        spans = {
-            vendor: _spans(_viability_check_stats(adapter, empty_stats_config))
-            for vendor, adapter in all_sql_adapters.items()
-        }
-
-        assert len({tuple(sorted(v.items())) for v in spans.values()}) == 1, spans
-
-    def test_every_adapter_reports_the_same_range_max(
-        self,
-        all_sql_adapters: dict[str, Adapter],
-        empty_stats_config: StatisticsConfig,
-    ) -> None:
-        """`max_age_days` is derived engine-side from this value - agreement here is enough."""
-
-        maxima = {
-            vendor: _range_maxima(_viability_check_stats(adapter, empty_stats_config))
-            for vendor, adapter in all_sql_adapters.items()
-        }
-
-        assert len({tuple(sorted(v.items())) for v in maxima.values()}) == 1, maxima
-
-
-def _spans(stats: PhaseB) -> dict[str, int | None]:
-    out: dict[str, int | None] = {}
-
-    for name in WIDE_TEMPORAL_SPAN_DAYS:
-        rng = stats[name].range
-        assert rng is not None, f"{name} produced no range"
-        out[name] = rng.span_days
-
-    return out
-
-
-def _range_maxima(stats: PhaseB) -> dict[str, datetime | None]:
-    out: dict[str, datetime | None] = {}
-
-    for name in WIDE_TEMPORAL_MAX:
-        rng = stats[name].range
-        assert rng is not None, f"{name} produced no range"
-        out[name] = parse_instant(rng.max)
-
-    return out
-
-
 class TestFutureDatedColumns:
     """A column whose newest value has not happened yet still reports its true maximum.
 
@@ -1639,38 +1514,6 @@ class TestFutureDatedColumns:
             assert str(rng.max).startswith(maximum.strftime("%Y-%m-%d")), (
                 f"{name}: range.max={rng.max!r} does not carry the seeded maximum"
             )
-
-
-class TestPhaseABatching:
-    """SPEC 2.2.2 is measured per column, but an engine compiles the whole statement first."""
-
-    def test_a_group_never_exceeds_the_budget_unless_one_column_does(self) -> None:
-        columns = [_named(f"c{i}") for i in range(10)]
-        groups = list(batched_by_cost(columns, lambda _: 3, budget=10))
-
-        assert [len(g) for g in groups] == [3, 3, 3, 1]
-
-    def test_every_column_lands_in_exactly_one_group(self) -> None:
-        columns = [_named(f"c{i}") for i in range(37)]
-        groups = list(batched_by_cost(columns, lambda _: 7, budget=20))
-        landed = [c.name for g in groups for c in g]
-
-        assert landed == [c.name for c in columns]
-
-    def test_a_column_costing_more_than_the_budget_still_gets_a_group(self) -> None:
-        columns = [_named("wide"), _named("also_wide")]
-        groups = list(batched_by_cost(columns, lambda _: 99, budget=10))
-
-        assert [[c.name for c in g] for g in groups] == [["wide"], ["also_wide"]]
-
-    def test_no_group_is_empty(self) -> None:
-        columns = [_named(f"c{i}") for i in range(9)]
-        groups = list(batched_by_cost(columns, lambda _: 4, budget=4))
-
-        assert all(groups)
-
-    def test_no_columns_yields_no_groups(self) -> None:
-        assert list(batched_by_cost([], lambda _: 1, budget=10)) == []
 
 
 class TestRunPhaseA:

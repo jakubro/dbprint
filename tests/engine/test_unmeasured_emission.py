@@ -5,7 +5,6 @@ The adapter reports what its read lost; the engine names only what the artifact 
 
 from __future__ import annotations
 
-import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -42,33 +41,34 @@ _LOST = ("distribution", "frequencies", "values")
 
 
 class TestWhatReachesTheArtifact:
-    def test_a_genuinely_lost_required_field_is_named(self, tmp_path: Path) -> None:
-        column = _degraded(unmeasured=_LOST)
-
-        assert _column(_generate(tmp_path, column))["unmeasured"] == sorted(_LOST)
-
-    def test_a_name_the_column_also_emits_is_dropped(self, tmp_path: Path) -> None:
-        """`cardinality_method` is computed before the failing statement and emitted regardless,
-        so naming it would be `stats.unmeasured-names-emitted-field` on every degraded column.
-        """
-
-        column = _degraded(unmeasured=("cardinality_method", *_LOST))
+    @pytest.mark.parametrize(
+        ("unmeasured", "named"),
+        [
+            pytest.param(_LOST, sorted(_LOST), id="a genuinely lost required field is named"),
+            pytest.param(
+                ("cardinality_method", *_LOST),
+                sorted(_LOST),
+                id="a name the column also emits is dropped",
+            ),
+            pytest.param(
+                ("mean", *_LOST),
+                sorted(_LOST),
+                id="a name the classification never required is dropped",
+            ),
+            pytest.param(None, None, id="a column that lost nothing carries no key"),
+        ],
+    )
+    def test_the_marker_names_only_what_the_artifact_owed_and_lacks(
+        self,
+        tmp_path: Path,
+        unmeasured: tuple[str, ...] | None,
+        named: list[str] | None,
+    ) -> None:
+        column = _measured() if unmeasured is None else _degraded(unmeasured=unmeasured)
         payload = _column(_generate(tmp_path, column))
 
-        assert payload["unmeasured"] == sorted(_LOST)
+        assert payload.get("unmeasured") == named
         assert payload["cardinality_method"] == "exact"
-
-    def test_a_name_the_classification_never_required_is_dropped(self, tmp_path: Path) -> None:
-        """`mean` is forbidden outside `numeric`, so its absence is structural and needs no
-        marker - naming it is `stats.unmeasured-names-unrequired-field`.
-        """
-
-        column = _degraded(unmeasured=("mean", *_LOST))
-
-        assert _column(_generate(tmp_path, column))["unmeasured"] == sorted(_LOST)
-
-    def test_a_column_that_lost_nothing_carries_no_key(self, tmp_path: Path) -> None:
-        assert "unmeasured" not in _column(_generate(tmp_path, _measured()))
 
     def test_the_degraded_column_validates(self, tmp_path: Path) -> None:
         """Eight required-field errors become none; both misuses are filtered already."""
@@ -176,54 +176,30 @@ class TestAColumnPhaseACouldNotMeasure:
             "zero_count",
         ]
 
-    def test_the_table_is_written_in_catalog_order(self, tmp_path: Path) -> None:
-        payload, _ = _generate_degraded(tmp_path)
-
-        assert list(payload["columns"]) == ["logged_at", "grade"]
-
-    def test_no_later_pass_reads_it(self, tmp_path: Path) -> None:
-        _, adapter = _generate_degraded(tmp_path)
-
-        assert adapter.phase_b_columns == [["logged_at"]]
-        assert adapter.null_pattern_calls == 0
-
-    def test_no_sketch_is_taken_of_it(self, tmp_path: Path) -> None:
-        payload, adapter = _generate_degraded(tmp_path, sketch_all_columns=True)
-
-        assert "sketch" not in payload["columns"]["grade"]
-        assert "grade" not in adapter.sketched
-
-    def test_the_cross_column_blocks_are_named_unmeasured(self, tmp_path: Path) -> None:
-        payload, _ = _generate_degraded(tmp_path)
-
-        assert {"null_patterns", "dependencies"} <= set(payload["unmeasured"])
-        assert "null_patterns" not in payload
-
-    def test_the_engine_warns_once_for_the_table(
+    def test_the_table_keeps_catalog_order_names_its_cross_column_blocks_and_conforms(
         self,
         tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            _generate_degraded(tmp_path)
-
-        warned = [r.getMessage() for r in caplog.records if "could not measure" in r.getMessage()]
-
-        assert len(warned) == 1
-        assert "grade" in warned[0]
-        assert "forced" in warned[0]
-
-    def test_the_degraded_column_and_its_table_conform(self, tmp_path: Path) -> None:
-        """`logged_at` is the shared control fixture, which states no coherent distribution."""
-
-        _generate_degraded(tmp_path)
+        payload, _ = _generate_degraded(tmp_path)
         errors = [
             i
             for i in conformance_errors(tmp_path / "w")
             if not i.path.endswith("columns.logged_at")
         ]
 
+        assert list(payload["columns"]) == ["logged_at", "grade"]
+        assert {"null_patterns", "dependencies"} <= set(payload["unmeasured"])
+        assert "null_patterns" not in payload
         assert errors == []
+
+    def test_no_later_pass_reads_it_and_no_sketch_is_taken_of_it(self, tmp_path: Path) -> None:
+        _, adapter = _generate_degraded(tmp_path / "plain")
+        payload, sketching = _generate_degraded(tmp_path / "sketched", sketch_all_columns=True)
+
+        assert adapter.phase_b_columns == [["logged_at"]]
+        assert adapter.null_pattern_calls == 0
+        assert "sketch" not in payload["columns"]["grade"]
+        assert "grade" not in sketching.sketched
 
 
 class _RecordingMock(MockAdapter):

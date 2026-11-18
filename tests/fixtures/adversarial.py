@@ -2,8 +2,7 @@
 has produced a rendering defect.
 
 Generated once per pytest session and re-validated by the conformance validator on every
-build, so the one hand-patched field cannot itself ship malformed. See
-tests/consumer/register.py for the claim each state carries and which surface satisfies it.
+build, so the one hand-patched field cannot itself ship malformed.
 """
 
 from __future__ import annotations

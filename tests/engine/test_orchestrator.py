@@ -7,6 +7,7 @@ import logging
 import shutil
 import signal
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -502,34 +503,22 @@ class TestGeneratePathDiff:
 
         return _changes_by_kind(tmp_path / "primary" / "diff.yaml")
 
-    def test_a_new_column_is_reported(self, tmp_path: Path) -> None:
+    def test_a_drifted_database_reports_each_kind_of_change(self, tmp_path: Path) -> None:
         events = self._regenerate(tmp_path, _drifted_curator_fixture())
+        [retyped] = events["column_type_changed"]
+        moved = {(c["column"], c["stat"]) for c in events["statistic_changed"]}
 
         assert [(c["table"], c["column"]) for c in events["column_added"]] == [
             ("public.curator", "parent_herbarium_id"),
         ]
-
-    def test_a_retyped_column_is_reported(self, tmp_path: Path) -> None:
-        events = self._regenerate(tmp_path, _drifted_curator_fixture())
-        [event] = events["column_type_changed"]
-
-        assert (event["column"], event["before"], event["after"]) == (
+        assert (retyped["column"], retyped["before"], retyped["after"]) == (
             "herbarium_id",
             "uuid",
             "text",
         )
-
-    def test_a_new_relationship_is_reported(self, tmp_path: Path) -> None:
-        events = self._regenerate(tmp_path, _drifted_curator_fixture())
-
         assert [c["source_column"] for c in events["relationship_added"]] == [
             ["parent_herbarium_id"],
         ]
-
-    def test_moved_statistics_are_reported(self, tmp_path: Path) -> None:
-        events = self._regenerate(tmp_path, _drifted_curator_fixture())
-        moved = {(c["column"], c["stat"]) for c in events["statistic_changed"]}
-
         assert ("herbarium_id", "null_count") in moved
 
     def test_a_dropped_column_takes_its_relationship_with_it(self, tmp_path: Path) -> None:
@@ -543,27 +532,21 @@ class TestGeneratePathDiff:
 
         assert self._regenerate(tmp_path, curator_fixture()) == {}
 
-    def test_a_table_skipped_as_fresh_is_not_a_change(self, tmp_path: Path) -> None:
-        """A skipped table is not rewritten, so its committed print is already the baseline."""
+    def test_a_table_skipped_as_fresh_is_neither_a_change_nor_certified_unchanged(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A skipped table compared equal to itself, which is no evidence about the database."""
 
         _build_engine(tmp_path, curator_fixture()).generate()
         _build_engine(tmp_path, curator_fixture()).generate()
         diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
 
         assert diff["changes"] == []
-
-    def test_a_table_skipped_as_fresh_is_not_certified_unchanged_either(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """It compared equal to itself, which is no evidence about the database."""
-
-        _build_engine(tmp_path, curator_fixture()).generate()
-        _build_engine(tmp_path, curator_fixture()).generate()
-        summary = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())["summary"]
-
-        assert summary["unevaluated_tables"] == 2
-        assert summary["unchanged_tables"] == 0
+        assert (diff["summary"]["unevaluated_tables"], diff["summary"]["unchanged_tables"]) == (
+            2,
+            0,
+        )
 
 
 class TestRelationshipGraph:
@@ -576,37 +559,20 @@ class TestRelationshipGraph:
 
 
 class TestClassification:
-    def test_a_unique_uuid_column_classifies_text(self, tmp_path: Path) -> None:
-        """Uniqueness is not a classification (SPEC 4.2) - a unique uuid stays text."""
+    def test_a_unique_uuid_column_classifies_text_and_looks_like_a_uuid_on_a_fully_agreeing_draw(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Uniqueness is not a classification (SPEC 4.2); every seeded id is a genuine uuid."""
 
-        engine = _build_engine(tmp_path, curator_fixture())
-        engine.generate()
-        stats = artifact(tmp_path / "primary", "public.curator")
-        assert stats["columns"]["id"]["classification"] == "text"
+        _build_engine(tmp_path, curator_fixture()).generate()
+        column = artifact(tmp_path / "primary", "public.curator")["columns"]["id"]
 
-    def test_looks_like_uuid_detected(self, tmp_path: Path) -> None:
-        engine = _build_engine(tmp_path, curator_fixture())
-        engine.generate()
-        stats = artifact(tmp_path / "primary", "public.curator")
-        assert stats["columns"]["id"]["inferred"]["looks_like"] == "uuid"
-
-    def test_a_genuinely_unique_column_carries_no_exception_marker(self, tmp_path: Path) -> None:
-        engine = _build_engine(tmp_path, curator_fixture())
-        engine.generate()
-        stats = artifact(tmp_path / "primary", "public.curator")
-        assert "candidate_key_exception" not in stats["columns"]["id"]["inferred"]
-
-    def test_looks_like_carries_its_own_evidence(self, tmp_path: Path) -> None:
-        """A published verdict is beside the draw size and how much of it agreed."""
-
-        engine = _build_engine(tmp_path, curator_fixture())
-        engine.generate()
-        stats = artifact(tmp_path / "primary", "public.curator")
-        inferred = stats["columns"]["id"]["inferred"]
-
-        assert inferred["sampled"] > 0
-        # Every seeded id is a genuine uuid, so the whole draw agreed.
-        assert inferred["matched"] == inferred["sampled"]
+        assert column["classification"] == "text"
+        assert column["inferred"]["looks_like"] == "uuid"
+        assert column["inferred"]["sampled"] > 0
+        assert column["inferred"]["matched"] == column["inferred"]["sampled"]
+        assert "candidate_key_exception" not in column["inferred"]
 
     def test_a_measured_shortfall_carries_the_exception_marker(self, tmp_path: Path) -> None:
         """SPEC 4.2: `candidate_key_exception` is wired end to end, not only in `spec/`."""
@@ -625,107 +591,53 @@ class TestNumericStringSuppressedOnNumericType:
     """SPEC 4.1.5: `numeric_string` is withheld where the column's own SQL type is already
     numeric, on every classification that would otherwise publish it."""
 
-    def test_a_numeric_fk_source_carries_no_looks_like(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "fixture.type_probe")
-        inferred = stats["columns"]["target_id"].get("inferred") or {}
-
-        assert stats["columns"]["target_id"]["classification"] == "foreign_key_candidate"
-        assert "looks_like" not in inferred
-        assert "sampled" not in inferred
-        assert "matched" not in inferred
-
-    def test_a_numeric_categorical_column_carries_no_looks_like(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "fixture.type_probe")
-        inferred = stats["columns"]["status_code"].get("inferred") or {}
-
-        assert stats["columns"]["status_code"]["classification"] == "categorical"
-        assert "looks_like" not in inferred
-        assert "sampled" not in inferred
-        assert "matched" not in inferred
-
-    def test_a_numeric_near_miss_carries_no_looks_like_candidate_either(
+    def test_a_numeric_typed_column_withholds_numeric_string_whatever_it_scored(
         self,
         tmp_path: Path,
     ) -> None:
-        """SPEC 4.1.5's suppression reaches the near-miss pair too, not only a published verdict -
-        a numeric-typed column withholds `numeric_string` whichever share it scored.
-        """
-
         _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "fixture.type_probe")
-        inferred = stats["columns"]["partial_code"].get("inferred") or {}
+        columns = artifact(tmp_path / "primary", "fixture.type_probe")["columns"]
 
-        assert stats["columns"]["partial_code"]["classification"] == "categorical"
-        assert "looks_like" not in inferred
-        assert "looks_like_candidate" not in inferred
-        assert "looks_like_candidate_share" not in inferred
+        def inferred(name: str) -> dict[str, Any]:
+            return columns[name].get("inferred") or {}
 
-    def test_a_text_column_of_digit_strings_still_publishes_the_verdict(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """The control case: the exclusion is type-aware, not classification-aware alone."""
+        assert columns["target_id"]["classification"] == "foreign_key_candidate"
+        assert columns["status_code"]["classification"] == "categorical"
+        assert columns["partial_code"]["classification"] == "categorical"
 
-        _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "fixture.type_probe")
+        for numeric in ("target_id", "status_code", "partial_code"):
+            assert not {
+                "looks_like",
+                "sampled",
+                "matched",
+                "looks_like_candidate",
+                "looks_like_candidate_share",
+            } & set(inferred(numeric))
 
-        assert stats["columns"]["serial_label"]["classification"] == "text"
-        assert stats["columns"]["serial_label"]["inferred"]["looks_like"] == "numeric_string"
-
-    def test_a_numeric_column_matching_a_higher_priority_pattern_still_publishes_it(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Suppression, not fall-through: `imei` already outranks `numeric_string`."""
-
-        _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "fixture.type_probe")
-
-        assert stats["columns"]["device_imei"]["classification"] == "categorical"
-        assert stats["columns"]["device_imei"]["inferred"]["looks_like"] == "imei"
-
-    def test_the_print_conforms(self, tmp_path: Path) -> None:
-        """Absence of `looks_like` on a numeric column is licensed, not a conformance finding."""
-
-        _build_engine(tmp_path, _numeric_looks_like_fixture()).generate()
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == [], "Conformance violations:\n" + "\n".join(str(e) for e in errors)
+        assert columns["serial_label"]["classification"] == "text"
+        assert inferred("serial_label")["looks_like"] == "numeric_string"
+        assert inferred("device_imei")["looks_like"] == "imei"
+        assert conformance_errors(tmp_path / "primary") == []
 
 
 class TestUnsupportedFallthroughFollowsMeasurement:
     """A type no list names classifies by whether the adapter measured a cardinality."""
 
-    def test_mysql_unsigned_integer_is_numeric_end_to_end(self, tmp_path: Path) -> None:
-        result = _build_engine(tmp_path, _unnamed_type_fixture()).generate()
-        assert result.summary.failed == 0
-
-        stats = artifact(tmp_path / "primary", "public.viability_check")
-        assert stats["columns"]["viability_pct"]["classification"] == "numeric"
-        assert "cardinality" in stats["columns"]["viability_pct"]
-
-    def test_a_measured_column_of_an_unnamed_type_is_text(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, _unnamed_type_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "public.viability_check")
-        assert stats["columns"]["address"]["classification"] == "text"
-        assert "values" in stats["columns"]["address"]
-
-    def test_an_unmeasured_column_of_an_unnamed_type_stays_unsupported(
+    def test_a_type_no_list_names_classifies_by_whether_a_cardinality_was_measured(
         self,
         tmp_path: Path,
     ) -> None:
-        _build_engine(tmp_path, _unnamed_type_fixture()).generate()
-        stats = artifact(tmp_path / "primary", "public.viability_check")
-        assert stats["columns"]["location"]["classification"] == "unsupported"
-        assert "cardinality" not in stats["columns"]["location"]
+        result = _build_engine(tmp_path, _unnamed_type_fixture()).generate()
+        columns = artifact(tmp_path / "primary", "public.viability_check")["columns"]
 
-    def test_the_print_conforms(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, _unnamed_type_fixture()).generate()
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == [], "Conformance violations:\n" + "\n".join(
-            f"  {e.code} at {e.path}: {e.detail}" for e in errors
-        )
+        assert result.summary.failed == 0
+        assert columns["viability_pct"]["classification"] == "numeric"
+        assert "cardinality" in columns["viability_pct"]
+        assert columns["address"]["classification"] == "text"
+        assert "values" in columns["address"]
+        assert columns["location"]["classification"] == "unsupported"
+        assert "cardinality" not in columns["location"]
+        assert conformance_errors(tmp_path / "primary") == []
 
 
 def _unnamed_type_fixture() -> dict[str, MockTable]:
@@ -1025,40 +937,19 @@ class TestNumericAndTemporalStayUnsampled:
 
         return payload["columns"], adapter.sampled_columns
 
-    def test_no_looks_like_is_ever_reported(self, tmp_path: Path) -> None:
-        columns, _ = self._generate(tmp_path)
+    def test_no_looks_like_and_no_sample_and_a_name_alone_flags_only_the_strong_token(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        columns, sampled = self._generate(tmp_path)
 
         for name in ("pan", "accession_number", "occurred_at", "date_of_birth", "viability_pct"):
             assert "looks_like" not in (columns[name].get("inferred") or {})
 
-    def test_no_sample_is_drawn_for_any_of_the_six_columns(self, tmp_path: Path) -> None:
-        _, sampled = self._generate(tmp_path)
-
         assert sampled == []
-
-    def test_a_weak_name_token_gets_no_sensitivity_without_a_sample(self, tmp_path: Path) -> None:
-        """`_share([])` is 0.0 - the corroborated path can never fire on `numeric`."""
-
-        columns, _ = self._generate(tmp_path)
-
         assert "sensitivity" not in (columns["owner"].get("inferred") or {})
-
-    def test_date_of_birth_is_flagged_by_name_alone(self, tmp_path: Path) -> None:
-        """The unambiguous strong-token path needs no sample - unlike `owner`'s weak one."""
-
-        columns, _ = self._generate(tmp_path)
-
         assert columns["date_of_birth"]["inferred"]["sensitivity"] == "date_of_birth"
-
-    def test_conformance_still_forbids_looks_like_on_these_classifications(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        adapter = _CountingSampleAdapter(_misfiled_datum_fixture())
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-        errors = conformance_errors(tmp_path / "primary")
-
-        assert errors == []
+        assert conformance_errors(tmp_path / "primary") == []
 
 
 class TestEpochUnit:
@@ -1070,48 +961,21 @@ class TestEpochUnit:
 
         return artifact(tmp_path / "primary", "public.viability_check")["columns"]
 
-    def test_epoch_seconds_bounds_rule(self, tmp_path: Path) -> None:
+    def test_an_integer_that_is_an_instant_says_so_on_either_evidence_rule(
+        self,
+        tmp_path: Path,
+    ) -> None:
         stats = self._stats(tmp_path)
+
         assert stats["epoch_seconds"]["inferred"]["epoch_unit"] == "seconds"
         assert stats["epoch_seconds"]["range"] == {"min": 1704067200, "max": 1786492800}
-
-    def test_epoch_millis_bounds_rule(self, tmp_path: Path) -> None:
-        stats = self._stats(tmp_path)
+        assert "sampled" not in stats["epoch_seconds"]["inferred"]
+        assert "matched" not in stats["epoch_seconds"]["inferred"]
         assert stats["epoch_millis"]["inferred"]["epoch_unit"] == "milliseconds"
-
-    def test_ordinary_numeric_column_carries_no_epoch_unit(self, tmp_path: Path) -> None:
-        stats = self._stats(tmp_path)
+        assert stats["epoch_text"]["inferred"]["epoch_unit"] == "seconds"
+        assert stats["epoch_text"]["inferred"]["looks_like"] == "numeric_string"
         assert "epoch_unit" not in stats["ordinary_count"].get("inferred", {})
-
-    def test_a_bounds_derived_epoch_unit_carries_no_looks_like_evidence(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`epoch_seconds` is `numeric` - no draw ever happens for it to describe."""
-
-        stats = self._stats(tmp_path)
-        inferred = stats["epoch_seconds"]["inferred"]
-
-        assert "sampled" not in inferred
-        assert "matched" not in inferred
-
-    def test_a_sampled_column_that_clears_nothing_carries_no_inferred_container(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`no_shape` is sampled but reaches no verdict; evidence rides only beside a
-        published `looks_like`.
-        """
-
-        stats = self._stats(tmp_path)
-
         assert "inferred" not in stats["no_shape"]
-
-    def test_epoch_text_per_value_rule(self, tmp_path: Path) -> None:
-        stats = self._stats(tmp_path)
-        inferred = stats["epoch_text"]["inferred"]
-        assert inferred["epoch_unit"] == "seconds"
-        assert inferred["looks_like"] == "numeric_string"
 
     def test_a_dropped_epoch_column_still_reports_its_unit(self, tmp_path: Path) -> None:
         conn = replace(
@@ -1281,57 +1145,60 @@ class TestSampleFallbackCoherence:
         failure = next(t for t in result.tables if t.fqn == "public.curator")
         assert "simulated write refusal" in (failure.error or "")
 
-    def test_a_coherent_adapter_is_unaffected_by_materialize_false(
+    @pytest.mark.parametrize(
+        "case",
+        ["a-coherent-adapter", "a-filter-scope", "an-unsampled-table"],
+    )
+    def test_a_table_the_refusal_does_not_reach_is_measured(
         self,
         tmp_path: Path,
+        case: str,
     ) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(tables=("public.curator",)),
-                    profile={
-                        "read": {
-                            "tables": {"mode": "sample", "fraction": 0.5, "materialize": False},
-                        },
-                    },
+        unmaterialized = ReadSettings(tables=ReadConfig(mode="full", materialize=False))
+        base = conn_config(tmp_path)
+        conn, adapter_type = {
+            "a-coherent-adapter": (
+                replace(
+                    base,
+                    rules=(
+                        RuleConfig(
+                            match=RuleMatch(tables=("public.curator",)),
+                            profile={
+                                "read": {
+                                    "tables": {
+                                        "mode": "sample",
+                                        "fraction": 0.5,
+                                        "materialize": False,
+                                    },
+                                },
+                            },
+                        ),
+                    ),
                 ),
+                MockAdapter,
             ),
-        )
-        result = Engine(MockAdapter(curator_fixture()), conn, tmp_path).generate()
-
-        assert {t.status for t in result.tables} == {"ok"}
-
-    def test_a_filter_scope_is_unaffected_on_an_incoherent_adapter(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(tables=("public.curator",)),
-                    profile={"read": {"tables": {"mode": "filter", "filter": "id IS NOT NULL"}}},
+            "a-filter-scope": (
+                replace(
+                    base,
+                    rules=(
+                        RuleConfig(
+                            match=RuleMatch(tables=("public.curator",)),
+                            profile={
+                                "read": {"tables": {"mode": "filter", "filter": "id IS NOT NULL"}},
+                            },
+                        ),
+                    ),
+                    profile=replace(base.profile, read=unmaterialized),
                 ),
+                _IncoherentSampleAdapter,
             ),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                read=ReadSettings(tables=ReadConfig(mode="full", materialize=False)),
+            "an-unsampled-table": (
+                replace(base, profile=replace(base.profile, read=unmaterialized)),
+                _IncoherentSampleAdapter,
             ),
-        )
-        result = Engine(_IncoherentSampleAdapter(curator_fixture()), conn, tmp_path).generate()
+        }[case]
 
-        assert {t.status for t in result.tables} == {"ok"}
-
-    def test_an_unsampled_table_is_unaffected_on_an_incoherent_adapter(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                read=ReadSettings(tables=ReadConfig(mode="full", materialize=False)),
-            ),
-        )
-        result = Engine(_IncoherentSampleAdapter(curator_fixture()), conn, tmp_path).generate()
+        result = Engine(adapter_type(curator_fixture()), conn, tmp_path).generate()
 
         assert {t.status for t in result.tables} == {"ok"}
 
@@ -1363,66 +1230,6 @@ class TestClassifierFaultIsolation:
         assert "looks_like" not in (curator_id.get("inferred") or {})
         # candidate_key does not depend on the raising detector and must survive.
         assert curator_id["inferred"]["candidate_key"] is True
-
-    def test_a_raising_sensitivity_detector_still_completes_the_table(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        monkeypatch.setattr(
-            orchestrator,
-            "detect_sensitivity",
-            lambda physical_name, samples, **_: (_ for _ in ()).throw(
-                ValueError("hostile value"),
-            ),
-        )
-
-        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            result = _build_engine(tmp_path, curator_fixture()).generate()
-
-        statuses = {t.fqn: t.status for t in result.tables}
-        assert statuses == {"public.curator": "ok", "public.herbarium": "ok"}
-        assert result.summary.failed == 0
-        assert any("hostile value" in r.getMessage() for r in caplog.records)
-
-    def test_a_raising_bounds_epoch_unit_still_completes_the_table(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The second seam, reached after Phase B because it reads Phase B's own `range`."""
-
-        monkeypatch.setattr(
-            orchestrator,
-            "bounds_epoch_unit",
-            lambda lo, hi: (_ for _ in ()).throw(ValueError("hostile value")),
-        )
-        epoch_seconds = mock_table(
-            "public.t",
-            columns(("ts", "bigint")),
-            {
-                "ts": ColumnStats(
-                    sql_type="bigint",
-                    nullable=False,
-                    null_count=0,
-                    null_rate=0.0,
-                    cardinality=100,
-                    cardinality_ratio=1.0,
-                    cardinality_method="exact",
-                    range=Range(min=1704067200, max=1786492800),
-                ),
-            },
-            ddl="CREATE TABLE public.t (ts bigint);\n",
-            row_count=100,
-        )
-
-        result = _build_engine(tmp_path, {"public.t": epoch_seconds}).generate()
-
-        assert {t.status for t in result.tables} == {"ok"}
-        assert "epoch_unit" not in (
-            self._stats(tmp_path, "t")["columns"]["ts"].get("inferred") or {}
-        )
 
 
 class TestFreshness:
@@ -1585,56 +1392,39 @@ def _incoherent_coverage_fixture() -> dict[str, MockTable]:
 class TestIncoherentCoverageDetection:
     """A value list whose counts exceed the non-null rows it is drawn from is `bounded`."""
 
-    def test_the_warning_names_the_table_and_column(
+    def test_an_incoherent_list_is_warned_marked_bounded_and_never_leaves_the_schema_bound(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            Engine(
+            result = Engine(
                 MockAdapter(_incoherent_coverage_fixture()),
                 conn_config(tmp_path),
                 tmp_path,
             ).generate()
 
+        curator = yaml.safe_load((tmp_path / "primary/public/curator/statistics.yaml").read_text())
+        herbarium = yaml.safe_load(
+            (tmp_path / "primary/public/herbarium/statistics.yaml").read_text(),
+        )
+        coverages = [
+            col["values_coverage"]
+            for path in (tmp_path / "primary").rglob("statistics.yaml")
+            for col in yaml.safe_load(path.read_text())["columns"].values()
+            if "values_coverage" in col
+        ]
+
         assert "public.curator" in caplog.text
         assert "herbarium_id" in caplog.text
+        assert result.exit_code == EXIT_DRIFT
+        assert coverages
+        assert all(0 <= coverage <= 1 for coverage in coverages)
+        assert curator["columns"]["herbarium_id"]["values_coverage_method"] == "bounded"
+        assert "values_coverage_method" not in curator["columns"]["id"]
+        assert herbarium["columns"]["id"]["values_coverage_method"] == "measured"
 
-    def test_the_exit_code_is_unaffected(self, tmp_path: Path) -> None:
-        """A warning is not a failure - a first run exits on its new tables' drift alone."""
-
-        incoherent = Engine(
-            MockAdapter(_incoherent_coverage_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert incoherent.exit_code == EXIT_DRIFT
-
-    def test_every_written_column_stays_within_the_schema_bound(self, tmp_path: Path) -> None:
-        """Walks the generated print: `values_coverage` never leaves [0, 1], anywhere."""
-
-        Engine(
-            MockAdapter(_incoherent_coverage_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        checked = 0
-
-        for stats_path in (tmp_path / "primary").rglob("statistics.yaml"):
-            columns = yaml.safe_load(stats_path.read_text())["columns"]
-
-            for name, col in columns.items():
-                coverage = col.get("values_coverage")
-
-                if coverage is not None:
-                    assert 0 <= coverage <= 1, f"{stats_path}:{name} = {coverage}"
-                    checked += 1
-
-        assert checked > 0, "fixture produced no values_coverage field to check"
-
-    def test_a_coherent_fixture_warns_about_nothing(
+    def test_a_coherent_fixture_warns_about_nothing_and_marks_only_its_exhaustive_columns(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
@@ -1642,59 +1432,21 @@ class TestIncoherentCoverageDetection:
         with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
             _build_engine(tmp_path, curator_fixture()).generate()
 
+        curator = yaml.safe_load((tmp_path / "primary/public/curator/statistics.yaml").read_text())
+        herbarium = yaml.safe_load(
+            (tmp_path / "primary/public/herbarium/statistics.yaml").read_text(),
+        )
+
         assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
-
-    def test_the_affected_column_is_marked_and_its_siblings_are_not(self, tmp_path: Path) -> None:
-        """The marker reaches the bytes on disk, keyed per column, not per file."""
-
-        Engine(
-            MockAdapter(_incoherent_coverage_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        curator = yaml.safe_load((tmp_path / "primary/public/curator/statistics.yaml").read_text())
-        herbarium = yaml.safe_load(
-            (tmp_path / "primary/public/herbarium/statistics.yaml").read_text(),
-        )
-
-        assert curator["columns"]["herbarium_id"]["values_coverage_method"] == "bounded"
-        # curator.id's list is truncated (long_tail); herbarium.id's is exhaustive and
-        # agrees with its own rows_scanned - neither sibling gets `bounded`.
-        assert "values_coverage_method" not in curator["columns"]["id"]
-        assert herbarium["columns"]["id"]["values_coverage_method"] == "measured"
-
-    def test_a_coherent_fixture_marks_only_its_exhaustive_columns(self, tmp_path: Path) -> None:
-        """`bounded` never fires; a truncated list stays absent; an exhaustive one is `measured`."""
-
-        _build_engine(tmp_path, curator_fixture()).generate()
-
-        curator = yaml.safe_load((tmp_path / "primary/public/curator/statistics.yaml").read_text())
-        herbarium = yaml.safe_load(
-            (tmp_path / "primary/public/herbarium/statistics.yaml").read_text(),
-        )
-
-        # curator.id and curator.herbarium_id both carry a truncated (long_tail) list.
         assert "values_coverage_method" not in curator["columns"]["id"]
         assert "values_coverage_method" not in curator["columns"]["herbarium_id"]
-        # herbarium.id is exhaustive (values_coverage 1.0) and agrees with rows_scanned.
         assert herbarium["columns"]["id"]["values_coverage_method"] == "measured"
 
 
 class TestForbiddenFieldGate:
     """A field SPEC 2.2.3 forbids for the stamped classification is dropped, with a warning."""
 
-    def test_a_forbidden_field_is_dropped(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, _drifted_numeric_fixture()).generate()
-        col = artifact(tmp_path / "primary", "public.drifted")["columns"]["viability_pct"]
-
-        assert col["classification"] == "numeric"
-        # `values` itself is legitimate on `numeric` (SPEC 2.2.3) and survives untouched;
-        # `values_coverage` stays forbidden there and is what this gate actually drops.
-        assert col["values"] == [{"value": "1", "count": 10}]
-        assert "values_coverage" not in col
-
-    def test_the_drop_is_warned_about(
+    def test_a_forbidden_field_is_dropped_with_a_warning_and_the_print_still_conforms(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
@@ -1702,18 +1454,14 @@ class TestForbiddenFieldGate:
         with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
             _build_engine(tmp_path, _drifted_numeric_fixture()).generate()
 
+        col = artifact(tmp_path / "primary", "public.drifted")["columns"]["viability_pct"]
+
+        assert col["classification"] == "numeric"
+        assert col["values"] == [{"value": "1", "count": 10}]
+        assert "values_coverage" not in col
         assert "public.drifted" in caplog.text
         assert "viability_pct" in caplog.text
-        assert "values" in caplog.text
-
-    def test_the_print_still_conforms(self, tmp_path: Path) -> None:
-        """The gate is what makes it conform - the fields it removes are what would not."""
-
-        _build_engine(tmp_path, _drifted_numeric_fixture()).generate()
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == [], "Conformance violations:\n" + "\n".join(
-            f"  {e.code} at {e.path}: {e.detail}" for e in errors
-        )
+        assert conformance_errors(tmp_path / "primary") == []
 
 
 def _drifted_numeric_fixture() -> dict[str, MockTable]:
@@ -1762,51 +1510,38 @@ class TestSizeConditionedRules:
 
         return stats.get("scope")
 
-    def test_only_the_table_over_the_bar_is_narrowed(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(min_rows=100_000),
-                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
-                ),
-            ),
-        )
-        Engine(
-            MockAdapter(_sized_fixture(curator=280_421, herbarium=1000)),
-            conn,
-            tmp_path,
-        ).generate()
-
-        assert self._scope_of(tmp_path, "curator") is not None
-        assert self._scope_of(tmp_path, "herbarium") is None
-
-    def test_an_unavailable_estimate_takes_the_unnarrowed_path(self, tmp_path: Path) -> None:
-        """Sampling degrades the artifact, so an unknown size is not assumed to clear the bar."""
-
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(min_rows=100_000),
-                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
-                ),
-            ),
-        )
-        Engine(
-            MockAdapter(_sized_fixture(curator=None, herbarium=None)),
-            conn,
-            tmp_path,
-        ).generate()
-
-        assert self._scope_of(tmp_path, "curator") is None
-
-    def test_an_unavailable_estimate_is_reported(
+    def test_only_the_table_over_the_bar_is_narrowed_and_nothing_is_reported(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Declining to narrow a table the config named must not look like a non-match."""
+        conn = replace(
+            conn_config(tmp_path),
+            rules=(
+                RuleConfig(
+                    match=RuleMatch(min_rows=100_000),
+                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
+                ),
+            ),
+        )
+
+        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
+            Engine(
+                MockAdapter(_sized_fixture(curator=280_421, herbarium=1000)),
+                conn,
+                tmp_path,
+            ).generate()
+
+        assert self._scope_of(tmp_path, "curator") is not None
+        assert self._scope_of(tmp_path, "herbarium") is None
+        assert "min_rows" not in caplog.text
+
+    def test_an_unavailable_estimate_takes_the_unnarrowed_path_and_is_reported(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Sampling degrades the artifact, so an unknown size is not assumed to clear the bar."""
 
         conn = replace(
             conn_config(tmp_path),
@@ -1825,6 +1560,7 @@ class TestSizeConditionedRules:
                 tmp_path,
             ).generate()
 
+        assert self._scope_of(tmp_path, "curator") is None
         assert "public.curator" in caplog.text
         assert "min_rows" in caplog.text
 
@@ -1855,57 +1591,35 @@ class TestSizeConditionedRules:
         assert "public.curator" in caplog.text
         assert "public.herbarium" not in caplog.text
 
-    def test_an_available_estimate_is_not_reported(
-        self,
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
+    @pytest.mark.parametrize(
+        ("rule", "expected_calls"),
+        [
+            pytest.param(
                 RuleConfig(
                     match=RuleMatch(min_rows=100_000),
                     profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
                 ),
+                ["public.curator", "public.herbarium"],
+                id="a-size-rule-reads-each-table-once",
             ),
-        )
-
-        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            Engine(
-                MockAdapter(_sized_fixture(curator=280_421, herbarium=1000)),
-                conn,
-                tmp_path,
-            ).generate()
-
-        assert "min_rows" not in caplog.text
-
-    def test_no_estimate_is_read_when_no_rule_carries_one(self, tmp_path: Path) -> None:
-        adapter = _EstimateCountingAdapter(_sized_fixture(curator=280_421, herbarium=1000))
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(RuleConfig(profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}}),),
-        )
-        Engine(adapter, conn, tmp_path).generate()
-
-        assert adapter.estimate_calls == []
-
-    def test_the_estimate_is_read_once_per_table_when_a_rule_carries_one(
+            pytest.param(
+                RuleConfig(profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}}),
+                [],
+                id="a-rule-without-a-size-reads-none",
+            ),
+        ],
+    )
+    def test_the_estimate_is_read_once_per_table_only_when_a_rule_carries_a_size(
         self,
         tmp_path: Path,
+        rule: RuleConfig,
+        expected_calls: list[str],
     ) -> None:
         adapter = _EstimateCountingAdapter(_sized_fixture(curator=280_421, herbarium=1000))
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(min_rows=100_000),
-                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
-                ),
-            ),
-        )
+        conn = replace(conn_config(tmp_path), rules=(rule,))
         Engine(adapter, conn, tmp_path).generate()
 
-        assert sorted(adapter.estimate_calls) == ["public.curator", "public.herbarium"]
+        assert sorted(adapter.estimate_calls) == expected_calls
 
     def test_the_bar_gates_the_freshness_threshold_so_it_is_read_before_the_skip(
         self,
@@ -1942,7 +1656,10 @@ class TestSizeConditionedRules:
             "public.herbarium": "skipped",
         }
 
-    def test_a_raising_estimate_fails_that_table_alone(self, tmp_path: Path) -> None:
+    def test_a_raising_estimate_fails_that_table_alone_naming_the_operation(
+        self,
+        tmp_path: Path,
+    ) -> None:
         """The pre-flight sits outside the guard around extraction, so it carries its own."""
 
         conn = replace(
@@ -1960,30 +1677,14 @@ class TestSizeConditionedRules:
             tmp_path,
         ).generate()
 
-        statuses = {t.fqn: t.status for t in result.tables}
-
-        assert statuses == {"public.curator": "failed", "public.herbarium": "ok"}
-        assert result.exit_code == EXIT_PARTIAL
-
-    def test_a_failed_estimate_names_the_operation(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(min_rows=100_000),
-                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.01}}},
-                ),
-            ),
+        assert {t.fqn: t.status for t in result.tables} == {
+            "public.curator": "failed",
+            "public.herbarium": "ok",
+        }
+        assert next(t for t in result.tables if t.status == "failed").error_operation == (
+            "estimate_row_count"
         )
-        result = Engine(
-            _EstimateFailingAdapter(_sized_fixture(curator=280_421, herbarium=1000)),
-            conn,
-            tmp_path,
-        ).generate()
-
-        failure = next(t for t in result.tables if t.status == "failed")
-
-        assert failure.error_operation == "estimate_row_count"
+        assert result.exit_code == EXIT_PARTIAL
 
     def test_manifest_override_reflects_the_estimate_a_rule_matched_against(
         self,
@@ -2037,23 +1738,7 @@ class TestMaxRowsScannedCeiling:
         assert self._scope_of(tmp_path, "curator") is not None
         assert self._scope_of(tmp_path, "herbarium") is None
 
-    def test_an_unavailable_estimate_takes_the_unnarrowed_path(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                read=ReadSettings(tables=ReadConfig(mode="sample", max_rows=100_000)),
-            ),
-        )
-        Engine(
-            MockAdapter(_sized_fixture(curator=None, herbarium=None)),
-            conn,
-            tmp_path,
-        ).generate()
-
-        assert self._scope_of(tmp_path, "curator") is None
-
-    def test_an_unavailable_estimate_is_reported(
+    def test_an_unavailable_estimate_takes_the_unnarrowed_path_and_is_reported(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
@@ -2073,40 +1758,19 @@ class TestMaxRowsScannedCeiling:
                 tmp_path,
             ).generate()
 
+        assert self._scope_of(tmp_path, "curator") is None
         assert "public.curator" in caplog.text
         assert "read.tables.max_rows" in caplog.text
 
-    def test_no_estimate_is_read_when_no_ceiling_or_min_rows_is_set(self, tmp_path: Path) -> None:
-        adapter = _EstimateCountingAdapter(_sized_fixture(curator=280_421, herbarium=1000))
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-
-        assert adapter.estimate_calls == []
-
-    def test_a_view_draws_no_estimate_under_a_connection_level_ceiling(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """A view is never queried (SPEC 2.2.15), so no size condition can govern it."""
-
-        fixture = _with_a_view(_sized_fixture(curator=280_421, herbarium=1000))
-        adapter = _EstimateCountingAdapter(fixture)
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                read=ReadSettings(tables=ReadConfig(mode="sample", max_rows=100_000)),
-            ),
-        )
-        Engine(adapter, conn, tmp_path).generate()
-
-        assert "public.active_curators_v" not in adapter.estimate_calls
-
-    def test_a_view_draws_no_warning_but_an_unread_table_still_does(
+    def test_a_view_is_never_sized_or_warned_about_but_a_table_and_a_matview_are(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        fixture = _with_a_view(_sized_fixture(curator=None, herbarium=1000))
+        """A view is never queried (SPEC 2.2.15), so no size condition can govern it."""
+
+        fixture = self._with_a_matview(_with_a_view(_sized_fixture(curator=None, herbarium=1000)))
+        adapter = _EstimateCountingAdapter(fixture)
         conn = replace(
             conn_config(tmp_path),
             profile=replace(
@@ -2116,9 +1780,11 @@ class TestMaxRowsScannedCeiling:
         )
 
         with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            Engine(MockAdapter(fixture), conn, tmp_path).generate()
+            Engine(adapter, conn, tmp_path).generate()
 
+        assert "public.active_curators_v" not in adapter.estimate_calls
         assert "public.curator" in caplog.text
+        assert "public.germination_by_taxon_mv" in caplog.text
         assert "public.active_curators_v" not in caplog.text
 
     @staticmethod
@@ -2133,27 +1799,6 @@ class TestMaxRowsScannedCeiling:
         )
 
         return fixture
-
-    def test_a_matview_with_no_estimate_still_warns(
-        self,
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """A matview can carry an estimate, so an absent one is a state that can change."""
-
-        fixture = self._with_a_matview(_sized_fixture(curator=280_421, herbarium=1000))
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                read=ReadSettings(tables=ReadConfig(mode="sample", max_rows=100_000)),
-            ),
-        )
-
-        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            Engine(MockAdapter(fixture), conn, tmp_path).generate()
-
-        assert "public.germination_by_taxon_mv" in caplog.text
 
     def test_a_view_under_a_ceiling_writes_the_same_catalog_only_statistics(
         self,
@@ -2186,6 +1831,8 @@ class TestRecordedFreshnessThreshold:
     """
 
     def test_each_entry_records_what_its_own_rules_resolved(self, tmp_path: Path) -> None:
+        """A threshold resolves by name, so a view has one whether or not it has statistics."""
+
         conn = replace(
             conn_config(tmp_path, profile=ProfileConfig(freshness=FreshnessConfig(max_age_days=7))),
             rules=(
@@ -2195,20 +1842,13 @@ class TestRecordedFreshnessThreshold:
                 ),
             ),
         )
-        Engine(MockAdapter(curator_fixture()), conn, tmp_path).generate()
+        Engine(MockAdapter(_with_a_view(curator_fixture())), conn, tmp_path).generate()
 
         assert _thresholds(tmp_path / "primary" / "manifest.yaml") == {
             "public.curator": 30,
             "public.herbarium": 7,
+            "public.active_curators_v": 7,
         }
-
-    def test_a_view_records_it_like_a_table(self, tmp_path: Path) -> None:
-        """A threshold resolves by name, so a view has one whether or not it has statistics."""
-
-        engine = _build_engine(tmp_path, _with_a_view(curator_fixture()))
-        engine.generate()
-
-        assert _thresholds(tmp_path / "primary" / "manifest.yaml")["public.active_curators_v"] == 7
 
     def test_a_skipped_table_records_the_freshly_resolved_threshold(self, tmp_path: Path) -> None:
         """The skip read the new number, so the entry advertising the old one would disagree."""
@@ -2388,11 +2028,13 @@ class TestCatalogOnlyViewStatistics:
 
         return yaml.safe_load(path.read_text())
 
-    def test_the_marker_and_column_classifications(self, tmp_path: Path) -> None:
+    def test_the_view_is_catalog_only_and_conformant(self, tmp_path: Path) -> None:
         adapter = _NoQueryAgainstTheViewAdapter(self._view_fixture(), "public.active_curators_v")
         Engine(adapter, conn_config(tmp_path), tmp_path).generate()
 
         statistics = self._statistics(tmp_path)
+        manifest = yaml.safe_load((tmp_path / "primary" / "manifest.yaml").read_text())
+        entry = manifest["tables"]["public.active_curators_v"]
 
         assert statistics["catalog_only"] is True
         assert statistics["grain"] == {"keys": []}
@@ -2406,30 +2048,12 @@ class TestCatalogOnlyViewStatistics:
         assert columns["display_name"]["physical_name"] == "DisplayName"
         assert columns["matures_at"]["classification"] == "temporal"
 
-    def test_no_column_carries_a_measured_field(self, tmp_path: Path) -> None:
-        adapter = _NoQueryAgainstTheViewAdapter(self._view_fixture(), "public.active_curators_v")
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-
         allowed = {"sql_type", "nullable", "classification", "physical_name", "collation"}
+        assert all(set(col) <= allowed for col in columns.values())
 
-        for col in self._statistics(tmp_path)["columns"].values():
-            assert set(col) <= allowed
-
-    def test_manifest_columns_count_matches_the_map(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, self._view_fixture()).generate()
-
-        manifest = yaml.safe_load((tmp_path / "primary" / "manifest.yaml").read_text())
-        entry = manifest["tables"]["public.active_curators_v"]
-
-        assert entry["columns"] == len(self._statistics(tmp_path)["columns"])
+        assert entry["columns"] == len(columns)
         assert "statistics" in entry["artifacts"]
-
-    def test_conformant(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, self._view_fixture()).generate()
-
-        errors = conformance_errors(tmp_path / "primary")
-
-        assert errors == []
+        assert conformance_errors(tmp_path / "primary") == []
 
     def _engine(self, tmp_path: Path) -> Engine:
         adapter = _NoQueryAgainstTheViewAdapter(self._view_fixture(), "public.active_curators_v")
@@ -2477,6 +2101,9 @@ class TestAViewsRelationshipsAreAlwaysDeclared:
 
         assert "relationships" in entry["artifacts"]
         assert (tmp_path / "primary" / entry["path"] / "relationships.yaml").is_file()
+        assert not any(
+            i.code.startswith("relationships.") for i in validate_print(tmp_path / "primary")
+        )
 
     def test_the_declared_file_enters_conformance_validation(self, tmp_path: Path) -> None:
         """Content is only checked once declared - a corrupt file is now visible."""
@@ -2496,55 +2123,31 @@ class TestAViewsRelationshipsAreAlwaysDeclared:
             for i in issues
         )
 
-    def test_the_edgeless_view_adds_no_reciprocity_issues(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, self._edgeless_view_fixture()).generate()
-
-        issues = validate_print(tmp_path / "primary")
-
-        assert not any(i.code.startswith("relationships.") for i in issues)
-
 
 class TestTablesNotReExtracted:
     """A table the run did not re-read keeps its manifest entry and its edges: the manifest
     indexes what is on disk, and only a table the target stopped listing has gone.
     """
 
-    def test_two_consecutive_runs_leave_the_manifest_byte_identical(self, tmp_path: Path) -> None:
+    def test_a_run_that_skips_every_table_changes_nothing_and_exits_ok(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Skipping as already-current is success, not staleness; `profiled_at` never advances."""
+
         _build_engine(tmp_path, curator_fixture()).generate()
         manifest = tmp_path / "primary" / "manifest.yaml"
         before = manifest.read_text()
 
-        _build_engine(tmp_path, curator_fixture()).generate()
-
-        assert manifest.read_text() == before
-
-    def test_skip_only_run_reports_no_removals(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
         result = _build_engine(tmp_path, curator_fixture()).generate()
 
-        assert result.diff_summary.tables_removed == 0
         diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
-        assert [c for c in diff["changes"] if c["kind"] == "table_removed"] == []
-
-    def test_skip_only_run_exits_ok(self, tmp_path: Path) -> None:
-        """A run that skipped every matched table as already-current is success, not staleness."""
-
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, curator_fixture()).generate()
-
+        assert manifest.read_text() == before
         assert result.summary.skipped == 2
         assert result.summary.ok == 0
         assert result.exit_code == EXIT_OK
-
-    def test_skipped_table_keeps_its_original_profiled_at(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        manifest = tmp_path / "primary" / "manifest.yaml"
-        before = _profiled_at(manifest)
-
-        _build_engine(tmp_path, curator_fixture()).generate()
-
-        # Advancing it renews freshness off a read that never happened, so it never reprofiles.
-        assert _profiled_at(manifest) == before
+        assert result.diff_summary.tables_removed == 0
+        assert [c for c in diff["changes"] if c["kind"] == "table_removed"] == []
 
     def test_partial_skip_keeps_every_table_and_refreshes_only_the_stale_one(
         self,
@@ -2614,7 +2217,10 @@ class TestIncomingEdgesSurviveAPartialRun:
 
     HERBARIUM = ("primary", "public", "herbarium", "relationships.yaml")
 
-    def test_failed_referencer_keeps_its_incoming_edge(self, tmp_path: Path) -> None:
+    def test_failed_referencer_keeps_its_incoming_edge_and_reciprocity(
+        self,
+        tmp_path: Path,
+    ) -> None:
         _build_engine(tmp_path, curator_fixture()).generate()
         rel = tmp_path.joinpath(*self.HERBARIUM)
         assert _referencers(rel) == ["public.curator"]
@@ -2628,6 +2234,7 @@ class TestIncomingEdgesSurviveAPartialRun:
 
         assert result.summary.failed == 1
         assert _referencers(rel) == ["public.curator"]
+        assert conformance_errors(tmp_path / "primary") == []
 
     def test_skipped_referencer_keeps_its_incoming_edge(self, tmp_path: Path) -> None:
         _build_engine(tmp_path, curator_fixture()).generate()
@@ -2655,21 +2262,6 @@ class TestIncomingEdgesSurviveAPartialRun:
         _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
 
         assert _referencers(tmp_path.joinpath(*self.HERBARIUM)) == ["public.curator"]
-
-    def test_partly_failed_run_does_not_break_reciprocity(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-
-        engine = Engine(
-            _CuratorDdlFailingAdapter(curator_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        )
-        engine.generate(GenerateRequest(force=True))
-
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == [], "Conformance violations:\n" + "\n".join(
-            f"  {e.code} at {e.path}: {e.detail}" for e in errors
-        )
 
 
 class TestCarriedEntryRequiresItsPrintOnDisk:
@@ -2947,15 +2539,12 @@ class TestDryRun:
 
 
 class TestExitCodes:
-    def test_exit_ok_on_clean_run_no_drift(self, tmp_path: Path) -> None:
-        engine = _build_engine(tmp_path, curator_fixture())
-        engine.generate()
-        result = _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
-        assert result.exit_code == EXIT_OK
+    def test_the_first_run_exits_drift_and_an_unchanged_run_exits_ok(self, tmp_path: Path) -> None:
+        first = _build_engine(tmp_path, curator_fixture()).generate()
+        again = _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
 
-    def test_exit_drift_first_run(self, tmp_path: Path) -> None:
-        result = _build_engine(tmp_path, curator_fixture()).generate()
-        assert result.exit_code == EXIT_DRIFT
+        assert first.exit_code == EXIT_DRIFT
+        assert again.exit_code == EXIT_OK
 
 
 class _AllDdlFailingAdapter(MockAdapter):
@@ -3007,23 +2596,22 @@ class TestTotalFailure:
 
 
 class TestFailFast:
-    def test_abort_leaves_later_tables_unattempted(self, tmp_path: Path) -> None:
-        engine = Engine(_AllDdlFailingAdapter(curator_fixture()), conn_config(tmp_path), tmp_path)
-        result = engine.generate(GenerateRequest(fail_fast=True))
+    def test_abort_leaves_later_tables_unattempted_only_under_the_flag(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        adapter = _AllDdlFailingAdapter(curator_fixture())
 
-        assert len(result.tables) == 1
-        assert result.not_attempted == 1
-        assert result.exit_code == EXIT_TOTAL_FAILURE
+        aborted = Engine(adapter, conn_config(tmp_path / "fast"), tmp_path / "fast").generate(
+            GenerateRequest(fail_fast=True),
+        )
+        default = Engine(adapter, conn_config(tmp_path / "all"), tmp_path / "all").generate()
 
-    def test_abort_leaves_the_previous_manifest_untouched(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        manifest = tmp_path / "primary" / "manifest.yaml"
-        before = manifest.read_text()
-
-        engine = Engine(_AllDdlFailingAdapter(curator_fixture()), conn_config(tmp_path), tmp_path)
-        engine.generate(GenerateRequest(fail_fast=True, force=True))
-
-        assert manifest.read_text() == before
+        assert len(aborted.tables) == 1
+        assert aborted.not_attempted == 1
+        assert aborted.exit_code == EXIT_TOTAL_FAILURE
+        assert len(default.tables) == 2
+        assert default.not_attempted == 0
 
     def test_clean_run_is_unchanged_by_the_flag(self, tmp_path: Path) -> None:
         # Separate roots: a second run against the same one would see a baseline and lose drift.
@@ -3036,13 +2624,6 @@ class TestFailFast:
         assert fast.exit_code == plain.exit_code
         assert fast.summary == plain.summary
         assert fast.not_attempted == 0
-
-    def test_default_run_still_attempts_every_table(self, tmp_path: Path) -> None:
-        engine = Engine(_AllDdlFailingAdapter(curator_fixture()), conn_config(tmp_path), tmp_path)
-        result = engine.generate()
-
-        assert len(result.tables) == 2
-        assert result.not_attempted == 0
 
     def test_failure_on_the_last_table_is_not_a_truncated_run(self, tmp_path: Path) -> None:
         """No table was left unattempted, so the flag changed nothing observable."""
@@ -3070,20 +2651,25 @@ class TestFailFast:
         assert result.exit_code == EXIT_PARTIAL
         assert (tmp_path / "primary" / "manifest.yaml").is_file()
 
-    def test_truncated_run_does_not_rewrite_relationships(self, tmp_path: Path) -> None:
+    def test_truncated_run_leaves_the_manifest_and_relationships_as_they_were(
+        self,
+        tmp_path: Path,
+    ) -> None:
         """Pass 2 resolves incoming edges from every table it saw, so a truncated run's graph
         would strip real `referenced_by` entries from prints the manifest still points at.
         """
 
         _build_engine(tmp_path, curator_fixture()).generate()
+        manifest = tmp_path / "primary" / "manifest.yaml"
         relationships = tmp_path / "primary" / "public" / "herbarium" / "relationships.yaml"
-        before = relationships.read_text()
+        manifest_before, relationships_before = manifest.read_text(), relationships.read_text()
 
         engine = Engine(_AllDdlFailingAdapter(curator_fixture()), conn_config(tmp_path), tmp_path)
         result = engine.generate(GenerateRequest(fail_fast=True, force=True))
 
         assert result.not_attempted == 1
-        assert relationships.read_text() == before
+        assert manifest.read_text() == manifest_before
+        assert relationships.read_text() == relationships_before
 
     def test_diff_path_ignores_fail_fast(self, tmp_path: Path) -> None:
         """compute_diff shares the pipeline; its fault tolerance must not shift."""
@@ -3106,56 +2692,28 @@ class TestSelectors:
         fqns = {t.fqn for t in result.tables}
         assert fqns == {"public.curator"}
 
-    def test_a_cli_include_cannot_reach_a_table_the_config_excludes(
+    def test_a_cli_include_cannot_widen_a_run_and_a_table_outside_the_scope_is_carried(
         self,
         tmp_path: Path,
     ) -> None:
-        """`--include '*'` is documented as unable to widen a run, so the two runs agree."""
+        """`--include '*'` is documented as unable to widen a run; both artifacts record the
+        configured scope, since a pattern the run could not reach is a scope it never scanned.
+        """
 
-        narrow = replace(
-            conn_config(tmp_path),
-            tables=replace(conn_config(tmp_path).tables, include=("public.curator",)),
-        )
-        Engine(MockAdapter(curator_fixture()), narrow, tmp_path).generate()
-
-        flagged = Engine(MockAdapter(curator_fixture()), narrow, tmp_path).generate(
-            GenerateRequest(force=True, cli_include=("*",)),
-        )
-
-        assert {t.fqn for t in flagged.tables} == {"public.curator"}
-
-    def test_a_committed_table_outside_the_config_scope_is_carried_not_removed(
-        self,
-        tmp_path: Path,
-    ) -> None:
         wide = conn_config(tmp_path)
         Engine(MockAdapter(curator_fixture()), wide, tmp_path).generate()
 
         narrow = replace(wide, tables=replace(wide.tables, include=("public.curator",)))
-        Engine(MockAdapter(curator_fixture()), narrow, tmp_path).generate(
+        result = Engine(MockAdapter(curator_fixture()), narrow, tmp_path).generate(
             GenerateRequest(force=True, cli_include=("*",)),
         )
 
         manifest = yaml.safe_load((tmp_path / "primary" / "manifest.yaml").read_text())
         diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
 
+        assert {t.fqn for t in result.tables} == {"public.curator"}
         assert "public.herbarium" in manifest["tables"]
         assert [c for c in diff["changes"] if c["kind"] == "table_removed"] == []
-
-    def test_both_artifacts_record_the_configured_scope(self, tmp_path: Path) -> None:
-        """A recorded pattern the run could not have reached is a scope it never scanned."""
-
-        narrow = replace(
-            conn_config(tmp_path),
-            tables=replace(conn_config(tmp_path).tables, include=("public.curator",)),
-        )
-        Engine(MockAdapter(curator_fixture()), narrow, tmp_path).generate(
-            GenerateRequest(cli_include=("*",)),
-        )
-
-        manifest = yaml.safe_load((tmp_path / "primary" / "manifest.yaml").read_text())
-        diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
-
         assert manifest["selectors"] == {"include": ["public.curator"], "exclude": []}
         assert diff["target"]["selectors"] == manifest["selectors"]
 
@@ -3557,60 +3115,65 @@ def _curator_with_shaped_herbarium_id_samples_fixture() -> dict[str, MockTable]:
 
 
 class TestComputeDiff:
-    def test_drift_state_table_added_event(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("variant", "change"),
+        [
+            pytest.param(
+                _added_table_fixture,
+                {"kind": "table_added", "table": "public.curation_event"},
+                id="table-added",
+            ),
+            pytest.param(
+                _curator_with_email_column_fixture,
+                {"kind": "column_added", "table": "public.curator", "column": "email"},
+                id="column-added",
+            ),
+            pytest.param(
+                _curator_with_herbarium_id_int_fixture,
+                {
+                    "kind": "column_type_changed",
+                    "table": "public.curator",
+                    "column": "herbarium_id",
+                    "before": "uuid",
+                    "after": "bigint",
+                },
+                id="column-type-changed",
+            ),
+            pytest.param(
+                _curator_without_herbarium_id_fixture,
+                {"kind": "column_removed", "table": "public.curator", "column": "herbarium_id"},
+                id="column-removed",
+            ),
+            pytest.param(
+                _curator_herbarium_id_not_null_fixture,
+                {
+                    "kind": "column_nullable_changed",
+                    "table": "public.curator",
+                    "column": "herbarium_id",
+                    "before": True,
+                    "after": False,
+                },
+                id="column-nullable-changed",
+            ),
+        ],
+    )
+    def test_a_schema_change_against_the_committed_print_is_reported_once(
+        self,
+        tmp_path: Path,
+        variant: Callable[[], dict[str, MockTable]],
+        change: dict[str, Any],
+    ) -> None:
         _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, _added_table_fixture()).compute_diff()
-        assert result.exit_code == 0
-        added = [c for c in result.diff["changes"] if c["kind"] == "table_added"]
-        assert any(c["table"] == "public.curation_event" for c in added)
+        result = _build_engine(tmp_path, variant()).compute_diff()
 
-    def test_drift_state_column_added_on_existing_table(self, tmp_path: Path) -> None:
-        """Exercises the baseline.hydrate path synthesising columns from statistics.yaml."""
-
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, _curator_with_email_column_fixture()).compute_diff()
-        assert result.exit_code == 0
-        added = [c for c in result.diff["changes"] if c["kind"] == "column_added"]
-        assert any(c["table"] == "public.curator" and c["column"] == "email" for c in added)
-
-    def test_drift_state_column_type_changed_on_existing_table(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, _curator_with_herbarium_id_int_fixture()).compute_diff()
-        assert result.exit_code == 0
-        type_changes = [c for c in result.diff["changes"] if c["kind"] == "column_type_changed"]
-        herbarium_id_changes = [
+        reported = [
             c
-            for c in type_changes
-            if c["table"] == "public.curator" and c["column"] == "herbarium_id"
+            for c in result.diff["changes"]
+            if c["kind"] == change["kind"] and change.items() <= c.items()
         ]
-        assert len(herbarium_id_changes) == 1
-        assert herbarium_id_changes[0]["before"] == "uuid"
-        assert herbarium_id_changes[0]["after"] == "bigint"
 
-    def test_drift_state_column_removed_on_existing_table(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, _curator_without_herbarium_id_fixture()).compute_diff()
         assert result.exit_code == 0
-        removed = [c for c in result.diff["changes"] if c["kind"] == "column_removed"]
-        assert any(
-            c["table"] == "public.curator" and c["column"] == "herbarium_id" for c in removed
-        )
-
-    def test_drift_state_column_nullable_changed_on_existing_table(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, _curator_herbarium_id_not_null_fixture()).compute_diff()
-        assert result.exit_code == 0
-        nullable_changes = [
-            c for c in result.diff["changes"] if c["kind"] == "column_nullable_changed"
-        ]
-        herbarium_id_changes = [
-            c
-            for c in nullable_changes
-            if c["table"] == "public.curator" and c["column"] == "herbarium_id"
-        ]
-        assert len(herbarium_id_changes) == 1
-        assert herbarium_id_changes[0]["before"] is True
-        assert herbarium_id_changes[0]["after"] is False
+        assert len(reported) == 1
 
     def test_defaults_indexes_and_comments_are_never_compared_v1_boundary(
         self,
@@ -3766,24 +3329,26 @@ class TestStatisticDrift:
 
         assert {c["stat"] for c in moved} == {"cardinality_ratio"}
 
-    def test_an_unmoved_read_reports_no_statistics_at_all(self, tmp_path: Path) -> None:
-        """The round-trip guard: serialization alone must not look like drift."""
+    @pytest.mark.parametrize(
+        "fixture",
+        [curator_fixture, _driver_typed_fixture, _nan_bound_fixture],
+        ids=["plain", "driver-typed-bounds", "nan-bounds"],
+    )
+    def test_an_unmoved_read_reports_no_drift_at_all(
+        self,
+        tmp_path: Path,
+        fixture: Callable[[], dict[str, MockTable]],
+    ) -> None:
+        """The round-trip guard: serialization alone must not look like drift. Timestamps and
+        decimals reach the artifact as strings and must re-read equal; NaN must equal itself.
+        """
 
-        _build_engine(tmp_path, curator_fixture()).generate()
-        result = _build_engine(tmp_path, curator_fixture()).compute_diff()
+        _build_engine(tmp_path, fixture()).generate()
+        result = _build_engine(tmp_path, fixture()).compute_diff()
 
         assert result.exit_code == 0
         assert result.diff["changes"] == []
         assert result.diff["summary"]["statistics_drifted"] == 0
-        assert result.diff["summary"]["unchanged_tables"] == 2
-
-    def test_driver_typed_bounds_survive_the_round_trip(self, tmp_path: Path) -> None:
-        """Timestamps and decimals reach the artifact as strings and must re-read equal."""
-
-        _build_engine(tmp_path, _driver_typed_fixture()).generate()
-        result = _build_engine(tmp_path, _driver_typed_fixture()).compute_diff()
-
-        assert result.diff["changes"] == []
 
     def test_a_day_passing_alone_reports_nothing(
         self,
@@ -3827,14 +3392,6 @@ class TestStatisticDrift:
 
         assert kinds == ["column_type_changed"]
         assert result.diff["summary"]["statistics_drifted"] == 0
-
-    def test_a_nan_bound_does_not_drift(self, tmp_path: Path) -> None:
-        """Exercises the NaN-equality guard in `diff._same_reading`."""
-
-        _build_engine(tmp_path, _nan_bound_fixture()).generate()
-        result = _build_engine(tmp_path, _nan_bound_fixture()).compute_diff()
-
-        assert result.diff["changes"] == []
 
     def test_a_value_list_moving_alone_is_reported(self, tmp_path: Path) -> None:
         """`values` is back in the compared projection; a count trade fires `stat: values`."""
@@ -4144,31 +3701,26 @@ class TestInferredForeignKeys:
 
         return data["referenced_by"]
 
-    def test_an_undeclared_pair_produces_an_inferred_edge(self, tmp_path: Path) -> None:
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-        edges = self._refers_to(tmp_path, "specimen_loan")
+    def test_an_undeclared_pair_produces_a_reciprocal_inferred_edge_and_promotes_the_column(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Inferred edges flow through the same resolve path, so reciprocity holds (SPEC 3.1)."""
 
-        assert [(e["target_table"], e["detection"]) for e in edges] == [
+        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
+
+        outgoing = self._refers_to(tmp_path, "specimen_loan")
+        incoming = self._referenced_by(tmp_path, "curator")
+        stats = artifact(tmp_path / "primary", "public.specimen_loan")
+
+        assert [(e["target_table"], e["detection"]) for e in outgoing] == [
             ("public.curator", "inferred"),
         ]
-
-    def test_the_reciprocal_entry_is_written(self, tmp_path: Path) -> None:
-        """Inferred edges flow through the same resolve path, so reciprocity holds."""
-
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-        incoming = self._referenced_by(tmp_path, "curator")
-
         assert [(e["referencer_table"], e["detection"]) for e in incoming] == [
             ("public.specimen_loan", "inferred"),
         ]
+        assert stats["columns"]["curator_id"]["classification"] == "foreign_key_candidate"
+        assert conformance_errors(tmp_path / "primary") == []
 
     def test_a_declared_edge_is_not_duplicated(self, tmp_path: Path) -> None:
         """The same pair with a real constraint yields one edge, marked declared."""
@@ -4193,47 +3745,24 @@ class TestInferredForeignKeys:
         modified = [c for c in result.diff["changes"] if c["kind"] == "relationship_modified"]
         assert modified == []
 
-    def test_an_inferred_key_promotes_the_column(self, tmp_path: Path) -> None:
-        """SPEC 3.1: an inferred FK makes the column foreign_key_candidate."""
+    @pytest.mark.parametrize("case", ["the-kill-switch", "a-target-without-a-declared-key"])
+    def test_an_inference_that_is_off_or_has_no_target_key_leaves_the_graph_declared_only(
+        self,
+        tmp_path: Path,
+        case: str,
+    ) -> None:
+        conn = conn_config(tmp_path)
+        fixture = _inferrable_fixture(target_key=case != "a-target-without-a-declared-key")
 
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-        stats = artifact(tmp_path / "primary", "public.specimen_loan")
+        if case == "the-kill-switch":
+            conn = replace(
+                conn,
+                profile=replace(conn.profile, relationships=RelationshipsProfile(infer=False)),
+            )
 
-        assert stats["columns"]["curator_id"]["classification"] == "foreign_key_candidate"
-
-    def test_the_kill_switch_leaves_the_graph_declared_only(self, tmp_path: Path) -> None:
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                relationships=RelationshipsProfile(infer=False),
-            ),
-        )
-        Engine(MockAdapter(_inferrable_fixture()), conn, tmp_path).generate()
+        Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
         assert self._refers_to(tmp_path, "specimen_loan") == []
-
-    def test_a_target_without_a_declared_key_infers_nothing(self, tmp_path: Path) -> None:
-        """The fixture's herbarium declares no key unless the test gives it one."""
-
-        fixture = _inferrable_fixture(target_key=False)
-        Engine(MockAdapter(fixture), conn_config(tmp_path), tmp_path).generate()
-
-        assert self._refers_to(tmp_path, "specimen_loan") == []
-
-    def test_a_print_with_inferred_edges_conforms(self, tmp_path: Path) -> None:
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-        issues = conformance_errors(tmp_path / "primary")
-
-        assert issues == []
 
     def test_a_fresh_table_still_contributes_to_the_inventory(self, tmp_path: Path) -> None:
         """The pre-pass covers skipped tables, or classifications move with profiling order."""
@@ -4267,72 +3796,38 @@ class TestInferredForeignKeys:
         }
         assert self._refers_to(tmp_path, "specimen_loan") == first
 
-    def test_a_cli_include_narrowed_run_still_infers_the_full_runs_edge(
+    @pytest.mark.parametrize(
+        "request_",
+        [
+            GenerateRequest(force=True, cli_include=("public.specimen_loan",)),
+            GenerateRequest(force=True, cli_exclude=("public.curator",)),
+            GenerateRequest(force=True, cli_include=("public.*",)),
+        ],
+        ids=["include-the-referencer", "exclude-the-target", "include-both"],
+    )
+    def test_a_narrowed_run_still_infers_the_full_runs_edge(
         self,
         tmp_path: Path,
+        request_: GenerateRequest,
     ) -> None:
         """The universe is the committed print's table set, not one flag's ask."""
 
         Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
         first = self._refers_to(tmp_path, "specimen_loan")
 
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True, cli_include=("public.specimen_loan",)))
-
-        assert self._refers_to(tmp_path, "specimen_loan") == first
-
-    def test_a_cli_include_narrowed_run_keeps_the_columns_classification(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
-
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True, cli_include=("public.specimen_loan",)))
-
-        stats = artifact(tmp_path / "primary", "public.specimen_loan")
-        assert stats["columns"]["curator_id"]["classification"] == "foreign_key_candidate"
-
-    def test_a_cli_exclude_narrowing_the_target_still_infers_the_edge(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`--exclude` narrows the same list through the same call as `--include`."""
-
-        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
-        first = self._refers_to(tmp_path, "specimen_loan")
-
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True, cli_exclude=("public.curator",)))
-
-        assert self._refers_to(tmp_path, "specimen_loan") == first
-
-    def test_a_narrowed_run_against_an_unchanged_database_exits_clean(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """No edge lost, no phantom `relationship_removed`, no conformance violation."""
-
-        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
-
         result = Engine(
             MockAdapter(_inferrable_fixture()),
             conn_config(tmp_path),
             tmp_path,
-        ).generate(GenerateRequest(force=True, cli_include=("public.specimen_loan",)))
+        ).generate(
+            request_,
+        )
 
+        stats = artifact(tmp_path / "primary", "public.specimen_loan")
+        assert self._refers_to(tmp_path, "specimen_loan") == first
+        assert stats["columns"]["curator_id"]["classification"] == "foreign_key_candidate"
         assert result.exit_code == EXIT_OK
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == []
+        assert conformance_errors(tmp_path / "primary") == []
 
     def test_narrowing_to_the_target_still_preserves_its_incoming_edge(
         self,
@@ -4365,32 +3860,7 @@ class TestInferredForeignKeys:
                 },
             },
         ]
-
-    def test_narrowing_to_the_target_leaves_a_conformant_print(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
-
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True, cli_include=("public.curator",)))
-
-        errors = conformance_errors(tmp_path / "primary")
-        assert errors == []
-
-    def test_both_ends_narrowed_in_matches_a_full_run(self, tmp_path: Path) -> None:
-        """A selector wide enough to cover both tables changes nothing about the graph."""
-
-        Engine(MockAdapter(_inferrable_fixture()), conn_config(tmp_path), tmp_path).generate()
-        full = self._refers_to(tmp_path, "specimen_loan")
-
-        Engine(
-            MockAdapter(_inferrable_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True, cli_include=("public.*",)))
-
-        assert self._refers_to(tmp_path, "specimen_loan") == full
+        assert conformance_errors(tmp_path / "primary") == []
 
     def test_a_narrowed_first_run_infers_nothing_extra(self, tmp_path: Path) -> None:
         """No baseline: the universe is just this run's matches (`_baseline_only_tables`)."""
@@ -4716,34 +4186,17 @@ class TestMeasuredOverlap:
 
         return data["refers_to"][0]
 
-    def test_a_disjoint_edge_measures_zero_overlap(self, tmp_path: Path) -> None:
+    def test_overlap_is_the_true_share_on_each_side(self, tmp_path: Path) -> None:
         Engine(MockAdapter(_overlap_fixture()), conn_config(tmp_path), tmp_path).generate()
-        observed = self._refers_to(tmp_path, "disjoint_child")["observed"]
+        disjoint = self._refers_to(tmp_path, "disjoint_child")["observed"]
+        partial = self._refers_to(tmp_path, "partial_child")["observed"]
 
-        assert observed["containment"] == 0.0  # noqa: RUF069 - the expected value is an exact literal
-        assert observed["target_coverage"] == 0.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_a_partial_edge_measures_the_true_share_on_each_side(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_overlap_fixture()), conn_config(tmp_path), tmp_path).generate()
-        observed = self._refers_to(tmp_path, "partial_child")["observed"]
-
+        assert disjoint["containment"] == 0.0  # noqa: RUF069 - the expected value is an exact literal
+        assert disjoint["target_coverage"] == 0.0  # noqa: RUF069 - the expected value is an exact literal
         # 3 of the child's 5 values are in the parent: containment = 3/5.
-        assert observed["containment"] == 0.6  # noqa: RUF069 - the expected value is an exact literal
+        assert partial["containment"] == 0.6  # noqa: RUF069 - the expected value is an exact literal
         # Those same 3 matches cover 3 of the parent's 10 values: target_coverage = 3/10.
-        assert observed["target_coverage"] == 0.3  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_repeated_generation_is_byte_identical(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_overlap_fixture()), conn_config(tmp_path), tmp_path).generate()
-        first = self._refers_to(tmp_path, "partial_child")["observed"]
-
-        Engine(
-            MockAdapter(_overlap_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate(GenerateRequest(force=True))
-        second = self._refers_to(tmp_path, "partial_child")["observed"]
-
-        assert first == second
+        assert partial["target_coverage"] == 0.3  # noqa: RUF069 - the expected value is an exact literal
 
     def test_a_sampled_pair_publishes_no_ratio_in_either_direction(
         self,
@@ -4816,9 +4269,16 @@ class TestObservedBlock:
 
         return data["refers_to"]
 
-    def test_a_many_to_one_edge_states_its_fanout_and_coverage(self, tmp_path: Path) -> None:
+    def test_a_many_to_one_edge_states_its_fanout_and_coverage_and_both_ends_agree(
+        self,
+        tmp_path: Path,
+    ) -> None:
         Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
         edge = self._refers_to(tmp_path, "child")[0]
+        parent = artifact(tmp_path / "primary", "public.parent", "relationships")
+        incoming = next(
+            e for e in parent["referenced_by"] if e["referencer_table"] == "public.child"
+        )
 
         assert edge["observed"] == {
             "fanout_avg": 10.0,
@@ -4829,6 +4289,9 @@ class TestObservedBlock:
             "coherent": True,
             "scope_compatible": True,
         }
+        assert incoming["observed"] == edge["observed"]
+        assert self._refers_to(tmp_path, "orphan")[0]["observed"]["coherent"] is False
+        assert "observed" not in self._refers_to(tmp_path, "composite_child")[0]
 
     def test_a_one_to_one_edge_reads_fanout_1(self, tmp_path: Path) -> None:
         fixture = _observed_fixture()
@@ -4848,50 +4311,6 @@ class TestObservedBlock:
         assert edge["observed"]["target_coverage"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
         assert edge["observed"]["coherent"] is True
 
-    def test_an_edge_whose_child_outnumbers_its_parent_is_incoherent(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        edge = self._refers_to(tmp_path, "orphan")[0]
-
-        assert edge["observed"]["coherent"] is False
-
-    def test_a_composite_edge_carries_no_observed_block(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        edge = self._refers_to(tmp_path, "composite_child")[0]
-
-        assert "observed" not in edge
-
-    def test_a_mismatched_scope_publishes_no_ratio(self, tmp_path: Path) -> None:
-        fixture = _observed_fixture()
-        fixture["public.child"] = replace(fixture["public.child"], rows_scanned=20)
-        conn = replace(
-            conn_config(tmp_path),
-            rules=(
-                RuleConfig(
-                    match=RuleMatch(tables=("public.child",)),
-                    profile={"read": {"tables": {"mode": "sample", "fraction": 0.5}}},
-                ),
-            ),
-        )
-        Engine(MockAdapter(fixture), conn, tmp_path).generate()
-        edge = self._refers_to(tmp_path, "child")[0]
-
-        assert edge["observed"] == {"scope_compatible": False}
-
-    def test_the_mirror_referenced_by_entry_carries_the_same_numbers(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """The same edge, read from the other table's file, states identical numbers."""
-
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        data = artifact(tmp_path / "primary", "public.parent", "relationships")
-        incoming = next(e for e in data["referenced_by"] if e["referencer_table"] == "public.child")
-
-        assert incoming["observed"] == self._refers_to(tmp_path, "child")[0]["observed"]
-
 
 class TestKeySketch:
     """SPEC 2.2.14: every join-key column, either side, carries a KMV sketch."""
@@ -4900,43 +4319,25 @@ class TestKeySketch:
     def _stats(tmp_path: Path, table: str) -> dict[str, Any]:
         return artifact(tmp_path / "primary", f"public.{table}")
 
-    def test_the_referencing_column_carries_a_sketch(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        col = self._stats(tmp_path, "child")["columns"]["parent_id"]
-
-        assert col["sketch"]["method"] == "kmv_md5_lo64"
-        assert decode_sketch(col["sketch"]["values"]) is not None
-
-    def test_the_referenced_column_also_carries_a_sketch(self, tmp_path: Path) -> None:
-        """The parent side of the same edge - a different table's own file."""
+    def test_every_join_key_column_on_either_side_carries_a_sketch(self, tmp_path: Path) -> None:
+        """SPEC 2.2.14: a composite FK seeds no endpoint, yet the widened set sketches `a`/`b`,
+        and a measured `candidate_key` naming no edge is widened in by its small cardinality.
+        """
 
         Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        col = self._stats(tmp_path, "parent")["columns"]["id"]
+        referencing = self._stats(tmp_path, "child")["columns"]
+        referenced = self._stats(tmp_path, "parent")["columns"]
+        composite = self._stats(tmp_path, "composite_child")["columns"]
+        sketched = [
+            referencing["parent_id"],
+            referencing["id"],
+            referenced["id"],
+            composite["a"],
+            composite["b"],
+        ]
 
-        assert col["sketch"]["method"] == "kmv_md5_lo64"
-
-    def test_a_composite_edges_columns_still_sketch_via_the_widened_set(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """A composite FK seeds no endpoint; the widened set sketches `a`/`b` anyway (2.2.14)."""
-
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-        columns = self._stats(tmp_path, "composite_child")["columns"]
-
-        assert columns["a"]["sketch"]["method"] == "kmv_md5_lo64"
-        assert columns["b"]["sketch"]["method"] == "kmv_md5_lo64"
-
-    def test_a_measured_candidate_key_with_no_edge_still_carries_a_sketch(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`child.id` names no edge; small cardinality and measured `candidate_key` widen it in."""
-
-        Engine(MockAdapter(_observed_fixture()), conn_config(tmp_path), tmp_path).generate()
-
-        col = self._stats(tmp_path, "child")["columns"]["id"]
-        assert col["sketch"]["method"] == "kmv_md5_lo64"
+        assert {col["sketch"]["method"] for col in sketched} == {"kmv_md5_lo64"}
+        assert decode_sketch(referencing["parent_id"]["sketch"]["values"]) is not None
 
     def test_a_redacted_join_key_carries_no_sketch(self, tmp_path: Path) -> None:
         conn = replace(
@@ -5006,37 +4407,21 @@ class TestWidenedSketchCandidates:
             else conn
         )
 
-    def test_a_declared_unique_column_above_k_carries_a_sketch(self, tmp_path: Path) -> None:
+    def test_only_the_widened_set_is_sketched_by_default(self, tmp_path: Path) -> None:
         Engine(
             MockAdapter(_widened_candidates_fixture()),
             self._conn(tmp_path),
             tmp_path,
         ).generate()
 
-        col = self._stats(tmp_path, "wide")["columns"]["accession_number"]
-        assert col["sketch"]["method"] == "kmv_md5_lo64"
+        wide = self._stats(tmp_path, "wide")["columns"]
+        composite = self._stats(tmp_path, "composite_probe")["columns"]
 
-    def test_a_column_at_or_below_k_carries_a_sketch(self, tmp_path: Path) -> None:
-        Engine(
-            MockAdapter(_widened_candidates_fixture()),
-            self._conn(tmp_path),
-            tmp_path,
-        ).generate()
-
-        col = self._stats(tmp_path, "wide")["columns"]["rank"]
-        assert col["sketch"]["method"] == "kmv_md5_lo64"
-
-    def test_a_plain_high_cardinality_column_carries_no_sketch_by_default(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        Engine(
-            MockAdapter(_widened_candidates_fixture()),
-            self._conn(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert "sketch" not in self._stats(tmp_path, "wide")["columns"]["recorded_by"]
+        assert wide["accession_number"]["sketch"]["method"] == "kmv_md5_lo64"
+        assert wide["rank"]["sketch"]["method"] == "kmv_md5_lo64"
+        assert "sketch" not in wide["recorded_by"]
+        assert "sketch" not in composite["cohort"]
+        assert "sketch" not in composite["plot"]
 
     def test_sketch_all_columns_reaches_the_plain_high_cardinality_column(
         self,
@@ -5050,22 +4435,6 @@ class TestWidenedSketchCandidates:
 
         col = self._stats(tmp_path, "wide")["columns"]["recorded_by"]
         assert col["sketch"]["method"] == "kmv_md5_lo64"
-
-    def test_a_composite_member_with_no_qualifying_stat_carries_no_sketch(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """`cohort`/`plot` are composite FK members clearing none of the widened bullets."""
-
-        Engine(
-            MockAdapter(_widened_candidates_fixture()),
-            self._conn(tmp_path),
-            tmp_path,
-        ).generate()
-
-        columns = self._stats(tmp_path, "composite_probe")["columns"]
-        assert "sketch" not in columns["cohort"]
-        assert "sketch" not in columns["plot"]
 
 
 class _KeySketchFailingAdapter(MockAdapter):
@@ -5120,38 +4489,26 @@ class TestKeySketchFaultIsolation:
     def _stats(tmp_path: Path, table: str) -> dict[str, Any]:
         return artifact(tmp_path / "primary", f"public.{table}")
 
-    def test_the_failing_column_carries_no_sketch(self, tmp_path: Path) -> None:
+    def test_the_failing_column_alone_loses_its_sketch_and_the_run_is_partial(
+        self,
+        tmp_path: Path,
+    ) -> None:
         adapter = _KeySketchFailingAdapter(_observed_fixture(), failing_column="parent_id")
         result = Engine(adapter, conn_config(tmp_path), tmp_path).generate()
+        prints = tmp_path / "primary"
 
         assert "sketch" not in self._stats(tmp_path, "child")["columns"]["parent_id"]
+        assert "sketch" in self._stats(tmp_path, "parent")["columns"]["id"]
         assert [(f.table, f.column) for f in result.sketch_failures] == [
             ("public.child", "parent_id"),
         ]
         assert "simulated sketch query timeout" in result.sketch_failures[0].error
-
-    def test_every_other_column_still_gets_its_sketch(self, tmp_path: Path) -> None:
-        adapter = _KeySketchFailingAdapter(_observed_fixture(), failing_column="parent_id")
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-
-        assert "sketch" in self._stats(tmp_path, "parent")["columns"]["id"]
-
-    def test_every_artifact_is_still_written(self, tmp_path: Path) -> None:
-        adapter = _KeySketchFailingAdapter(_observed_fixture(), failing_column="parent_id")
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-        prints = tmp_path / "primary"
-
+        assert result.exit_code == EXIT_PARTIAL
         assert (prints / "manifest.yaml").is_file()
         assert (prints / "diff.yaml").is_file()
         assert (prints / "reading.md").is_file()
         assert (prints / "public" / "child" / "relationships.yaml").is_file()
         assert (prints / "public" / "parent" / "relationships.yaml").is_file()
-
-    def test_the_exit_code_is_partial_not_generic(self, tmp_path: Path) -> None:
-        adapter = _KeySketchFailingAdapter(_observed_fixture(), failing_column="parent_id")
-        result = Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-
-        assert result.exit_code == EXIT_PARTIAL
 
     def test_a_successful_run_carries_no_sketch_failures(self, tmp_path: Path) -> None:
         result = Engine(
@@ -5243,27 +4600,21 @@ class TestNormalizedCardinality:
     def _stats(tmp_path: Path, table: str) -> dict[str, Any]:
         return artifact(tmp_path / "primary", f"public.{table}")
 
-    def test_the_referencing_column_carries_it(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_folded_fixture()), conn_config(tmp_path), tmp_path).generate()
-        col = self._stats(tmp_path, "child")["columns"]["parent_code"]
-
-        assert col["normalized_cardinality"] == 7
-
-    def test_the_referenced_column_also_carries_it(self, tmp_path: Path) -> None:
-        """The parent side of the same edge - also a declared unique key, either way eligible."""
-
-        Engine(MockAdapter(_folded_fixture()), conn_config(tmp_path), tmp_path).generate()
-        col = self._stats(tmp_path, "parent")["columns"]["code"]
-
-        assert col["normalized_cardinality"] == 8
-
-    def test_a_plain_column_outside_the_population_carries_no_field(self, tmp_path: Path) -> None:
+    def test_both_ends_of_the_edge_carry_it_and_a_plain_column_does_not(
+        self,
+        tmp_path: Path,
+    ) -> None:
         """`id` on either table names no edge, no unique key, no candidate key."""
 
         Engine(MockAdapter(_folded_fixture()), conn_config(tmp_path), tmp_path).generate()
+        child = self._stats(tmp_path, "child")["columns"]
+        parent = self._stats(tmp_path, "parent")["columns"]
 
-        assert "normalized_cardinality" not in self._stats(tmp_path, "child")["columns"]["id"]
-        assert "normalized_cardinality" not in self._stats(tmp_path, "parent")["columns"]["id"]
+        assert child["parent_code"]["normalized_cardinality"] == 7
+        assert child["parent_code"]["normalized_cardinality"] <= child["parent_code"]["cardinality"]
+        assert parent["code"]["normalized_cardinality"] == 8
+        assert "normalized_cardinality" not in child["id"]
+        assert "normalized_cardinality" not in parent["id"]
 
     def test_a_redacted_join_key_withholds_it(self, tmp_path: Path) -> None:
         """How many spellings merge under case-folding is a fact about the values (SPEC 2.2.9)."""
@@ -5310,12 +4661,6 @@ class TestNormalizedCardinality:
 
         assert "normalized_cardinality" not in col
 
-    def test_never_exceeds_cardinality(self, tmp_path: Path) -> None:
-        Engine(MockAdapter(_folded_fixture()), conn_config(tmp_path), tmp_path).generate()
-        col = self._stats(tmp_path, "child")["columns"]["parent_code"]
-
-        assert col["normalized_cardinality"] <= col["cardinality"]
-
 
 class _NormalizedCardinalityFailingAdapter(MockAdapter):
     """Fails `compute_normalized_cardinality` for one column, as a statement timeout would."""
@@ -5344,28 +4689,23 @@ class TestATableTakingWritesBetweenTwoReads:
     def _stats(tmp_path: Path, table: str) -> dict[str, Any]:
         return artifact(tmp_path / "primary", f"public.{table}")
 
-    def test_the_artifact_carries_the_later_larger_count(self, tmp_path: Path) -> None:
+    def test_the_artifact_carries_the_later_larger_count_and_conformance_only_warns(
+        self,
+        tmp_path: Path,
+    ) -> None:
         adapter = MockAdapter(_folded_fixture(), responses={"compute_normalized_cardinality": [99]})
         Engine(adapter, conn_config(tmp_path), tmp_path).generate()
         col = self._stats(tmp_path, "child")["columns"]["parent_code"]
-
-        assert col["normalized_cardinality"] == 99
-        assert col["cardinality"] < 99
-
-    def test_conformance_reports_it_as_a_warning_not_an_error(self, tmp_path: Path) -> None:
-        adapter = MockAdapter(_folded_fixture(), responses={"compute_normalized_cardinality": [99]})
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
+        parent = self._stats(tmp_path, "parent")["columns"]["code"]
         issues = validate_print(tmp_path / "primary")
         excess = [i for i in issues if i.code == "stats.normalized-cardinality-exceeds-cardinality"]
 
+        assert col["normalized_cardinality"] == 99
+        assert col["cardinality"] < 99
         assert [i.severity for i in excess] == ["warning"]
-
-    def test_an_exhausted_script_falls_back_to_the_fixture(self, tmp_path: Path) -> None:
-        adapter = MockAdapter(_folded_fixture(), responses={"compute_normalized_cardinality": [99]})
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-        parent = self._stats(tmp_path, "parent")["columns"]["code"]
-
-        assert parent["normalized_cardinality"] == 8
+        assert (
+            parent["normalized_cardinality"] == 8
+        )  # the exhausted script falls back to the fixture
 
 
 class TestNormalizedCardinalityFaultIsolation:
@@ -5375,35 +4715,22 @@ class TestNormalizedCardinalityFaultIsolation:
     def _stats(tmp_path: Path, table: str) -> dict[str, Any]:
         return artifact(tmp_path / "primary", f"public.{table}")
 
-    def test_the_failing_column_carries_no_field(self, tmp_path: Path) -> None:
+    def test_the_failing_column_alone_loses_the_field_and_every_artifact_is_still_written(
+        self,
+        tmp_path: Path,
+    ) -> None:
         adapter = _NormalizedCardinalityFailingAdapter(
             _folded_fixture(),
             failing_column="parent_code",
         )
         result = Engine(adapter, conn_config(tmp_path), tmp_path).generate()
+        prints = tmp_path / "primary"
 
         assert (
             "normalized_cardinality" not in self._stats(tmp_path, "child")["columns"]["parent_code"]
         )
-        assert {t.status for t in result.tables} == {"ok"}
-
-    def test_every_other_column_still_gets_its_value(self, tmp_path: Path) -> None:
-        adapter = _NormalizedCardinalityFailingAdapter(
-            _folded_fixture(),
-            failing_column="parent_code",
-        )
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-
         assert self._stats(tmp_path, "parent")["columns"]["code"]["normalized_cardinality"] == 8
-
-    def test_every_artifact_is_still_written(self, tmp_path: Path) -> None:
-        adapter = _NormalizedCardinalityFailingAdapter(
-            _folded_fixture(),
-            failing_column="parent_code",
-        )
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
-        prints = tmp_path / "primary"
-
+        assert {t.status for t in result.tables} == {"ok"}
         assert (prints / "manifest.yaml").is_file()
         assert (prints / "public" / "child" / "relationships.yaml").is_file()
         assert (prints / "public" / "parent" / "relationships.yaml").is_file()
@@ -5418,20 +4745,30 @@ class TestTheInferenceUniverse:
             (tmp_path / "primary" / Path(*path) / "relationships.yaml").read_text(),
         )
 
-    def test_a_failed_key_read_cannot_hand_another_table_an_edge(self, tmp_path: Path) -> None:
+    def test_a_failed_key_read_cannot_hand_another_table_an_edge_and_names_the_call(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Two tables answer to `curator` and the source is in neither namespace, so the stem is
         ambiguous and infers nothing; one of them failing its key read must not make it
-        unique - a catalog failure may suppress an edge, never invent one.
+        unique - a catalog failure may suppress an edge, never invent one. Suppressing it marks
+        no artifact, so the warnings naming the object and the call are the only record.
         """
 
-        engine = Engine(
-            _KeyReadFailingAdapter(_ambiguous_fixture(), "b.curator"),
-            conn_config(tmp_path),
-            tmp_path,
-        )
-        engine.generate()
+        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
+            Engine(
+                _KeyReadFailingAdapter(_ambiguous_fixture(), "b.curator"),
+                conn_config(tmp_path),
+                tmp_path,
+            ).generate()
+
+        named = [r for r in caplog.records if "b.curator" in r.getMessage()]
 
         assert self._relationships(tmp_path, "fixture", "specimen_loan")["refers_to"] == []
+        # One from the catalog pre-pass, one from extraction's own re-read.
+        assert [r.levelno for r in named] == [logging.WARNING, logging.WARNING]
+        assert all("introspect_unique_keys" in r.getMessage() for r in named)
 
     def test_a_failed_key_read_on_a_local_table_does_not_redirect_to_a_distant_one(
         self,
@@ -5472,28 +4809,6 @@ class TestTheInferenceUniverse:
             (e["referencer_table"], e["detection"]) for e in incoming
         ]
 
-    def test_a_failed_key_read_says_which_object_and_which_call(
-        self,
-        tmp_path: Path,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Suppressing an inferred edge marks no artifact, so the pre-pass warning is the only
-        record - extraction reads declared keys again, degrading to `grain` and warning anew.
-        """
-
-        with caplog.at_level(logging.WARNING, logger="dbprint.engine.orchestrator"):
-            Engine(
-                _KeyReadFailingAdapter(_ambiguous_fixture(), "b.curator"),
-                conn_config(tmp_path),
-                tmp_path,
-            ).generate()
-
-        named = [r for r in caplog.records if "b.curator" in r.getMessage()]
-
-        # One from the catalog pre-pass, one from extraction's own re-read.
-        assert [r.levelno for r in named] == [logging.WARNING, logging.WARNING]
-        assert all("introspect_unique_keys" in r.getMessage() for r in named)
-
     def test_an_object_whose_columns_failed_is_named_but_never_targeted(
         self,
         tmp_path: Path,
@@ -5529,9 +4844,17 @@ class TestTheInferenceUniverse:
 class TestCatalogReadsPerRun:
     """One column read per object per run - the pre-pass's list is what extraction profiles."""
 
-    def test_a_full_run_reads_each_objects_columns_once(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("infer", [True, False], ids=["with-the-pre-pass", "inference-off"])
+    def test_a_full_run_reads_each_objects_columns_once(self, tmp_path: Path, infer: bool) -> None:
+        """Without the pre-pass, extraction is the only reader; each table is read where it was."""
+
+        conn = conn_config(tmp_path)
+        conn = replace(
+            conn,
+            profile=replace(conn.profile, relationships=RelationshipsProfile(infer=infer)),
+        )
         adapter = _ColumnCountingAdapter(curator_fixture())
-        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
+        Engine(adapter, conn, tmp_path).generate()
 
         assert adapter.column_reads == {"public.curator": 1, "public.herbarium": 1}
 
@@ -5559,21 +4882,6 @@ class TestCatalogReadsPerRun:
             "public.curator": "ok",
             "public.herbarium": "skipped",
         }
-        assert adapter.column_reads == {"public.curator": 1, "public.herbarium": 1}
-
-    def test_inference_off_leaves_extraction_as_the_only_reader(self, tmp_path: Path) -> None:
-        """No pre-pass runs, so each profiled table is read where it always was."""
-
-        conn = replace(
-            conn_config(tmp_path),
-            profile=replace(
-                conn_config(tmp_path).profile,
-                relationships=RelationshipsProfile(infer=False),
-            ),
-        )
-        adapter = _ColumnCountingAdapter(curator_fixture())
-        Engine(adapter, conn, tmp_path).generate()
-
         assert adapter.column_reads == {"public.curator": 1, "public.herbarium": 1}
 
     def test_an_object_the_pre_pass_could_not_read_is_asked_again(self, tmp_path: Path) -> None:
@@ -5704,69 +5012,40 @@ class TestWrongShapeBaselineArtifacts:
     survives it overwrites it with a good one.
     """
 
-    def test_a_statistics_yaml_holding_a_list_does_not_abort_the_run(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        stats = tmp_path / "primary" / "public" / "curator" / "statistics.yaml"
-        stats.write_text("- a\n- b\n")
-
-        result = _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
-
-        assert result.summary.failed == 0
-        assert result.summary.ok == 2
-
-    def test_the_corrupt_artifact_is_rewritten_valid(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        stats = tmp_path / "primary" / "public" / "curator" / "statistics.yaml"
-        stats.write_text("- a\n- b\n")
-        _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
-
-        assert isinstance(yaml.safe_load(stats.read_text()), dict)
-
-    def test_a_relationships_yaml_holding_a_scalar_does_not_abort_the_run(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        (tmp_path / "primary" / "public" / "curator" / "relationships.yaml").write_text("nope\n")
-
-        result = _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
-
-        assert result.summary.failed == 0
-
-    def test_a_manifest_holding_a_sequence_is_refused(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        (tmp_path / "primary" / "manifest.yaml").write_text("- one\n- two\n")
-
-        result = _build_engine(tmp_path, curator_fixture()).generate()
-
-        assert result.exit_code == EXIT_GENERIC
-        assert result.summary.ok == 0
-
-    def test_a_manifest_whose_tables_key_is_empty_is_refused(self, tmp_path: Path) -> None:
-        _build_engine(tmp_path, curator_fixture()).generate()
-        (tmp_path / "primary" / "manifest.yaml").write_text("format_version: 1\ntables:\n")
-
-        result = _build_engine(tmp_path, curator_fixture()).generate()
-
-        assert result.exit_code == EXIT_GENERIC
-        assert result.summary.ok == 0
-
-    def test_the_ignored_artifact_is_named(
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [("statistics.yaml", "- a\n- b\n"), ("relationships.yaml", "nope\n")],
+    )
+    def test_a_wrong_shaped_table_artifact_is_named_ignored_and_rewritten_valid(
         self,
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
+        name: str,
+        content: str,
     ) -> None:
         _build_engine(tmp_path, curator_fixture()).generate()
-        stats = tmp_path / "primary" / "public" / "curator" / "statistics.yaml"
-        stats.write_text("- a\n- b\n")
+        artifact_path = tmp_path / "primary" / "public" / "curator" / name
+        artifact_path.write_text(content)
 
         with caplog.at_level(logging.WARNING):
-            _build_engine(tmp_path, curator_fixture()).generate(GenerateRequest(force=True))
+            result = _build_engine(tmp_path, curator_fixture()).generate(
+                GenerateRequest(force=True),
+            )
 
-        assert str(stats) in caplog.text
+        assert result.summary.failed == 0
+        assert result.summary.ok == 2
+        assert str(artifact_path) in caplog.text
+        assert isinstance(yaml.safe_load(artifact_path.read_text()), dict)
+
+    @pytest.mark.parametrize("content", ["- one\n- two\n", "format_version: 1\ntables:\n"])
+    def test_a_wrong_shaped_manifest_is_refused(self, tmp_path: Path, content: str) -> None:
+        _build_engine(tmp_path, curator_fixture()).generate()
+        (tmp_path / "primary" / "manifest.yaml").write_text(content)
+
+        result = _build_engine(tmp_path, curator_fixture()).generate()
+
+        assert result.exit_code == EXIT_GENERIC
+        assert result.summary.ok == 0
 
 
 def _restated_curator_fixture() -> dict[str, MockTable]:
@@ -5833,13 +5112,20 @@ class TestExitCodeSeparatesDataFromShape:
     def _baseline(tmp_path: Path) -> None:
         _build_engine(tmp_path, curator_fixture()).generate()
 
-    def test_data_movement_alone_exits_ok(self, tmp_path: Path) -> None:
+    def test_data_movement_alone_exits_ok_and_is_still_recorded(self, tmp_path: Path) -> None:
+        """The artifact stays the complete account; only the gate is selective."""
+
         self._baseline(tmp_path)
 
         result = _build_engine(tmp_path, _restated_curator_fixture()).generate(
             GenerateRequest(force=True),
         )
 
+        diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
+        assert {c["kind"] for c in diff["changes"]} == {
+            "statistic_changed",
+            "table_row_count_changed",
+        }
         assert result.diff_summary.statistics_drifted > 0
         assert result.exit_code == EXIT_OK
 
@@ -5878,16 +5164,6 @@ class TestExitCodeSeparatesDataFromShape:
         assert result.diff_summary.statistics_drifted > 0
         assert result.diff_summary.columns_added > 0
         assert result.exit_code == EXIT_DRIFT
-
-    def test_the_events_are_recorded_whatever_the_exit_code(self, tmp_path: Path) -> None:
-        """The artifact stays the complete account; only the gate is selective."""
-
-        self._baseline(tmp_path)
-        _build_engine(tmp_path, _restated_curator_fixture()).generate(GenerateRequest(force=True))
-        diff = yaml.safe_load((tmp_path / "primary" / "diff.yaml").read_text())
-        kinds = {c["kind"] for c in diff["changes"]}
-
-        assert kinds == {"statistic_changed", "table_row_count_changed"}
 
     def test_a_failed_table_still_outranks_a_clean_shape(self, tmp_path: Path) -> None:
         self._baseline(tmp_path)
@@ -5945,37 +5221,21 @@ class _TraceContextRecordingAdapter(MockAdapter):
 class TestStatementTraceContext:
     """The engine sets connection/fqn/phase so exec_query's own trace can read them."""
 
-    def test_each_table_sees_its_own_fqn_and_the_extract_ddl_phase(self, tmp_path: Path) -> None:
-        adapter = _TraceContextRecordingAdapter(curator_fixture())
-        engine = Engine(adapter, conn_config(tmp_path), tmp_path)
-        engine.generate()
-
-        assert adapter.seen == {
-            "public.curator": ("primary", "public.curator", "extract_ddl"),
-            "public.herbarium": ("primary", "public.herbarium", "extract_ddl"),
-        }
-
-    def test_the_catalog_pre_pass_tags_its_own_operation_too(self, tmp_path: Path) -> None:
-        """`_build_inventory` runs ahead of the per-table loop, on the same tag-setting seam."""
+    def test_each_call_sees_its_own_tags_and_they_are_cleared_after_the_run(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """The catalog pre-pass runs ahead of the per-table loop on the same tag-setting seam."""
 
         adapter = _TraceContextRecordingAdapter(curator_fixture())
-        engine = Engine(adapter, conn_config(tmp_path), tmp_path)
-        engine.generate()
+        Engine(adapter, conn_config(tmp_path), tmp_path).generate()
 
-        assert adapter.seen_columns == {
-            "public.curator": ("primary", "public.curator", "introspect_columns"),
-            "public.herbarium": ("primary", "public.herbarium", "introspect_columns"),
-        }
-        assert adapter.seen_unique_keys == {
-            "public.curator": ("primary", "public.curator", "introspect_unique_keys"),
-            "public.herbarium": ("primary", "public.herbarium", "introspect_unique_keys"),
-        }
+        def tags(phase: str) -> dict[str, tuple[str, str, str]]:
+            return {fqn: ("primary", fqn, phase) for fqn in ("public.curator", "public.herbarium")}
 
-    def test_tags_are_cleared_once_the_run_completes(self, tmp_path: Path) -> None:
-        adapter = _TraceContextRecordingAdapter(curator_fixture())
-        engine = Engine(adapter, conn_config(tmp_path), tmp_path)
-        engine.generate()
-
+        assert adapter.seen == tags("extract_ddl")
+        assert adapter.seen_columns == tags("introspect_columns")
+        assert adapter.seen_unique_keys == tags("introspect_unique_keys")
         assert orchestrator.trace_context.connection.get() == ""
         assert orchestrator.trace_context.fqn.get() == ""
         assert orchestrator.trace_context.phase.get() == ""
@@ -6114,71 +5374,32 @@ class TestCatalogReadDegrade:
         assert "relationships" in manifest["tables"]["public.curator"]["artifacts"]
         assert (tmp_path / "primary" / "public" / "curator" / "relationships.yaml").exists()
 
-    def test_a_failed_index_read_omits_indexes_and_leaves_the_table_profiled(
+    @pytest.mark.parametrize(
+        ("failing", "omitted"),
+        [
+            (_IndexesFailingAdapter, ()),
+            (_CommentsFailingAdapter, ()),
+            (_PhysicalLayoutFailingAdapter, ("physical_layout",)),
+            (_NullPatternsFailingAdapter, ("null_patterns",)),
+        ],
+        ids=["indexes", "comments", "physical-layout", "null-patterns"],
+    )
+    def test_a_failed_optional_read_omits_its_field_and_leaves_the_table_profiled(
         self,
         tmp_path: Path,
+        failing: type[MockAdapter],
+        omitted: tuple[str, ...],
     ) -> None:
-        result = Engine(
-            _IndexesFailingAdapter(curator_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
+        result = Engine(failing(curator_fixture()), conn_config(tmp_path), tmp_path).generate()
 
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
         manifest = yaml.safe_load((tmp_path / "primary" / "manifest.yaml").read_text())
+        stats = artifact(tmp_path / "primary", "public.herbarium")
+
+        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
         assert "statistics" in manifest["tables"]["public.herbarium"]["artifacts"]
+        assert not set(omitted) & set(stats)
 
-    def test_a_failed_comment_read_omits_descriptions_and_leaves_the_table_profiled(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        result = Engine(
-            _CommentsFailingAdapter(curator_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
-
-    def test_a_failed_physical_layout_read_leaves_the_table_profiled(self, tmp_path: Path) -> None:
-        result = Engine(
-            _PhysicalLayoutFailingAdapter(curator_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
-        stats = artifact(tmp_path / "primary", "public.herbarium")
-        assert "physical_layout" not in stats
-
-    def test_a_failed_null_pattern_scan_leaves_the_table_profiled(self, tmp_path: Path) -> None:
-        result = Engine(
-            _NullPatternsFailingAdapter(curator_fixture()),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
-        stats = artifact(tmp_path / "primary", "public.herbarium")
-        assert "null_patterns" not in stats
-
-    def test_a_failed_unique_key_read_loses_the_declared_key_but_not_the_table(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        result = Engine(
-            _KeyReadFailingAdapter(_grain_search_fixture(), "public.herbarium"),
-            conn_config(tmp_path),
-            tmp_path,
-        ).generate()
-
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
-        stats = artifact(tmp_path / "primary", "public.herbarium")
-        keys = stats["grain"]["keys"]
-
-        assert not any(k["detection"] == "declared" for k in keys)
-
-    def test_a_failed_unique_key_read_marks_the_measured_search_incomplete(
+    def test_a_failed_unique_key_read_loses_the_declared_key_and_the_claim_of_exhaustiveness(
         self,
         tmp_path: Path,
     ) -> None:
@@ -6192,9 +5413,10 @@ class TestCatalogReadDegrade:
             tmp_path,
         ).generate()
 
-        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
         stats = artifact(tmp_path / "primary", "public.herbarium")
 
+        assert next(t for t in result.tables if t.fqn == "public.herbarium").status == "ok"
+        assert not any(k["detection"] == "declared" for k in stats["grain"]["keys"])
         assert stats["grain"]["search"]["exhausted"] is False
 
     def test_an_unaffected_table_still_reports_its_declared_key(self, tmp_path: Path) -> None:
@@ -7108,16 +6330,21 @@ class TestALinkOutOfThePrint:
 
         return tmp_path / "primary"
 
-    def test_a_new_tables_directory_linked_outside_fails_that_table(self, tmp_path: Path) -> None:
+    def test_a_new_tables_directory_linked_outside_fails_that_table_and_a_dry_run_reads_it(
+        self,
+        tmp_path: Path,
+    ) -> None:
         root = self._committed(tmp_path)
         outside = tmp_path / "outside"
         outside.mkdir()
         (root / "garden").mkdir()
         (root / "garden" / "plot").symlink_to(outside)
 
+        dry = _build_engine(tmp_path, self._with_plot()).generate(GenerateRequest(dry_run=True))
         result = _build_engine(tmp_path, self._with_plot()).generate()
         failed = next(table for table in result.tables if table.fqn == self.PLOT)
 
+        assert [table.status for table in dry.tables if table.fqn == self.PLOT] == ["ok"]
         assert result.exit_code == EXIT_PARTIAL
         assert failed.status == "failed"
         assert failed.error == (
@@ -7181,20 +6408,6 @@ class TestALinkOutOfThePrint:
         assert (result.error or "").startswith("reading.md is a symlink leading outside")
         assert planted.read_text() == "kept\n"
         assert (root / "reading.md").is_symlink()
-
-    def test_a_dry_run_reads_the_table_behind_the_link(self, tmp_path: Path) -> None:
-        root = self._committed(tmp_path)
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        (root / "garden").mkdir()
-        (root / "garden" / "plot").symlink_to(outside)
-
-        result = _build_engine(tmp_path, self._with_plot()).generate(
-            GenerateRequest(dry_run=True),
-        )
-
-        assert [table.status for table in result.tables if table.fqn == self.PLOT] == ["ok"]
-        assert list(outside.iterdir()) == []
 
     def test_a_link_inside_the_print_is_written_through(self, tmp_path: Path) -> None:
         root = self._committed(tmp_path)

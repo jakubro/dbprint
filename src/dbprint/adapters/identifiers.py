@@ -5,20 +5,17 @@ Folding, quoting or splitting a name anywhere else lets two statements address d
 
 from __future__ import annotations
 
-import re
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Self
 
 from dbprint.config.selectors import expand
-from dbprint.spec.fqn import SEPARATOR
+from dbprint.spec.fqn import PATH_SEGMENT_RE, SEPARATOR
 from dbprint.spec.fqn import join as join_fqn
 from .base import ColumnMeta, RequiredFilter, TableMeta, TableType
 from .dialect import Dialect
 
-
-PATH_SEGMENT_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]*$")
 
 SOURCE_ALIAS = "src"
 

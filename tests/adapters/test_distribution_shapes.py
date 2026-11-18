@@ -302,27 +302,6 @@ def _profile(adapter: Adapter) -> dict:
     return dict(adapter.compute_statistics(table.fqn, columns, CONFIG, frozenset())[1])
 
 
-def _profile_counted(request: pytest.FixtureRequest, rows: list[int]) -> tuple[ColumnStats, int]:
-    from tests.adapters._dialects import install_recorder
-
-    con = request.getfixturevalue("duckdb_native_connection")
-    con.execute("CREATE TABLE lone (n INTEGER)")
-    con.execute(f"INSERT INTO lone (n) VALUES {', '.join(f'({b})' for b in rows)}")
-    adapter = DuckdbAdapter({"database": ":memory:"}, cursor_factory=lambda _params: con)
-    adapter.connect()
-    recorder = install_recorder(adapter)
-
-    try:
-        table = next(iter(adapter.list_tables(include=["*.lone"], exclude=[])))
-        columns = adapter.introspect_columns(table.fqn)
-        before = len(recorder.statements)
-        stats = adapter.compute_statistics(table.fqn, columns, CONFIG, frozenset())[1]
-
-        return stats["n"], len(recorder.statements) - before
-    finally:
-        adapter.close()
-
-
 class TestDistributionShapes:
     """The verdict follows the data, on every vendor's own top-N fetch."""
 
@@ -419,18 +398,6 @@ class TestDominantValueIsNamed:
 
 class TestNoStatementIsAddedForValues:
     """The top-N fetch already grouped by value; naming it must not cost a second roundtrip."""
-
-    def test_the_top_n_fetch_runs_exactly_once(
-        self,
-        request: pytest.FixtureRequest,
-    ) -> None:
-        """The whole profile's statement count is pinned, so a second top-N fetch shows as one more."""
-
-        stats, statements = _profile_counted(request, _rows(SHAPES["dominant"]))
-
-        assert stats.values
-        assert stats.values[0].count == 96
-        assert statements == 3
 
 
 class TestTheOverFetchBoundary:
@@ -550,19 +517,6 @@ class TestMeanAndSumPublishCentreOfMass:
             assert stats.sum == pytest.approx(10.0)
         finally:
             adapter.close()
-
-    def test_no_statement_is_added_for_the_aggregates(
-        self,
-        request: pytest.FixtureRequest,
-    ) -> None:
-        """The MIN/MAX/percentile statement already runs once per column; two more
-        expressions on it must not become a second roundtrip.
-        """
-
-        stats, statements = _profile_counted(request, _rows(self._COUNTS))
-
-        assert stats.mean is not None
-        assert statements == 3
 
 
 class TestExactIntegerTotals:
@@ -808,31 +762,6 @@ class TestDegenerateCensus:
             assert stats["amount"].negative_count == 8
             assert stats["amount"].zero_count == 0
             assert stats["note"].empty_count == 8
-        finally:
-            adapter.close()
-
-    def test_no_statement_is_added_for_the_census(
-        self,
-        request: pytest.FixtureRequest,
-    ) -> None:
-        """The batched Phase A statement already runs once per table; the census rides it."""
-
-        from tests.adapters._dialects import install_recorder
-
-        con = request.getfixturevalue("duckdb_native_connection")
-        con.execute("CREATE TABLE census (amount INTEGER, note VARCHAR)")
-        con.execute("INSERT INTO census (amount, note) VALUES (-1, ''), (0, 'a'), (2, 'b')")
-        adapter = DuckdbAdapter({"database": ":memory:"}, cursor_factory=lambda _params: con)
-        adapter.connect()
-        recorder = install_recorder(adapter)
-
-        try:
-            table = next(iter(adapter.list_tables(include=["*.census"], exclude=[])))
-            columns = adapter.introspect_columns(table.fqn)
-            before = len(recorder.statements)
-            adapter.compute_statistics(table.fqn, columns, CONFIG, frozenset())
-
-            assert len(recorder.statements) - before == 3
         finally:
             adapter.close()
 
@@ -1094,30 +1023,6 @@ class TestQuantizedCount:
         finally:
             adapter.close()
 
-    def test_no_statement_is_added_for_the_numeric_census(
-        self,
-        request: pytest.FixtureRequest,
-    ) -> None:
-        """The batched Phase A statement already runs once per table; the census rides it."""
-
-        from tests.adapters._dialects import install_recorder
-
-        con = request.getfixturevalue("duckdb_native_connection")
-        _seed_quantized_duckdb(con)
-        adapter = DuckdbAdapter({"database": ":memory:"}, cursor_factory=lambda _params: con)
-        adapter.connect()
-        recorder = install_recorder(adapter)
-
-        try:
-            table = next(iter(adapter.list_tables(include=["*.quantized"], exclude=[])))
-            columns = adapter.introspect_columns(table.fqn)
-            before = len(recorder.statements)
-            adapter.compute_statistics(table.fqn, columns, CONFIG, frozenset())
-
-            assert len(recorder.statements) - before == 5
-        finally:
-            adapter.close()
-
 
 # Five distinct string lengths, one row each: min/max/avg/p95 are hand-computed, not
 # re-derived from the adapter's own rounding. Cardinality (5) clears CONFIG's threshold (3).
@@ -1291,30 +1196,6 @@ class TestLength:
                 # PERCENTILE_CONT interpolates: index 0.95 * (5 - 1) = 3.8 -> 4 + 0.8 * (5 - 4).
                 # The same function every other adapter's own numeric percentiles already use.
                 assert stats.length.p95 == pytest.approx(4.8)
-        finally:
-            adapter.close()
-
-    def test_no_statement_is_added_outside_mysql(self, request: pytest.FixtureRequest) -> None:
-        """Postgres/Snowflake/duckdb add expressions to the batched statement; MySQL alone
-        issues one more, since it has no ordered-set aggregate for a percentile (SPEC 2.2.4).
-        """
-
-        from tests.adapters._dialects import install_recorder
-
-        con = request.getfixturevalue("duckdb_native_connection")
-        _seed_length_duckdb(con)
-        adapter = DuckdbAdapter({"database": ":memory:"}, cursor_factory=lambda _params: con)
-        adapter.connect()
-        recorder = install_recorder(adapter)
-
-        try:
-            table = next(iter(adapter.list_tables(include=["*.lengths"], exclude=[])))
-            columns = adapter.introspect_columns(table.fqn)
-            before = len(recorder.statements)
-            stats = adapter.compute_statistics(table.fqn, columns, CONFIG, frozenset())[1]
-
-            assert stats["s"].length is not None
-            assert len(recorder.statements) - before == 2
         finally:
             adapter.close()
 

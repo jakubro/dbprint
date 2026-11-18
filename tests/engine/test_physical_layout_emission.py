@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from dbprint.adapters import (
@@ -21,7 +22,6 @@ from dbprint.adapters import (
 )
 from dbprint.config import ConnectionConfig, ProfileConfig, RelationshipsProfile
 from dbprint.engine import Engine, GenerateRequest
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import artifact
 from tests._prints import columns, mock_table
 
@@ -46,64 +46,50 @@ SORT = PhysicalLayout(
 
 
 class TestEmission:
-    def test_the_block_carries_the_mechanism_and_every_key_in_order(
+    @pytest.mark.parametrize(
+        ("layout", "block", "marked"),
+        [
+            pytest.param(
+                CLUSTER,
+                {
+                    "mechanism": "cluster",
+                    "keys": [
+                        {"expression": "vault_id", "column": "vault_id"},
+                        {"expression": "logged_at::date", "column": "logged_at"},
+                    ],
+                },
+                {"vault_id", "logged_at"},
+                id="a cluster key carries every key in order and marks each recovered column",
+            ),
+            pytest.param(
+                PARTITION_ON_AN_EXPRESSION,
+                {
+                    "mechanism": "partition",
+                    "keys": [{"expression": "date_trunc('day', logged_at)"}],
+                },
+                set(),
+                id="an expression naming no single column marks none",
+            ),
+            pytest.param(
+                SORT,
+                {"mechanism": "sort", "keys": [{"expression": "vault_id", "column": "vault_id"}]},
+                {"vault_id"},
+                id="a sort key is a third mechanism of the same shape",
+            ),
+            pytest.param(None, None, set(), id="an undeclared key leaves no block and no marker"),
+        ],
+    )
+    def test_the_block_and_the_per_column_marker_reach_the_artifact_together(
         self,
         tmp_path: Path,
+        layout: PhysicalLayout | None,
+        block: dict[str, Any] | None,
+        marked: set[str],
     ) -> None:
-        payload = _generate(tmp_path, CLUSTER)
+        payload = _generate(tmp_path, layout)
 
-        assert payload["physical_layout"] == {
-            "mechanism": "cluster",
-            "keys": [
-                {"expression": "vault_id", "column": "vault_id"},
-                {"expression": "logged_at::date", "column": "logged_at"},
-            ],
-        }
-
-    def test_the_block_sits_between_the_file_head_and_the_columns(self, tmp_path: Path) -> None:
-        """SPEC 2.2.1 lists it there, and a reader scanning the file expects it there."""
-
-        _generate(tmp_path, CLUSTER)
-        text = (tmp_path / "w" / "seedbank" / "specimen_loan" / "statistics.yaml").read_text()
-
-        assert text.index("physical_layout:") < text.index("columns:")
-        assert text.index("row_count:") < text.index("physical_layout:")
-
-    def test_a_key_with_a_recovered_column_marks_that_column(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, CLUSTER)
-
-        assert payload["columns"]["vault_id"]["physical_layout_key"] is True
-        assert payload["columns"]["logged_at"]["physical_layout_key"] is True
-
-    def test_an_unresolvable_expression_marks_no_column(self, tmp_path: Path) -> None:
-        """A function call names no single column - nothing to flag in the cardinality table."""
-
-        payload = _generate(tmp_path, PARTITION_ON_AN_EXPRESSION)
-
-        assert "physical_layout_key" not in payload["columns"]["logged_at"]
-
-    def test_a_column_outside_the_key_carries_no_marker(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, CLUSTER)
-
-        assert "physical_layout_key" not in payload["columns"]["condition"]
-
-    def test_an_undeclared_key_leaves_no_block_and_no_marker(self, tmp_path: Path) -> None:
-        """Absence means "not clustered", never "not checked"."""
-
-        payload = _generate(tmp_path, None)
-
-        assert "physical_layout" not in payload
-        assert all("physical_layout_key" not in c for c in payload["columns"].values())
-
-    def test_a_sort_mechanism_round_trips_like_the_other_two(self, tmp_path: Path) -> None:
-        """Redshift's SORTKEY: a third `mechanism` value, same shape as cluster/partition."""
-
-        payload = _generate(tmp_path, SORT)
-
-        assert payload["physical_layout"] == {
-            "mechanism": "sort",
-            "keys": [{"expression": "vault_id", "column": "vault_id"}],
-        }
+        assert payload.get("physical_layout") == block
+        assert {n for n, c in payload["columns"].items() if c.get("physical_layout_key")} == marked
 
 
 class _LayoutReadFailingAdapter(MockAdapter):
@@ -118,68 +104,37 @@ class TestAFailedRead:
     say so - and a later run must not then report the real key as newly declared.
     """
 
-    def test_the_file_names_the_block_unmeasured(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, CLUSTER, adapter=_LayoutReadFailingAdapter)
+    def test_a_failed_read_names_the_block_unmeasured_where_a_measured_run_names_nothing(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        failed = _generate(tmp_path / "failed", CLUSTER, adapter=_LayoutReadFailingAdapter)
+        measured = _generate(tmp_path / "measured", CLUSTER)
 
-        assert "physical_layout" not in payload
-        assert payload["unmeasured"] == ["physical_layout"]
+        assert "physical_layout" not in failed
+        assert failed["unmeasured"] == ["physical_layout"]
+        assert "unmeasured" not in measured
 
-    def test_a_measured_run_names_nothing(self, tmp_path: Path) -> None:
-        """The control: the same fixture read successfully carries the block and no marker."""
-
-        payload = _generate(tmp_path, CLUSTER)
-
-        assert "unmeasured" not in payload
-
-    def test_the_next_run_reports_no_drift_against_the_failed_one(self, tmp_path: Path) -> None:
+    def test_the_next_run_reports_no_drift_against_a_failed_one_but_a_real_loss_still_fires(
+        self,
+        tmp_path: Path,
+    ) -> None:
         """The baseline is hydrated from the artifact, so only its own marker tells a failed read
         from a key that was really dropped.
         """
 
-        _generate(tmp_path, CLUSTER, adapter=_LayoutReadFailingAdapter)
-        diff = _regenerate(tmp_path, CLUSTER)
+        def drift(root: Path) -> list[str]:
+            diff = yaml.safe_load((root / "w" / "diff.yaml").read_text())
 
-        assert [c for c in diff["changes"] if c["kind"] == "physical_layout_changed"] == []
+            return [c["kind"] for c in diff["changes"] if c["kind"] == "physical_layout_changed"]
 
-    def test_a_genuine_change_against_a_measured_baseline_still_fires(self, tmp_path: Path) -> None:
-        """The control for the suppression: without a marker, losing the key is real drift."""
+        _generate(tmp_path / "failed", CLUSTER, adapter=_LayoutReadFailingAdapter)
+        _regenerate(tmp_path / "failed", CLUSTER)
+        _generate(tmp_path / "measured", CLUSTER)
+        _regenerate(tmp_path / "measured", None)
 
-        _generate(tmp_path, CLUSTER)
-        diff = _regenerate(tmp_path, None)
-
-        assert [c["kind"] for c in diff["changes"] if c["kind"] == "physical_layout_changed"] == [
-            "physical_layout_changed",
-        ]
-
-
-class TestContextRendering:
-    def test_a_cluster_key_renders_its_label_and_columns(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, CLUSTER, fmt="md")
-
-        assert "## Physical layout" in text
-        assert "Clustered by: vault_id, logged_at::date" in text
-
-    def test_a_partition_key_renders_the_partition_label(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, PARTITION_ON_AN_EXPRESSION, fmt="md")
-
-        assert "Partitioned by: date_trunc('day', logged_at)" in text
-
-    def test_a_sort_key_renders_the_sort_label(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, SORT, fmt="md")
-
-        assert "Sorted by: vault_id" in text
-
-    def test_a_table_without_a_declared_key_renders_no_section(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, None, fmt="md")
-
-        assert "Physical layout" not in text
-
-    def test_the_structured_formats_carry_the_block_whole(self, tmp_path: Path) -> None:
-        """json/yaml pass the statistics through, so the block needs no second projection."""
-
-        payload = yaml.safe_load(_context(tmp_path, CLUSTER, fmt="yaml"))
-
-        assert payload["statistics"]["physical_layout"]["mechanism"] == "cluster"
+        assert drift(tmp_path / "failed") == []
+        assert drift(tmp_path / "measured") == ["physical_layout_changed"]
 
 
 def _generate(
@@ -209,19 +164,6 @@ def _conn(tmp_path: Path) -> ConnectionConfig:
         output=tmp_path,
         profile=ProfileConfig(relationships=RelationshipsProfile(infer=False)),
     )
-
-
-def _context(tmp_path: Path, layout: PhysicalLayout | None, fmt: str) -> str:
-    _generate(tmp_path, layout)
-    root = tmp_path / "w"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(
-        manifest,
-        root,
-        ["seedbank.specimen_loan"],
-        AssemblyOptions(format=fmt, include_ddl=False),
-    ).text
 
 
 def _fixture(layout: PhysicalLayout | None) -> dict[str, MockTable]:

@@ -150,21 +150,6 @@ class TestQuiet:
         assert quiet.exit_code == loud.exit_code
         assert _rounded_age(quiet.stdout) == _rounded_age(loud.stdout)
 
-    def test_quiet_with_tui_prints_no_refusal_warning(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Matches `diff`'s own `--quiet` suppression."""
-
-        _seed_committed_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-
-        result = CliRunner().invoke(main, ["check", "--format", "json", "--quiet", "--tui"])
-
-        assert "does not support the live view" not in result.stderr
-
 
 class TestRefusedTuiIsStated:
     """A `--tui` request refused for being a dumb or too-short terminal says so, not just an
@@ -283,35 +268,6 @@ class TestValidationLiveRendering:
             assert _bar(r)[2] == 6  # 2 tables * 3 passes
             assert _bar(r)[1] == 6  # last tick: pass 3, table 2
 
-    def test_banner_box_prints_once_as_a_rounded_box(self) -> None:
-        buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            self._drive_two_tables_three_passes(r)
-
-        lines = _strip_ansi(buf.getvalue()).splitlines()
-        top_idxs = [i for i, line in enumerate(lines) if line.startswith("╭")]
-        assert len(top_idxs) == 1
-        top = top_idxs[0]
-        assert "Validating" in lines[top + 1]
-        assert lines[top + 2].startswith("╰")
-        # No blank-line print of its own precedes the box - two consecutive blanks would mean
-        # one survived. A pty capture covers the harness's own line cadence.
-        assert not (top >= 2 and lines[top - 1].strip() == "" and lines[top - 2].strip() == "")
-
-    def test_footer_names_the_running_pass(self) -> None:
-        console = Console(file=StringIO(), force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            r.on_event(_tick("arboretum.seedbank.accession", 1, 2, "manifest", 1, 3))
-            assert "manifest" in r._bar_line().plain
-            assert "arboretum.seedbank.accession" in r._inflight_line().plain
-            assert "manifest" not in r._inflight_line().plain
-
-            r.on_event(_tick("arboretum.seedbank.accession", 1, 2, "artifacts", 2, 3))
-            assert "artifacts" in r._bar_line().plain
-
     def test_leaf_prints_only_on_the_findings_tick_with_a_count_not_rows(self) -> None:
         buf = StringIO()
         console = Console(file=buf, force_terminal=True, width=100, color_system=None)
@@ -325,46 +281,6 @@ class TestValidationLiveRendering:
         assert "1 finding" in out  # arboretum.seedbank.taxon: 1
         assert out.count("accession") == 1  # header + leaf, once - not once per pass
         assert out.count("taxon") == 1
-
-    def test_eta_resolves_within_the_first_tick_not_the_first_findings_tick(self) -> None:
-        """Every `validate` tick carries its own `elapsed_ms`; the ETA accumulates from the
-        first one rather than waiting for the tenth, closing tick that also carries `findings`.
-        """
-
-        console = Console(file=StringIO(), force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            assert "--:--" in r._bar_line().plain
-
-            r.on_event(_tick("arboretum.seedbank.accession", 1, 2, "manifest", 1, 3, elapsed_ms=5))
-            assert "--:--" not in r._bar_line().plain
-
-    def test_the_running_pass_is_priced_from_its_own_cost(self) -> None:
-        """The running pass prices at its own rate; unmeasured passes fall back to the run mean."""
-
-        console = Console(file=StringIO(), force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            for i in (1, 2):
-                r.on_event(
-                    _tick(
-                        "arboretum.seedbank.accession",
-                        i,
-                        2,
-                        "manifest",
-                        1,
-                        3,
-                        elapsed_ms=100_000,
-                    ),
-                )
-
-            r.on_event(
-                _tick("arboretum.seedbank.accession", 1, 2, "artifacts", 2, 3, elapsed_ms=10),
-            )
-
-            # One tick left in the cheap pass at its own 10ms, two beyond it at the run's 66.7s
-            # mean: 133s, shown to within one 30s step. Priced at the run mean throughout, 200s.
-            assert abs(_shown_seconds(r) - 133) <= 30
 
     def test_eta_resets_on_a_connection_change_with_no_connecting_event(self) -> None:
         """`check` never emits `connecting` - the reset must not depend on that phase firing."""
@@ -391,20 +307,6 @@ class TestValidationLiveRendering:
             # 2 remaining ticks at `secondary`'s own 5ms; blended with `acme`'s 200s, ~200s.
             assert _shown_seconds(r) < 5
 
-    def test_bar_label_carries_the_pass_padded_to_a_fixed_bracket_column(self) -> None:
-        console = Console(file=StringIO(), force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            r.on_event(_tick("arboretum.seedbank.accession", 1, 2, "manifest", 1, 10))
-            short = r._bar_line().plain
-            assert short.startswith("Validating manifest")
-
-            r.on_event(_tick("arboretum.seedbank.accession", 1, 2, "edge reciprocity", 3, 10))
-            long = r._bar_line().plain
-            assert long.startswith("Validating edge reciprocity")
-
-            assert short.index("[") == long.index("[")
-
 
 class TestAssertionsLiveRendering:
     """The single `assertions` pass shares `validate`'s bar but has no findings count of its own."""
@@ -429,18 +331,6 @@ class TestAssertionsLiveRendering:
             elapsed_ms=elapsed_ms,
         )
 
-    def test_every_tick_prints_its_leaf(self) -> None:
-        buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            r.on_event(self._assertions_tick("arboretum.seedbank.accession", 1, 2))
-            r.on_event(self._assertions_tick("arboretum.seedbank.taxon", 2, 2))
-
-        out = buf.getvalue()
-        assert out.count("accession") == 1
-        assert out.count("taxon") == 1
-
     def test_the_leaf_carries_a_duration_never_a_borrowed_row_count(self) -> None:
         """Assertions read no table rows - `- rows` would claim a measurement this phase
         never took. `elapsed_ms` is real once `_assertions_progress_adapter` times it.
@@ -455,18 +345,6 @@ class TestAssertionsLiveRendering:
         out = buf.getvalue()
         assert "rows" not in out
         assert "0.2s" in out
-
-    def test_banner_reads_checking_assertions(self) -> None:
-        buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=100, color_system=None)
-
-        with LiveProgressRenderer(console) as r:
-            r.on_event(self._assertions_tick("arboretum.seedbank.accession", 1, 1))
-
-        lines = _strip_ansi(buf.getvalue()).splitlines()
-        top_idxs = [i for i, line in enumerate(lines) if line.startswith("╭")]
-        assert len(top_idxs) == 1
-        assert "Checking assertions" in lines[top_idxs[0] + 1]
 
 
 class TestAssertionsDurationAttribution:

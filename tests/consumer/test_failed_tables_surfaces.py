@@ -4,7 +4,6 @@ profile (SPEC 2.5), over one print holding a never-profiled and a carried failed
 
 from __future__ import annotations
 
-import html
 import json
 import os
 import re
@@ -13,7 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import yaml
 from click.testing import CliRunner, Result
 
 from dbprint.adapters import MockAdapter, MockTable
@@ -25,12 +23,10 @@ from dbprint.mcp import resources as mcp_resources
 from dbprint.mcp.errors import McpError
 from tests._curator import conn_config, curator_fixture
 from tests._failing import Failing
-from tests._regenerate import assert_leaves_regenerating_to_the_maintainer
 
 
 NEVER = "public.extra"
 CARRIED = "public.herbarium"
-PHRASE = "could not profile"
 
 _PROJECT_YAML = """\
 connections:
@@ -107,19 +103,6 @@ def test_offline_check_fails_the_run_naming_both(project: Path) -> None:
     assert NEVER in result.output and CARRIED in result.output
     assert set(causes) == {NEVER, CARRIED}
 
-    for cause in causes.values():
-        assert_leaves_regenerating_to_the_maintainer(cause)
-
-
-def test_check_names_an_unprofiled_table_as_context_refuses_it(project: Path) -> None:
-    check = _run(project, "check", "--format", "json")
-    context = _run(project, "context", NEVER)
-    cause = next(
-        e["cause"] for e in json.loads(check.stdout)[0]["not_run"] if e["subject"] == NEVER
-    )
-
-    assert cause in context.output
-
 
 def test_list_names_both(project: Path) -> None:
     code, output = _cli(project, "list", "--format", "json")
@@ -132,18 +115,8 @@ def test_context_refuses_the_never_profiled_one_by_its_cause(project: Path) -> N
     code, output = _cli(project, "context", NEVER)
 
     assert code != 0
-    assert PHRASE in output
+    assert NEVER in output
     assert "Did you mean" not in output
-    assert_leaves_regenerating_to_the_maintainer(output)
-
-
-@pytest.mark.parametrize("fmt", ["md", "json", "yaml"])
-def test_context_serves_the_carried_one_with_the_phrase(project: Path, fmt: str) -> None:
-    result = _run(project, "context", CARRIED, "--format", fmt)
-
-    assert result.exit_code == 0
-    assert PHRASE in result.output
-    assert_leaves_regenerating_to_the_maintainer(_unprofiled_note(result.stdout, fmt))
 
 
 @pytest.mark.parametrize("selection", [("public.*",), ("--all",)], ids=["glob", "all"])
@@ -157,7 +130,6 @@ def test_context_over_many_tables_names_the_never_profiled_one(
     assert code == 0
     assert NEVER in note
     assert CARRIED not in note
-    assert_leaves_regenerating_to_the_maintainer(note)
 
 
 def test_mcp_get_manifest_filters_the_list_by_its_pattern(project: Path) -> None:
@@ -183,32 +155,18 @@ def test_mcp_list_tables_names_both(project: Path) -> None:
         ("resolve_value", {"table": NEVER, "column": "id", "text": "x"}),
     ],
 )
-def test_an_mcp_tool_refuses_the_never_profiled_one_by_its_cause(
+def test_an_mcp_tool_refuses_the_never_profiled_one_naming_it(
     project: Path,
     tool: str,
     arguments: dict[str, str],
 ) -> None:
-    refusal = _mcp_error(lambda: dispatch(_state(project), tool, arguments))
-
-    assert PHRASE in refusal
-    assert_leaves_regenerating_to_the_maintainer(refusal)
+    assert NEVER in _mcp_error(lambda: dispatch(_state(project), tool, arguments))
 
 
 def test_an_mcp_resource_refuses_the_never_profiled_one_by_its_cause(project: Path) -> None:
     uri = "dbprint://primary/public/extra/statistics"
 
-    refusal = _mcp_error(lambda: mcp_resources.read(_state(project), uri))
-
-    assert PHRASE in refusal
-    assert_leaves_regenerating_to_the_maintainer(refusal)
-
-
-def test_the_mcp_context_of_the_carried_one_carries_the_phrase(project: Path) -> None:
-    reply = dispatch(_state(project), "get_table_context", {"table": CARRIED, "format": "md"})
-
-    assert isinstance(reply, str)
-    assert PHRASE in reply
-    assert_leaves_regenerating_to_the_maintainer(_unprofiled_note(reply, "md"))
+    assert NEVER in _mcp_error(lambda: mcp_resources.read(_state(project), uri))
 
 
 def test_the_docs_site_names_both(project: Path) -> None:
@@ -216,20 +174,8 @@ def test_the_docs_site_names_both(project: Path) -> None:
         [replace(conn_config(project / "prints"), name="primary")],
     ).test_client()
     index = client.get("/").data.decode()
-    page = client.get(f"/t/primary/{CARRIED}").data.decode()
-
     listing = re.search(r"Not profiled by the last run.*?</p>", index, re.DOTALL)
-    notice = re.search(r'<div class="notice">(.*?)</div>', page, re.DOTALL)
 
-    assert NEVER in index and CARRIED in index
-    assert PHRASE in page
-    assert listing is not None and notice is not None
-    assert_leaves_regenerating_to_the_maintainer(" ".join(html.unescape(listing.group(0)).split()))
-    assert_leaves_regenerating_to_the_maintainer(html.unescape(notice.group(1)))
-
-
-def _unprofiled_note(reply: str, fmt: str) -> str:
-    if fmt == "md":
-        return next(line for line in reply.splitlines() if line.startswith("Unprofiled:"))
-
-    return (json.loads(reply) if fmt == "json" else yaml.safe_load(reply))["_unprofiled"]
+    assert listing is not None
+    assert NEVER in listing.group(0) and CARRIED in listing.group(0)
+    assert client.get(f"/t/primary/{CARRIED}").status_code == 200

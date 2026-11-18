@@ -54,6 +54,9 @@ class TestIncoherentRatioIsNeverPublishedAsSound:
 
         assert result not in ("dominant_value", "long_tail")
 
+    def test_a_coherent_list_is_unaffected(self) -> None:
+        assert classify([96, 1], 100, exhaustive=True) == "dominant_value"
+
 
 class TestSingleValueColumn:
     """SPEC 2.2.7: a `cardinality = 1` column reads `dominant_value`, coherent or not."""

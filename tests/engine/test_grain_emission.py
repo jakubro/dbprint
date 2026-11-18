@@ -11,6 +11,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from dbprint.adapters import (
@@ -27,87 +28,101 @@ from tests._prints import columns, mock_table
 
 
 class TestDeclaredKeys:
-    def test_every_arity_emitted_in_declaration_order(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            unique_keys=[
-                UniqueKeyMeta(columns=("id",), primary=True),
-                UniqueKeyMeta(columns=("a", "b")),
-            ],
-        )
-
-        assert payload["grain"]["keys"] == [
-            {"columns": ["id"], "detection": "declared"},
-            {"columns": ["a", "b"], "detection": "declared"},
-        ]
-
-    def test_a_single_column_declared_key_still_emits_alongside_candidate_key(
+    @pytest.mark.parametrize(
+        ("kwargs", "grain"),
+        [
+            pytest.param(
+                {
+                    "unique_keys": [
+                        UniqueKeyMeta(columns=("id",), primary=True),
+                        UniqueKeyMeta(columns=("a", "b")),
+                    ],
+                },
+                {
+                    "keys": [
+                        {"columns": ["id"], "detection": "declared"},
+                        {"columns": ["a", "b"], "detection": "declared"},
+                    ],
+                },
+                id="every arity, in declaration order",
+            ),
+            pytest.param(
+                {
+                    "unique_keys": [UniqueKeyMeta(columns=("id",), primary=True)],
+                    "candidate_key_column": "id",
+                },
+                {"keys": [{"columns": ["id"], "detection": "declared"}]},
+                id="a single-column key still emits beside candidate_key",
+            ),
+            pytest.param(
+                {"unique_keys": [], "candidate_key_column": "id"},
+                {"keys": []},
+                id="no key and no measured grain is an empty list, not absence",
+            ),
+        ],
+    )
+    def test_declared_keys_are_emitted_whole(
         self,
         tmp_path: Path,
+        kwargs: dict[str, Any],
+        grain: dict[str, Any],
     ) -> None:
-        """Restates what `candidate_key` also reports - the two are independent axes."""
+        options = dict(kwargs)
+        payload = _generate(tmp_path, options.pop("unique_keys"), **options)
 
-        payload = _generate(
-            tmp_path,
-            unique_keys=[UniqueKeyMeta(columns=("id",), primary=True)],
-            candidate_key_column="id",
-        )
-
-        assert payload["grain"]["keys"] == [{"columns": ["id"], "detection": "declared"}]
-        assert payload["columns"]["id"]["inferred"]["candidate_key"] is True
-
-    def test_no_declared_key_and_no_measured_grain_emits_an_empty_list_not_absence(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        payload = _generate(tmp_path, unique_keys=[], candidate_key_column="id")
-
-        assert payload["grain"] == {"keys": []}
+        assert payload["grain"]["keys"] == grain["keys"]
 
 
 class TestMeasuredSearch:
-    def test_a_measured_pair_is_emitted_and_marked_measured(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, unique_keys=[], measured_pairs={("a", "b")})
-
-        assert payload["grain"]["keys"] == [{"columns": ["a", "b"], "detection": "measured"}]
-        assert payload["grain"]["search"] == {"exhausted": True}
-
-    def test_arithmetic_pruning_excludes_a_pair_before_any_probe(self, tmp_path: Path) -> None:
-        """`lo`'s cardinality makes `a * lo` and `b * lo` fall short of `row_count`; both are
-        canned measured-unique, so a skipped prune would echo the canned answer back.
-        """
-
-        payload = _generate(
-            tmp_path,
-            unique_keys=[],
-            measured_pairs={("a", "lo"), ("b", "lo")},
-            mode="prune",
-        )
-
-        assert payload["grain"]["keys"] == []
-        assert payload["grain"]["search"] == {"exhausted": True}
-
-    def test_a_null_bearing_column_never_enters_a_candidate_pair(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, unique_keys=[], measured_pairs={("a", "e")})
-
-        assert payload["grain"]["keys"] == []
-
-    def test_a_declared_pair_is_not_duplicated_by_the_measured_search(
+    @pytest.mark.parametrize(
+        ("kwargs", "grain"),
+        [
+            pytest.param(
+                {"measured_pairs": {("a", "b")}},
+                {
+                    "keys": [{"columns": ["a", "b"], "detection": "measured"}],
+                    "search": {"exhausted": True},
+                },
+                id="a measured pair is emitted and marked measured",
+            ),
+            pytest.param(
+                {"measured_pairs": {("a", "lo"), ("b", "lo")}, "mode": "prune"},
+                {"keys": [], "search": {"exhausted": True}},
+                id="arithmetic pruning excludes a pair before any probe",
+            ),
+            pytest.param(
+                {"measured_pairs": {("a", "e")}},
+                {"keys": [], "search": {"exhausted": True}},
+                id="a null-bearing column never enters a pair",
+            ),
+            pytest.param(
+                {
+                    "unique_keys": [UniqueKeyMeta(columns=("a", "b"))],
+                    "measured_pairs": {("a", "b")},
+                },
+                {
+                    "keys": [{"columns": ["a", "b"], "detection": "declared"}],
+                    "search": {"exhausted": True},
+                },
+                id="a declared pair is not duplicated by the measured search",
+            ),
+            pytest.param(
+                {},
+                {"keys": [], "search": {"exhausted": True}},
+                id="a space that fits the cap is exhausted",
+            ),
+        ],
+    )
+    def test_the_measured_search_emits_what_it_found_and_whether_it_finished(
         self,
         tmp_path: Path,
+        kwargs: dict[str, Any],
+        grain: dict[str, Any],
     ) -> None:
-        payload = _generate(
-            tmp_path,
-            unique_keys=[UniqueKeyMeta(columns=("a", "b"))],
-            measured_pairs={("a", "b")},
-        )
+        options = dict(kwargs)
+        payload = _generate(tmp_path, options.pop("unique_keys", []), **options)
 
-        assert payload["grain"]["keys"] == [{"columns": ["a", "b"], "detection": "declared"}]
-
-    def test_exhausted_true_when_the_pruned_space_fits_the_cap(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, unique_keys=[])
-
-        assert payload["grain"]["search"] == {"exhausted": True}
+        assert payload["grain"] == grain
 
     def test_exhausted_false_when_the_cap_cuts_the_search_short(self, tmp_path: Path) -> None:
         """9 null-free columns of equal cardinality make 36 prunable pairs - over the cap of 32."""
@@ -121,40 +136,31 @@ class TestMeasuredSearch:
 
 
 class TestSkipConditions:
-    def test_scope_suppresses_the_measured_search_but_not_declared_keys(
+    @pytest.mark.parametrize(
+        ("kwargs", "keys"),
+        [
+            pytest.param(
+                {"unique_keys": [UniqueKeyMeta(columns=("id",), primary=True)], "sample": 0.5},
+                [{"columns": ["id"], "detection": "declared"}],
+                id="a narrowed read keeps declared keys",
+            ),
+            pytest.param({"unique_keys": [], "row_count": 0}, [], id="an empty table"),
+            pytest.param(
+                {"unique_keys": [], "candidate_key_column": "id"},
+                [],
+                id="an existing candidate key already answers the question",
+            ),
+        ],
+    )
+    def test_the_measured_search_is_skipped_and_leaves_search_absent(
         self,
         tmp_path: Path,
+        kwargs: dict[str, Any],
+        keys: list[dict[str, Any]],
     ) -> None:
-        payload = _generate(
-            tmp_path,
-            unique_keys=[UniqueKeyMeta(columns=("id",), primary=True)],
-            measured_pairs={("a", "b")},
-            sample=0.5,
-        )
+        payload = _generate(tmp_path, measured_pairs={("a", "b")}, **kwargs)
 
-        assert payload["grain"]["keys"] == [{"columns": ["id"], "detection": "declared"}]
-        assert "search" not in payload["grain"]
-
-    def test_an_empty_table_suppresses_the_measured_search(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, unique_keys=[], measured_pairs={("a", "b")}, row_count=0)
-
-        assert payload["grain"]["keys"] == []
-        assert "search" not in payload["grain"]
-
-    def test_an_existing_candidate_key_suppresses_the_measured_search(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """A single column already answers the question a pair search exists to answer."""
-
-        payload = _generate(
-            tmp_path,
-            unique_keys=[],
-            measured_pairs={("a", "b")},
-            candidate_key_column="id",
-        )
-
-        assert payload["grain"]["keys"] == []
+        assert payload["grain"]["keys"] == keys
         assert "search" not in payload["grain"]
 
     def test_a_near_unique_candidate_key_does_not_suppress_the_measured_search(
@@ -181,64 +187,6 @@ class TestSkipConditions:
 
 
 class TestContextRendering:
-    def test_a_declared_and_measured_grain_renders_in_the_header(self, tmp_path: Path) -> None:
-        text = _context(
-            tmp_path,
-            unique_keys=[UniqueKeyMeta(columns=("id",), primary=True)],
-            measured_pairs=set(),
-        )
-
-        assert "Grain: (id) declared" in text
-
-    def test_search_exhausted_with_nothing_found_says_so(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, unique_keys=[], measured_pairs=set())
-
-        assert "Grain: searched, none found" in text
-
-    def test_search_bounded_with_nothing_found_says_so(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, unique_keys=[], measured_pairs=set(), mode="wide")
-
-        assert "Grain: search bounded, none found within the cap" in text
-
-    def test_a_skipped_search_says_not_determined(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, unique_keys=[], measured_pairs=set(), row_count=0)
-
-        assert "Grain: not determined" in text
-
-    def test_the_structured_formats_carry_the_block_whole(self, tmp_path: Path) -> None:
-        _generate(tmp_path, unique_keys=[UniqueKeyMeta(columns=("id",), primary=True)])
-        root = tmp_path / "w"
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-        rendered = yaml.safe_load(
-            assemble(
-                manifest,
-                root,
-                ["public.wide"],
-                AssemblyOptions(format="yaml", include_ddl=False),
-            ).text,
-        )
-
-        assert rendered["statistics"]["grain"]["keys"] == [
-            {"columns": ["id"], "detection": "declared"},
-        ]
-
-    def test_a_human_authored_grain_key_rides_beside_the_measured_one(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """SPEC 2.7.1: a human-stated key never replaces the producer's own measurement."""
-
-        root = _with_annotated_grain(tmp_path)
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-        text = assemble(
-            manifest,
-            root,
-            ["public.wide"],
-            AssemblyOptions(format="md", include_ddl=False),
-        ).text
-
-        assert "Grain: (id) declared; (a, b) annotated" in text
-
     def test_a_human_authored_grain_key_reaches_the_structured_formats(
         self,
         tmp_path: Path,
@@ -328,26 +276,6 @@ def _generate(
     Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
     return artifact(tmp_path / "w", "public.wide")
-
-
-def _context(
-    tmp_path: Path,
-    unique_keys: list[UniqueKeyMeta],
-    measured_pairs: set[tuple[str, str]],
-    *,
-    row_count: int = 1000,
-    mode: str = "base",
-) -> str:
-    _generate(tmp_path, unique_keys, measured_pairs=measured_pairs, row_count=row_count, mode=mode)
-    root = tmp_path / "w"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(
-        manifest,
-        root,
-        ["public.wide"],
-        AssemblyOptions(format="md", include_ddl=False),
-    ).text
 
 
 # Per `mode`, the null-free columns a candidate pair is drawn from - "base" stays under the

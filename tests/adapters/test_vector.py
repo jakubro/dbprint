@@ -13,7 +13,6 @@ from dbprint.adapters.dialect import Vendor
 from dbprint.config.project import RedactRule
 from tests.adapters._composites import generate, psql
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
-from tests.adapters._sql_style import alias_violations, layout_violations, violations
 
 
 _VECTOR_TYPES: dict[str, str] = {
@@ -150,8 +149,6 @@ def test_the_vector_read_speaks_its_own_dialect(
     (statement,) = _read(vendor, monkeypatch, STATS_MODULES[vendor])
 
     assert foreign_fragments(statement, vendor) == []
-    assert violations(statement, vendor) + alias_violations(statement, vendor) == []
-    assert layout_violations(statement, vendor) == []
 
 
 def test_mysql_names_the_norm_and_zero_count_unmeasured(monkeypatch: pytest.MonkeyPatch) -> None:

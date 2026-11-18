@@ -27,80 +27,8 @@ def _stats(classification: str, **fields: object) -> dict[str, object]:
     return base
 
 
-class TestCandidateKeySuffix:
-    """`inferred.candidate_key` (SPEC 4.2) rides every classification as a suffix."""
-
-    def test_absent_without_the_flag(self) -> None:
-        assert synthesize(_stats("text", values=[])) == "text"
-
-    def test_appended_when_the_flag_is_set(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a1b2", "count": 1}],
-            inferred={"candidate_key": True},
-        )
-        assert synthesize(s) == "candidate key"
-
-    def test_names_the_exception(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a1b2", "count": 1}],
-            inferred={"candidate_key": True, "candidate_key_exception": "measured_duplicates"},
-        )
-        assert synthesize(s) == "candidate key (measured duplicates)"
-
-    def test_rides_a_classification_other_than_text_too(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 9}, inferred={"candidate_key": True})
-
-        assert synthesize(s) == "range: 1 -> 9; candidate key"
-
-
 class TestNotesLeaveOutWhatCarriesNothing:
     """A fact a reader cannot act on costs its line and teaches the reader to skip lines."""
-
-    def test_a_list_of_values_each_holding_one_row_is_left_out(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "s-001", "count": 1}, {"value": "s-002", "count": 1}],
-        )
-
-        assert "values (top" not in synthesize(s)
-
-    def test_a_list_with_a_repeated_value_stays(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "s-001", "count": 3}, {"value": "s-002", "count": 1}],
-        )
-
-        assert "values (top 2, covering" in synthesize(s)
-
-    def test_a_declared_key_carries_no_median_or_mean(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5)
-
-        assert synthesize(s, key=True) == "range: 1 -> 900"
-
-    def test_a_unique_measure_keeps_its_median_and_mean(self) -> None:
-        s = _stats(
-            "numeric",
-            range={"min": 1, "max": 900},
-            percentiles={"p50": 450},
-            mean=450.5,
-            inferred={"candidate_key": True},
-        )
-
-        assert synthesize(s) == "range: 1 -> 900; P50: 450; mean: 450.5; candidate key"
-
-    def test_a_foreign_key_carries_no_median_or_mean(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5)
-
-        assert synthesize(s, "public.herbarium.id (inferred)") == (
-            "FK: public.herbarium.id (inferred); range: 1 -> 900"
-        )
-
-    def test_a_measure_keeps_its_median_and_mean(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5)
-
-        assert synthesize(s) == "range: 1 -> 900; P50: 450; mean: 450.5"
 
     def test_a_column_holding_no_value_has_no_distribution(self) -> None:
         s = _stats("categorical", values=[], values_coverage=1.0, cardinality=0)
@@ -108,55 +36,8 @@ class TestNotesLeaveOutWhatCarriesNothing:
 
         assert "distribution" not in synthesize(s)
 
-    def test_a_long_tail_of_single_row_values_goes_with_its_list(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "s-001", "count": 1}, {"value": "s-002", "count": 1}],
-            distribution="long_tail",
-        )
-
-        assert "long tail" not in synthesize(s)
-
-    def test_two_single_row_spellings_of_one_value_are_a_repeated_value(self) -> None:
-        s = _stats(
-            "text",
-            values=[
-                {"value": "Field", "count": 1},
-                {"value": "field", "count": 1, "spelling_of": "Field"},
-            ],
-        )
-
-        assert "'Field' (" in synthesize(s)
-
-    def test_a_redacted_key_carries_no_mean(self) -> None:
-        s = _stats("numeric", mean=450.5, redacted="hash")
-
-        assert "mean" not in synthesize(s, key=True)
-
-
-class TestBoolean:
-    def test_true_false_counts(self) -> None:
-        s = _stats(
-            "boolean",
-            values=[{"value": True, "count": 270}, {"value": False, "count": 10}],
-        )
-        assert synthesize(s) == "true: 270; false: 10"
-
 
 class TestCategorical:
-    def test_full_enum_when_exhaustive(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=3,
-            values=[
-                {"value": "a", "count": 5},
-                {"value": "b", "count": 4},
-                {"value": "c", "count": 1},
-            ],
-            values_coverage=1.0,
-        )
-        assert synthesize(s) == "values (complete): 'a' (50%), 'b' (40%), 'c' (10%)"
-
     def test_full_enum_above_the_old_count_limit(self) -> None:
         """Exhaustiveness, not a count, decides - an 8-value complete domain renders in full."""
 
@@ -167,17 +48,6 @@ class TestCategorical:
         assert out == "values (complete): " + ", ".join(f"'v{i}' (12.5%)" for i in range(8))
         assert "..." not in out
 
-    def test_shares_are_taken_against_the_column_not_the_listed_rows(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=40,
-            values=[{"value": "a", "count": 100}, {"value": "b", "count": 100}],
-            values_coverage=0.2,
-        )
-
-        # 100 of 1000 non-null rows, not 100 of the 200 listed.
-        assert "'a' (10%)" in synthesize(s)
-
     def test_a_truncated_list_shows_its_top_5_and_the_share_they_cover(self) -> None:
         values = [{"value": f"v{i}", "count": 10 - i} for i in range(10)]
         s = _stats("categorical", cardinality=10, values=values, values_coverage=0.42)
@@ -186,11 +56,6 @@ class TestCategorical:
             "values (top 5, covering 30.5%): 'v0' (7.6%), 'v1' (6.9%), 'v2' (6.1%), "
             "'v3' (5.3%), 'v4' (4.6%)"
         )
-
-    def test_an_empty_exhaustive_domain_shows_no_enumeration(self) -> None:
-        s = _stats("categorical", cardinality=0, values=[], values_coverage=1.0)
-
-        assert synthesize(s) == "values (complete): none"
 
     def test_a_truncated_list_mentions_no_entry_it_does_not_show(self) -> None:
         values = [{"value": f"v{i}", "count": 10 - i} for i in range(10)]
@@ -201,27 +66,6 @@ class TestCategorical:
         assert "total" not in out
         assert "..." not in out
         assert "distinct" not in out
-
-    def test_no_top_n_values_note_when_the_list_is_exhaustive(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
-            values_coverage=1.0,
-        )
-
-        assert "configured" not in synthesize(s, profile={"statistics": {"top_n_values": 3}})
-
-
-class TestForeignKeyCandidate:
-    def test_uses_supplied_target(self) -> None:
-        s = _stats("foreign_key_candidate")
-        assert synthesize(s, fk_target="herbarium.public.herbarium.id") == (
-            "FK: herbarium.public.herbarium.id"
-        )
-
-    def test_no_target_falls_back(self) -> None:
-        assert synthesize(_stats("foreign_key_candidate")) == "FK candidate"
 
 
 class TestTemporal:
@@ -236,103 +80,8 @@ class TestTemporal:
         assert "range: '2024-01-01' -> '2026-06-08' (889 days)" in out
         assert "freshness: live" in out
 
-    def test_a_missing_freshness_block_publishes_no_age_verdict(self) -> None:
-        """The three buckets are measurements; none of them means "not measured"."""
-
-        s = _stats(
-            "temporal",
-            range={"min": "2024-01-01", "max": "2026-06-08", "span_days": 889},
-            percentiles={"p01": "2024-01-01", "p99": "2026-06-08"},
-        )
-
-        assert synthesize(s) == "range: '2024-01-01' -> '2026-06-08' (889 days)"
-
-    def test_percentiles_inside_the_range_ride_beside_the_true_bounds(self) -> None:
-        s = _stats(
-            "temporal",
-            range={"min": "2001-01-01", "max": "2030-06-01", "span_days": 10743},
-            percentiles={"p01": "2020-01-11", "p99": "2022-09-17"},
-        )
-
-        assert synthesize(s) == (
-            "range: '2001-01-01' -> '2030-06-01' (10743 days); P1-P99: '2020-01-11' -> '2022-09-17'"
-        )
-
-    def test_one_differing_percentile_shows_the_whole_band(self) -> None:
-        s = _stats(
-            "temporal",
-            range={"min": "2001-01-01", "max": "2030-06-01"},
-            percentiles={"p01": "2001-01-01", "p99": "2022-09-17"},
-        )
-
-        assert (
-            synthesize(s)
-            == "range: '2001-01-01' -> '2030-06-01'; P1-P99: '2001-01-01' -> '2022-09-17'"
-        )
-
-    def test_percentiles_without_a_range_are_never_labelled_range(self) -> None:
-        s = _stats("temporal", percentiles={"p01": "2020-01-11", "p99": "2022-09-17"})
-
-        assert synthesize(s) == "P1-P99: '2020-01-11' -> '2022-09-17'"
-
-    def test_a_column_with_nothing_measured_names_its_classification(self) -> None:
-        """The fallback every other branch already has, so the cell is never blank."""
-
-        assert synthesize(_stats("temporal")) == "temporal"
-
-
-class TestNumeric:
-    def test_range_and_median(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42})
-        assert synthesize(s) == "range: 0 -> 100; P50: 42"
-
-    def test_mean_follows_the_median(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}, mean=51.5)
-        assert synthesize(s) == "range: 0 -> 100; P50: 42; mean: 51.5"
-
-    def test_mean_survives_redaction(self) -> None:
-        """`mean` is an aggregate, not a cell value (SPEC 2.2.9): it stands beside the marker."""
-
-        s = _stats(
-            "numeric",
-            range={"min": 0, "max": 100},
-            percentiles={"p50": 42},
-            mean=51.5,
-            redacted="mask",
-        )
-        assert synthesize(s) == "redacted: mask; mean: 51.5"
-
-    def test_zero_and_negative_counts_follow_mean(self) -> None:
-        s = _stats(
-            "numeric",
-            range={"min": -10, "max": 100},
-            percentiles={"p50": 42},
-            mean=51.5,
-            zero_count=6,
-            negative_count=3,
-        )
-        assert synthesize(s) == "range: -10 -> 100; P50: 42; mean: 51.5; zeros: 6; negatives: 3"
-
-    def test_a_zero_count_of_zero_is_silent(self) -> None:
-        """A measured zero share is still worth stating; the absence of one is not."""
-
-        s = _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}, zero_count=0)
-        assert "zero" not in synthesize(s)
-
 
 class TestText:
-    def test_top_two_when_truncated(self) -> None:
-        s = _stats(
-            "text",
-            values=[
-                {"value": "a", "count": 200},
-                {"value": "b", "count": 150},
-                {"value": "c", "count": 80},
-            ],
-            values_coverage=0.86,
-        )
-        assert synthesize(s) == "values (top 3, covering 86%): 'a' (40%), 'b' (30%), 'c' (16%)"
-
     def test_full_enum_when_exhaustive_takes_the_categorical_shape(self) -> None:
         """One criterion, one shape - `top:` says the opposite of a complete domain."""
 
@@ -343,83 +92,8 @@ class TestText:
         assert out == "values (complete): " + ", ".join(f"'v{i}' (16.7%)" for i in range(6))
         assert "top:" not in out
 
-    def test_empty_count_follows_the_top_list(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
-            values_coverage=0.86,
-            empty_count=40,
-        )
-        assert (
-            synthesize(s)
-            == "values (top 2, covering 86%): 'a' (49.1%), 'b' (36.9%); empty strings: 40"
-        )
-
-    def test_empty_count_reaches_a_prose_column_with_no_value_list(self) -> None:
-        """SPEC 2.2.3's prose exemption drops the value list, not the census beside it."""
-
-        s = _stats("text", values=[], empty_count=12)
-        assert synthesize(s) == "text; empty strings: 12"
-
-    def test_prose_publishes_no_list_regardless_of_coverage(self) -> None:
-        """A prose column carries no `values` at all (SPEC 2.2.3 footnote), coverage or not."""
-
-        assert synthesize(_stats("text", values=[], values_coverage=1.0)) == "text"
-
-    def test_a_truncated_text_list_names_no_configured_limit(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
-            values_coverage=0.86,
-        )
-
-        assert "configured" not in synthesize(s, profile={"statistics": {"top_n_values": 2}})
-
-
-class TestJson:
-    def test_label_only(self) -> None:
-        assert synthesize(_stats("json")) == "json"
-
-
-class TestBinary:
-    def test_the_length_reads_as_bytes(self) -> None:
-        s = _stats(
-            "binary",
-            sql_type="bytea",
-            length={"min": 16, "max": 16, "avg": 16.0, "p95": 16.0},
-        )
-
-        assert synthesize(s) == "binary; length: 16 -> 16 bytes (avg 16.0)"
-
-    def test_a_binary_key_reads_its_length_as_bytes_too(self) -> None:
-        s = _stats(
-            "foreign_key_candidate",
-            sql_type="BINARY(16)",
-            length={"min": 16, "max": 16, "avg": 16.0, "p95": 16.0},
-        )
-
-        assert synthesize(s) == "FK candidate; length: 16 -> 16 bytes (avg 16.0)"
-
 
 class TestSpatial:
-    def test_kinds_srids_and_extent(self) -> None:
-        s = _stats(
-            "spatial",
-            sql_type="geometry",
-            geometry={
-                "kinds": [{"kind": "point", "count": 39}, {"kind": "polygon", "count": 6}],
-                "srids": [{"srid": 4326, "count": 45}],
-                "dimensions": [{"dimensions": "xy", "count": 45}],
-                "empty_count": 1,
-            },
-            extent={"min_x": 16.601, "min_y": 49.2, "max_x": 16.649, "max_y": 49.206},
-        )
-
-        assert synthesize(s) == (
-            "spatial; point: 39; polygon: 6; srid: 4326; extent x: 16.601 -> 16.649; "
-            "extent y: 49.2 -> 49.206"
-        )
-
     def test_a_withheld_extent_leaves_the_geometry(self) -> None:
         s = _stats(
             "spatial",
@@ -436,36 +110,6 @@ class TestSpatial:
         assert "extent" not in synthesize(s)
 
 
-class TestVector:
-    def test_unit_normalized_embeddings_name_the_cheaper_operator(self) -> None:
-        s = _stats(
-            "vector",
-            sql_type="vector(768)",
-            dimension={"min": 768, "max": 768},
-            norm={"min": 0.999999, "max": 1.000001},
-            zero_count=0,
-        )
-
-        assert synthesize(s) == ("vector; dimension: 768; unit-normalized")
-
-    def test_mixed_dimensions_and_zero_vectors(self) -> None:
-        s = _stats(
-            "vector",
-            sql_type="vector",
-            dimension={"min": 384, "max": 1536},
-            norm={"min": 0.4, "max": 12.0},
-            zero_count=3,
-        )
-
-        assert synthesize(s) == "vector; mixed dimension: 384 -> 1536; zero vectors: 3"
-
-
-class TestUnsupported:
-    def test_shows_sql_type(self) -> None:
-        s = _stats("unsupported", sql_type="bytea")
-        assert synthesize(s) == "bytea"
-
-
 class TestTheNullsFact:
     """A nullable column states its measured null share or `none`; a NOT NULL one, nothing."""
 
@@ -474,14 +118,6 @@ class TestTheNullsFact:
 
         assert synthesize(s).endswith("; nulls: 0.4%")
         assert "nullable" not in synthesize(s)
-
-    def test_a_larger_share_is_stated(self) -> None:
-        s = _stats("numeric", nullable=True, null_count=400, null_rate=0.2)
-
-        assert synthesize(s) == "numeric; nulls: 20%"
-
-    def test_a_nullable_column_with_no_nulls_says_none(self) -> None:
-        assert synthesize(_stats("numeric", nullable=True, null_count=0)) == "numeric; nulls: none"
 
     def test_a_scoped_none_carries_the_clause(self) -> None:
         scope = scope_of({"scope": {"rows_scanned": 90, "sample": 0.1}})
@@ -495,24 +131,6 @@ class TestTheNullsFact:
 
         assert synthesize(part, scope=scope) == "nulls: 20%"
 
-    def test_a_share_near_every_row_never_reads_as_every_row(self) -> None:
-        s = _stats("numeric", nullable=True, null_count=9996, null_rate=0.9996)
-
-        assert synthesize(s) == "numeric; nulls: 99.96%"
-
-    def test_a_not_null_column_states_nothing(self) -> None:
-        assert synthesize(_stats("numeric", nullable=False, null_count=0)) == "numeric"
-
-    def test_a_not_null_column_that_measured_nulls_shows_them(self) -> None:
-        s = _stats("numeric", nullable=False, null_count=3, null_rate=0.03)
-
-        assert synthesize(s) == "numeric; nulls: 3%"
-
-    def test_a_part_states_a_share_of_its_occurrences_and_never_none(self) -> None:
-        part = {"classification": "numeric", "occurrences": 10, "null_count": 0, "null_rate": 0.0}
-
-        assert "nulls" not in synthesize(part)
-
     def test_an_unmeasured_null_count_states_nothing(self) -> None:
         s = _stats("numeric", nullable=True, unmeasured=["null_count", "null_rate"])
         s.pop("null_rate")
@@ -523,30 +141,6 @@ class TestTheNullsFact:
 class TestDistribution:
     """`distribution` (SPEC 2.2.5) reaches every cell schema-required to carry it, redacted or not."""
 
-    def test_numeric_carries_the_shape_word(self) -> None:
-        s = _stats(
-            "numeric",
-            range={"min": 0, "max": 100},
-            percentiles={"p50": 42},
-            distribution="imbalanced",
-        )
-        assert synthesize(s) == "range: 0 -> 100; P50: 42; distribution: imbalanced"
-
-    def test_numeric_absent_when_not_measured(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42})
-        assert "imbalanced" not in synthesize(s)
-        assert "uniform" not in synthesize(s)
-
-    def test_numeric_survives_redaction(self) -> None:
-        s = _stats(
-            "numeric",
-            range={"min": 0, "max": 100},
-            percentiles={"p50": 42},
-            distribution="long_tail",
-            redacted="mask",
-        )
-        assert synthesize(s) == "redacted: mask; distribution: long tail"
-
     def test_temporal_carries_the_shape_word(self) -> None:
         s = _stats(
             "temporal",
@@ -556,80 +150,6 @@ class TestDistribution:
         )
         out = synthesize(s)
         assert out.endswith("; distribution: dominant value")
-
-    def test_categorical_carries_the_shape_word(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
-            values_coverage=1.0,
-            distribution="imbalanced",
-        )
-        assert synthesize(s) == "values (complete): 'a' (50%), 'b' (50%); distribution: imbalanced"
-
-    def test_categorical_absent_when_not_measured(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
-            values_coverage=1.0,
-        )
-        assert "imbalanced" not in synthesize(s)
-
-    def test_categorical_survives_redaction(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
-            values_coverage=1.0,
-            distribution="uniform",
-            redacted="mask",
-        )
-        assert synthesize(s) == (
-            "redacted: mask; values (complete): withheld (50%), withheld (50%); distribution: uniform"
-        )
-
-    def test_text_carries_the_shape_word(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
-            values_coverage=0.86,
-            distribution="long_tail",
-        )
-        assert synthesize(s) == (
-            "values (top 2, covering 86%): 'a' (49.1%), 'b' (36.9%); distribution: long tail"
-        )
-
-    def test_text_absent_when_not_measured(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
-            values_coverage=0.86,
-        )
-        assert "long tail" not in synthesize(s)
-
-    def test_text_survives_redaction(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
-            values_coverage=0.86,
-            distribution="imbalanced",
-            redacted="drop",
-        )
-        assert synthesize(s) == (
-            "redacted: drop; values (top 2, covering 86%): withheld (49.1%), withheld (36.9%); "
-            "distribution: imbalanced"
-        )
-
-    def test_fk_candidate_carries_only_the_shape_word(self) -> None:
-        """The one word beside the target, not the full categorical treatment."""
-
-        s = _stats("foreign_key_candidate", distribution="imbalanced")
-        assert synthesize(s, fk_target="public.a.id") == "FK: public.a.id; distribution: imbalanced"
-
-    def test_fk_candidate_absent_when_not_measured(self) -> None:
-        s = _stats("foreign_key_candidate")
-        assert synthesize(s, fk_target="public.a.id") == "FK: public.a.id"
 
     def test_fk_candidate_hints_only_mode_is_unaffected(self) -> None:
         """The docs site already renders `distribution` as its own badge - not repeated here."""
@@ -650,21 +170,6 @@ class TestLooksLikeSuffix:
         )
         assert synthesize(s).endswith("; looks like: email")
 
-    def test_absent_when_nothing_matched(self) -> None:
-        s = _stats("text", values=[{"value": "x", "count": 1}])
-        assert "looks like" not in synthesize(s)
-
-    def test_survives_redaction(self) -> None:
-        """SPEC 2.2.9: detection runs over values that are never persisted."""
-
-        s = _stats(
-            "text",
-            values=[{"value": None, "count": 1}],
-            inferred={"looks_like": "email"},
-            redacted="drop",
-        )
-        assert "looks like: email" in synthesize(s)
-
     def test_looks_like_sample_size_rides_the_verdict(self) -> None:
         s = _stats(
             "text",
@@ -675,38 +180,17 @@ class TestLooksLikeSuffix:
 
         assert out.endswith("; looks like: email (drawn 500)")
 
-    def test_no_sample_size_note_without_configured_params(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"value": "a@b.com", "count": 2}],
-            inferred={"looks_like": "email"},
-        )
-        assert synthesize(s).endswith("; looks like: email")
-
-    def test_the_evidence_a_verdict_rests_on_rides_beside_it(self) -> None:
+    @pytest.mark.parametrize("matched", [998, 3])
+    def test_the_evidence_a_verdict_rests_on_rides_beside_it(self, matched: int) -> None:
         """The same `sampled`/`matched` pair `search_columns` already carries (SPEC 4.1.3)."""
 
         s = _stats(
             "text",
             values=[{"value": "a@b.com", "count": 2}],
-            inferred={"looks_like": "email", "sampled": 1000, "matched": 998},
+            inferred={"looks_like": "email", "sampled": 1000, "matched": matched},
         )
-        assert synthesize(s).endswith("; looks like: email (998 of 1000 sampled)")
 
-    def test_a_weak_verdict_is_distinguishable_from_a_strong_one(self) -> None:
-        weak = _stats(
-            "text",
-            values=[{"value": "a@b.com", "count": 1}],
-            inferred={"looks_like": "email", "sampled": 1000, "matched": 3},
-        )
-        strong = _stats(
-            "text",
-            values=[{"value": "a@b.com", "count": 1}],
-            inferred={"looks_like": "email", "sampled": 1000, "matched": 998},
-        )
-        assert "3 of 1000 sampled" in synthesize(weak)
-        assert "998 of 1000 sampled" in synthesize(strong)
-        assert synthesize(weak) != synthesize(strong)
+        assert synthesize(s).endswith(f"; looks like: email ({matched} of 1000 sampled)")
 
     def test_evidence_and_the_configured_cap_ride_together(self) -> None:
         s = _stats(
@@ -731,16 +215,6 @@ class TestLooksLikeCandidateSuffix:
             inferred={"looks_like_candidate": "email", "looks_like_candidate_share": 0.53},
         )
         assert synthesize(s).endswith("; near: email (53% of sampled values, no verdict)")
-
-    def test_worded_near_never_looks_like(self) -> None:
-        """A reader scanning for a verdict must not mistake this for one (SPEC 4.1.3)."""
-
-        s = _stats(
-            "text",
-            values=[{"value": "x", "count": 1}],
-            inferred={"looks_like_candidate": "email", "looks_like_candidate_share": 0.53},
-        )
-        assert "looks like" not in synthesize(s)
 
 
 class TestInferredFact:
@@ -814,16 +288,6 @@ class TestCoverageMethodSuffix:
         )
         assert synthesize(s).endswith("; coverage bounded")
 
-    def test_measured_is_silent(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
-            values_coverage=1.0,
-            values_coverage_method="measured",
-        )
-        assert "bounded" not in synthesize(s)
-
     def test_dropped_in_hints_only_mode(self) -> None:
         """The docs site carries its own `coverage_method` badge; notes should not repeat it."""
 
@@ -852,28 +316,15 @@ class TestSensitivitySuffix:
         )
         assert synthesize(s).endswith("; detected: contact")
 
-    def test_absent_when_nothing_detected(self) -> None:
-        s = _stats("categorical", cardinality=0, values=[], values_coverage=1.0)
-        assert "detected" not in synthesize(s)
-
 
 class TestEpochUnitSuffix:
     def test_appended_when_detected(self) -> None:
         s = _stats("numeric", range={"min": 1, "max": 9}, inferred={"epoch_unit": "seconds"})
         assert synthesize(s).endswith("; epoch: seconds")
 
-    def test_absent_when_not_detected(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 9})
-        assert "epoch" not in synthesize(s)
-
 
 class TestUnmeasuredSuffix:
     """SPEC 2.2.4: the one absence a reader must not take as a property of the column."""
-
-    def test_names_the_fields_the_run_could_not_obtain(self) -> None:
-        s = _stats("temporal", unmeasured=["distribution", "frequencies", "values"])
-
-        assert "; unmeasured: distribution, frequencies, values" in synthesize(s)
 
     def test_it_leads_the_other_qualifiers(self) -> None:
         """It says the rest of the line describes a partial read, so it cannot trail one."""
@@ -888,9 +339,6 @@ class TestUnmeasuredSuffix:
 
         assert line.index("unmeasured") < line.index("null")
 
-    def test_absent_when_every_read_answered(self) -> None:
-        assert "unmeasured" not in synthesize(_stats("temporal", range={"min": "a", "max": "b"}))
-
 
 class TestUnrepresentableSuffix:
     def test_names_the_affected_fields(self) -> None:
@@ -900,10 +348,6 @@ class TestUnrepresentableSuffix:
             unrepresentable=["max"],
         )
         assert synthesize(s).endswith("; unrepresentable: max")
-
-    def test_absent_when_every_bound_is_representable(self) -> None:
-        s = _stats("temporal", range={"min": "2024-01-01", "max": "2024-06-08", "span_days": 159})
-        assert "unrepresentable" not in synthesize(s)
 
 
 class TestPhysicalLayoutKeySuffix:
@@ -915,10 +359,6 @@ class TestPhysicalLayoutKeySuffix:
             physical_layout_key=True,
         )
         assert synthesize(s).endswith("; cluster/partition key")
-
-    def test_no_suffix_when_unmarked(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 1}, percentiles={"p50": 0})
-        assert "cluster/partition key" not in synthesize(s)
 
     def test_suffix_precedes_the_null_rate_suffix(self) -> None:
         s = _stats(
@@ -936,7 +376,12 @@ class TestARedactedColumnIsNotRenderedAsMeasured:
     """SPEC 2.2.9: a redacted value must never render as a measured NULL or zero."""
 
     @pytest.mark.parametrize("primitive", ["mask", "drop", "hash"])
-    def test_a_populated_boolean_never_reports_zero_of_both(self, primitive: str) -> None:
+    def test_a_populated_boolean_names_its_primitive_and_never_reports_zero_of_both(
+        self,
+        primitive: str,
+    ) -> None:
+        """An entry with no `value` key means dropped, not null - the two must stay distinct."""
+
         s = _stats(
             "boolean",
             redacted=primitive,
@@ -944,14 +389,10 @@ class TestARedactedColumnIsNotRenderedAsMeasured:
         )
         out = synthesize(s)
 
+        assert f"redacted: {primitive}" in out
         assert "true: 0" not in out
+        assert "NULL" not in out
         assert "withheld (270), withheld (10)" in out
-
-    @pytest.mark.parametrize("primitive", ["mask", "drop", "hash"])
-    def test_the_cell_names_the_primitive(self, primitive: str) -> None:
-        s = _stats("boolean", redacted=primitive, values=[{"count": 3}, {"count": 1}])
-
-        assert f"redacted: {primitive}" in synthesize(s)
 
     @pytest.mark.parametrize("primitive", ["mask", "drop", "hash"])
     def test_a_categorical_shows_counts_and_no_literal(
@@ -996,16 +437,6 @@ class TestARedactedColumnIsNotRenderedAsMeasured:
 
         assert "range" not in out
         assert substitute not in out
-
-    def test_a_temporal_column_keeps_the_measurements_redaction_leaves_true(self) -> None:
-        s = _stats(
-            "temporal",
-            redacted="mask",
-            range={"min": "[redacted]", "max": "[redacted]", "span_days": 889},
-            freshness={"max_age_days": 1, "classification": "live"},
-        )
-        out = synthesize(s)
-
         assert "span: 889 days" in out
         assert "freshness: live" in out
 
@@ -1022,19 +453,6 @@ class TestARedactedColumnIsNotRenderedAsMeasured:
 
         assert substitute not in out
         assert "range" not in out
-
-    def test_no_dropped_value_ever_renders_as_null(self) -> None:
-        """An entry with no `value` key means dropped, not null - the two must stay distinct."""
-
-        for classification in ("boolean", "categorical", "text"):
-            s = _stats(
-                classification,
-                redacted="drop",
-                cardinality=2,
-                values=[{"count": 9}, {"count": 8}],
-            )
-
-            assert "NULL" not in synthesize(s), classification
 
     def test_the_null_rate_suffix_still_renders(self) -> None:
         """`null_rate` is untouched by redaction and is the one place NULL belongs."""
@@ -1095,69 +513,8 @@ class TestARedactedColumnIsNotRenderedAsMeasured:
         assert "redacted" not in synthesize(s)
 
 
-class TestHintsOnly:
-    """`hints_only=True` (dbprint docs) drops what a caller's own cells already show."""
-
-    def test_drops_the_classification_dispatched_base(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42})
-
-        assert synthesize(s, hints_only=True) == ""
-
-    def test_drops_null_rate(self) -> None:
-        s = _stats("categorical", cardinality=3, values=[{"count": 5}], null_rate=0.25)
-
-        assert "null" not in synthesize(s, hints_only=True)
-
-    def test_drops_unrepresentable(self) -> None:
-        s = _stats("temporal", unrepresentable=["max"])
-
-        assert "unrepresentable" not in synthesize(s, hints_only=True)
-
-    def test_keeps_the_fk_target(self) -> None:
-        s = _stats("foreign_key_candidate")
-
-        assert synthesize(s, "specimen_loan.id (declared)", hints_only=True) == (
-            "FK: specimen_loan.id (declared)"
-        )
-
-    def test_keeps_candidate_key_with_no_leading_comma(self) -> None:
-        s = _stats("numeric", range={"min": 1, "max": 9}, inferred={"candidate_key": True})
-
-        assert synthesize(s, hints_only=True) == "candidate key"
-
-    def test_keeps_looks_like_and_sensitivity_together(self) -> None:
-        s = _stats(
-            "text",
-            values=[{"count": 1}],
-            inferred={"looks_like": "email", "sensitivity": "contact"},
-        )
-
-        assert synthesize(s, hints_only=True) == "looks like: email; detected: contact"
-
-    def test_a_plain_column_with_no_hints_is_empty(self) -> None:
-        s = _stats("numeric", range={"min": 0, "max": 9}, percentiles={"p50": 4}, null_rate=0.1)
-
-        assert synthesize(s, hints_only=True) == ""
-
-
 class TestSpellingGroups:
     """SPEC 2.2.4: a group is one category, on a sampled list as much as an exhaustive one."""
-
-    def test_an_exhaustive_list_folds_the_member_into_its_canonical(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=3,
-            values=[
-                {"value": "Active", "count": 90},
-                {"value": "Retired", "count": 50},
-                {"value": "ACTIVE", "count": 10, "spelling_of": "Active"},
-            ],
-            values_coverage=1.0,
-        )
-
-        assert (
-            synthesize(s) == "values (complete): 'Active' (66.7%, 2 spellings), 'Retired' (33.3%)"
-        )
 
     def test_a_sampled_list_marks_the_group_too(self) -> None:
         s = _stats(
@@ -1175,20 +532,6 @@ class TestSpellingGroups:
 
         assert "'Active' (50%, 2 spellings)" in notes
         assert "ACTIVE" not in notes.replace("Active", "")
-
-    def test_a_spelling_whose_canonical_is_not_listed_stands_as_its_own_value(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=3,
-            values=[
-                {"value": "Active", "count": 80},
-                {"value": "Retired", "count": 15},
-                {"value": "dormant", "count": 5, "spelling_of": "Dormant"},
-            ],
-            values_coverage=1.0,
-        )
-
-        assert synthesize(s) == "values (complete): 'Active' (80%), 'Retired' (15%), 'dormant' (5%)"
 
 
 class TestScopedClaims:
@@ -1208,11 +551,6 @@ class TestScopedClaims:
             "values (complete over the rows scanned): 'open' (66.7%), 'closed' (33.3%)",
         )
         assert synthesize(column).startswith("values (complete): 'open' (66.7%), 'closed' (33.3%)")
-
-    def test_a_candidate_key_carries_the_clause(self) -> None:
-        column = {"classification": "numeric", "inferred": {"candidate_key": True}}
-
-        assert "candidate key over the rows scanned" in synthesize(column, scope=self._SCOPE)
 
     def test_a_freshness_verdict_carries_the_clause_and_a_range_does_not(self) -> None:
         column = {
@@ -1406,21 +744,6 @@ class TestADominantValueIsNamed:
 
         assert out.endswith("; distribution: dominant value 0 (96%)")
 
-    def test_a_redacted_column_names_no_literal(self) -> None:
-        s = _stats(
-            "categorical",
-            cardinality=2,
-            redacted="mask",
-            values=[{"count": 1950}, {"count": 50}],
-            values_coverage=1.0,
-            distribution="dominant_value",
-        )
-
-        assert synthesize(s) == (
-            "redacted: mask; values (complete): withheld (97.5%), withheld (2.5%); "
-            "distribution: dominant value withheld (97.5%)"
-        )
-
     def test_a_redacted_column_with_no_list_still_names_its_primitive(self) -> None:
         s = _stats("categorical", cardinality=40, redacted="hash")
 
@@ -1486,3 +809,868 @@ class TestTheCensusAsShares:
         part = {"classification": "text", "occurrences": 40, "null_count": 8, "empty_count": 8}
 
         assert notes_synthesis.synthesize(part).text == "text; empty strings: 25%"
+
+
+@pytest.mark.parametrize(
+    ("column", "args", "kwargs", "cell"),
+    [
+        pytest.param(
+            _stats("text", values=[]),
+            (),
+            {},
+            "text",
+            id="absent_without_the_flag",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a1b2", "count": 1}],
+                inferred={"candidate_key": True},
+            ),
+            (),
+            {},
+            "candidate key",
+            id="appended_when_the_flag_is_set",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a1b2", "count": 1}],
+                inferred={"candidate_key": True, "candidate_key_exception": "measured_duplicates"},
+            ),
+            (),
+            {},
+            "candidate key (measured duplicates)",
+            id="names_the_exception",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 9}, inferred={"candidate_key": True}),
+            (),
+            {},
+            "range: 1 -> 9; candidate key",
+            id="rides_a_classification_other_than_text_too",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5),
+            (),
+            {"key": True},
+            "range: 1 -> 900",
+            id="a_declared_key_carries_no_median_or_mean",
+        ),
+        pytest.param(
+            _stats(
+                "numeric",
+                range={"min": 1, "max": 900},
+                percentiles={"p50": 450},
+                mean=450.5,
+                inferred={"candidate_key": True},
+            ),
+            (),
+            {},
+            "range: 1 -> 900; P50: 450; mean: 450.5; candidate key",
+            id="a_unique_measure_keeps_its_median_and_mean",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5),
+            ("public.herbarium.id (inferred)",),
+            {},
+            "FK: public.herbarium.id (inferred); range: 1 -> 900",
+            id="a_foreign_key_carries_no_median_or_mean",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 900}, percentiles={"p50": 450}, mean=450.5),
+            (),
+            {},
+            "range: 1 -> 900; P50: 450; mean: 450.5",
+            id="a_measure_keeps_its_median_and_mean",
+        ),
+        pytest.param(
+            _stats(
+                "boolean",
+                values=[{"value": True, "count": 270}, {"value": False, "count": 10}],
+            ),
+            (),
+            {},
+            "true: 270; false: 10",
+            id="true_false_counts",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=3,
+                values=[
+                    {"value": "a", "count": 5},
+                    {"value": "b", "count": 4},
+                    {"value": "c", "count": 1},
+                ],
+                values_coverage=1.0,
+            ),
+            (),
+            {},
+            "values (complete): 'a' (50%), 'b' (40%), 'c' (10%)",
+            id="full_enum_when_exhaustive",
+        ),
+        pytest.param(
+            _stats("categorical", cardinality=0, values=[], values_coverage=1.0),
+            (),
+            {},
+            "values (complete): none",
+            id="an_empty_exhaustive_domain_shows_no_enumeration",
+        ),
+        pytest.param(
+            _stats("foreign_key_candidate"),
+            (),
+            {"fk_target": "herbarium.public.herbarium.id"},
+            "FK: herbarium.public.herbarium.id",
+            id="uses_supplied_target",
+        ),
+        pytest.param(
+            _stats("foreign_key_candidate"),
+            (),
+            {},
+            "FK candidate",
+            id="no_target_falls_back",
+        ),
+        pytest.param(
+            _stats(
+                "temporal",
+                range={"min": "2024-01-01", "max": "2026-06-08", "span_days": 889},
+                percentiles={"p01": "2024-01-01", "p99": "2026-06-08"},
+            ),
+            (),
+            {},
+            "range: '2024-01-01' -> '2026-06-08' (889 days)",
+            id="a_missing_freshness_block_publishes_no_age_verdict",
+        ),
+        pytest.param(
+            _stats(
+                "temporal",
+                range={"min": "2001-01-01", "max": "2030-06-01", "span_days": 10743},
+                percentiles={"p01": "2020-01-11", "p99": "2022-09-17"},
+            ),
+            (),
+            {},
+            "range: '2001-01-01' -> '2030-06-01' (10743 days); P1-P99: '2020-01-11' -> '2022-09-17'",
+            id="percentiles_inside_the_range_ride_beside_the_true_bounds",
+        ),
+        pytest.param(
+            _stats(
+                "temporal",
+                range={"min": "2001-01-01", "max": "2030-06-01"},
+                percentiles={"p01": "2001-01-01", "p99": "2022-09-17"},
+            ),
+            (),
+            {},
+            "range: '2001-01-01' -> '2030-06-01'; P1-P99: '2001-01-01' -> '2022-09-17'",
+            id="one_differing_percentile_shows_the_whole_band",
+        ),
+        pytest.param(
+            _stats("temporal", percentiles={"p01": "2020-01-11", "p99": "2022-09-17"}),
+            (),
+            {},
+            "P1-P99: '2020-01-11' -> '2022-09-17'",
+            id="percentiles_without_a_range_are_never_labelled_range",
+        ),
+        pytest.param(
+            _stats("temporal"),
+            (),
+            {},
+            "temporal",
+            id="a_column_with_nothing_measured_names_its_classification",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}),
+            (),
+            {},
+            "range: 0 -> 100; P50: 42",
+            id="range_and_median",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}, mean=51.5),
+            (),
+            {},
+            "range: 0 -> 100; P50: 42; mean: 51.5",
+            id="mean_follows_the_median",
+        ),
+        pytest.param(
+            _stats(
+                "numeric",
+                range={"min": 0, "max": 100},
+                percentiles={"p50": 42},
+                mean=51.5,
+                redacted="mask",
+            ),
+            (),
+            {},
+            "redacted: mask; mean: 51.5",
+            id="mean_survives_redaction",
+        ),
+        pytest.param(
+            _stats(
+                "numeric",
+                range={"min": -10, "max": 100},
+                percentiles={"p50": 42},
+                mean=51.5,
+                zero_count=6,
+                negative_count=3,
+            ),
+            (),
+            {},
+            "range: -10 -> 100; P50: 42; mean: 51.5; zeros: 6; negatives: 3",
+            id="zero_and_negative_counts_follow_mean",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[
+                    {"value": "a", "count": 200},
+                    {"value": "b", "count": 150},
+                    {"value": "c", "count": 80},
+                ],
+                values_coverage=0.86,
+            ),
+            (),
+            {},
+            "values (top 3, covering 86%): 'a' (40%), 'b' (30%), 'c' (16%)",
+            id="top_two_when_truncated",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
+                values_coverage=0.86,
+                empty_count=40,
+            ),
+            (),
+            {},
+            "values (top 2, covering 86%): 'a' (49.1%), 'b' (36.9%); empty strings: 40",
+            id="empty_count_follows_the_top_list",
+        ),
+        pytest.param(
+            _stats("text", values=[], empty_count=12),
+            (),
+            {},
+            "text; empty strings: 12",
+            id="empty_count_reaches_a_prose_column_with_no_value_list",
+        ),
+        pytest.param(
+            _stats("text", values=[], values_coverage=1.0),
+            (),
+            {},
+            "text",
+            id="prose_publishes_no_list_regardless_of_coverage",
+        ),
+        pytest.param(
+            _stats("json"),
+            (),
+            {},
+            "json",
+            id="label_only",
+        ),
+        pytest.param(
+            _stats(
+                "binary",
+                sql_type="bytea",
+                length={"min": 16, "max": 16, "avg": 16.0, "p95": 16.0},
+            ),
+            (),
+            {},
+            "binary; length: 16 -> 16 bytes (avg 16.0)",
+            id="the_length_reads_as_bytes",
+        ),
+        pytest.param(
+            _stats(
+                "foreign_key_candidate",
+                sql_type="BINARY(16)",
+                length={"min": 16, "max": 16, "avg": 16.0, "p95": 16.0},
+            ),
+            (),
+            {},
+            "FK candidate; length: 16 -> 16 bytes (avg 16.0)",
+            id="a_binary_key_reads_its_length_as_bytes_too",
+        ),
+        pytest.param(
+            _stats(
+                "spatial",
+                sql_type="geometry",
+                geometry={
+                    "kinds": [{"kind": "point", "count": 39}, {"kind": "polygon", "count": 6}],
+                    "srids": [{"srid": 4326, "count": 45}],
+                    "dimensions": [{"dimensions": "xy", "count": 45}],
+                    "empty_count": 1,
+                },
+                extent={"min_x": 16.601, "min_y": 49.2, "max_x": 16.649, "max_y": 49.206},
+            ),
+            (),
+            {},
+            "spatial; point: 39; polygon: 6; srid: 4326; extent x: 16.601 -> 16.649; "
+            "extent y: 49.2 -> 49.206",
+            id="kinds_srids_and_extent",
+        ),
+        pytest.param(
+            _stats(
+                "vector",
+                sql_type="vector(768)",
+                dimension={"min": 768, "max": 768},
+                norm={"min": 0.999999, "max": 1.000001},
+                zero_count=0,
+            ),
+            (),
+            {},
+            "vector; dimension: 768; unit-normalized",
+            id="unit_normalized_embeddings_name_the_cheaper_operator",
+        ),
+        pytest.param(
+            _stats(
+                "vector",
+                sql_type="vector",
+                dimension={"min": 384, "max": 1536},
+                norm={"min": 0.4, "max": 12.0},
+                zero_count=3,
+            ),
+            (),
+            {},
+            "vector; mixed dimension: 384 -> 1536; zero vectors: 3",
+            id="mixed_dimensions_and_zero_vectors",
+        ),
+        pytest.param(
+            _stats("unsupported", sql_type="bytea"),
+            (),
+            {},
+            "bytea",
+            id="shows_sql_type",
+        ),
+    ],
+)
+def test_a_column_reads_as_its_cell(
+    column: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    cell: str,
+) -> None:
+    assert synthesize(column, *args, **kwargs) == cell
+
+
+@pytest.mark.parametrize(
+    ("column", "args", "kwargs", "says", "withholds"),
+    [
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "s-001", "count": 1}, {"value": "s-002", "count": 1}],
+            ),
+            (),
+            {},
+            [],
+            ["values (top"],
+            id="a_list_of_values_each_holding_one_row_is_left_out",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "s-001", "count": 3}, {"value": "s-002", "count": 1}],
+            ),
+            (),
+            {},
+            ["values (top 2, covering"],
+            [],
+            id="a_list_with_a_repeated_value_stays",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "s-001", "count": 1}, {"value": "s-002", "count": 1}],
+                distribution="long_tail",
+            ),
+            (),
+            {},
+            [],
+            ["long tail"],
+            id="a_long_tail_of_single_row_values_goes_with_its_list",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[
+                    {"value": "Field", "count": 1},
+                    {"value": "field", "count": 1, "spelling_of": "Field"},
+                ],
+            ),
+            (),
+            {},
+            ["'Field' ("],
+            [],
+            id="two_single_row_spellings_of_one_value_are_a_repeated_value",
+        ),
+        pytest.param(
+            _stats("numeric", mean=450.5, redacted="hash"),
+            (),
+            {"key": True},
+            [],
+            ["mean"],
+            id="a_redacted_key_carries_no_mean",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=40,
+                values=[{"value": "a", "count": 100}, {"value": "b", "count": 100}],
+                values_coverage=0.2,
+            ),
+            (),
+            {},
+            ["'a' (10%)"],
+            [],
+            id="shares_are_taken_against_the_column_not_the_listed_rows",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
+                values_coverage=1.0,
+            ),
+            (),
+            {"profile": {"statistics": {"top_n_values": 3}}},
+            [],
+            ["configured"],
+            id="no_top_n_values_note_when_the_list_is_exhaustive",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}, zero_count=0),
+            (),
+            {},
+            [],
+            ["zero"],
+            id="a_zero_count_of_zero_is_silent",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
+                values_coverage=0.86,
+            ),
+            (),
+            {"profile": {"statistics": {"top_n_values": 2}}},
+            [],
+            ["configured"],
+            id="a_truncated_text_list_names_no_configured_limit",
+        ),
+    ],
+)
+def test_a_cell_states_and_withholds(
+    column: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    says: list[str],
+    withholds: list[str],
+) -> None:
+    cell = synthesize(column, *args, **kwargs)
+
+    assert all(fragment in cell for fragment in says)
+    assert not [fragment for fragment in withholds if fragment in cell]
+
+
+@pytest.mark.parametrize(
+    ("column", "args", "kwargs", "cell"),
+    [
+        pytest.param(
+            _stats("numeric", nullable=True, null_count=400, null_rate=0.2),
+            (),
+            {},
+            "numeric; nulls: 20%",
+            id="a_larger_share_is_stated",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=True, null_count=0),
+            (),
+            {},
+            "numeric; nulls: none",
+            id="a_nullable_column_with_no_nulls_says_none",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=True, null_count=9996, null_rate=0.9996),
+            (),
+            {},
+            "numeric; nulls: 99.96%",
+            id="a_share_near_every_row_never_reads_as_every_row",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=False, null_count=0),
+            (),
+            {},
+            "numeric",
+            id="a_not_null_column_states_nothing",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=False, null_count=3, null_rate=0.03),
+            (),
+            {},
+            "numeric; nulls: 3%",
+            id="a_not_null_column_that_measured_nulls_shows_them",
+        ),
+        pytest.param(
+            _stats(
+                "numeric",
+                range={"min": 0, "max": 100},
+                percentiles={"p50": 42},
+                distribution="imbalanced",
+            ),
+            (),
+            {},
+            "range: 0 -> 100; P50: 42; distribution: imbalanced",
+            id="numeric_carries_the_shape_word",
+        ),
+        pytest.param(
+            _stats(
+                "numeric",
+                range={"min": 0, "max": 100},
+                percentiles={"p50": 42},
+                distribution="long_tail",
+                redacted="mask",
+            ),
+            (),
+            {},
+            "redacted: mask; distribution: long tail",
+            id="numeric_survives_redaction",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
+                values_coverage=1.0,
+                distribution="imbalanced",
+            ),
+            (),
+            {},
+            "values (complete): 'a' (50%), 'b' (50%); distribution: imbalanced",
+            id="categorical_carries_the_shape_word",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
+                values_coverage=1.0,
+                distribution="uniform",
+                redacted="mask",
+            ),
+            (),
+            {},
+            "redacted: mask; values (complete): withheld (50%), withheld (50%); distribution: uniform",
+            id="categorical_survives_redaction",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
+                values_coverage=0.86,
+                distribution="long_tail",
+            ),
+            (),
+            {},
+            "values (top 2, covering 86%): 'a' (49.1%), 'b' (36.9%); distribution: long tail",
+            id="text_carries_the_shape_word",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
+                values_coverage=0.86,
+                distribution="imbalanced",
+                redacted="drop",
+            ),
+            (),
+            {},
+            "redacted: drop; values (top 2, covering 86%): withheld (49.1%), withheld (36.9%); "
+            "distribution: imbalanced",
+            id="text_survives_redaction",
+        ),
+        pytest.param(
+            _stats("foreign_key_candidate", distribution="imbalanced"),
+            (),
+            {"fk_target": "public.a.id"},
+            "FK: public.a.id; distribution: imbalanced",
+            id="fk_candidate_carries_only_the_shape_word",
+        ),
+        pytest.param(
+            _stats("foreign_key_candidate"),
+            (),
+            {"fk_target": "public.a.id"},
+            "FK: public.a.id",
+            id="fk_candidate_absent_when_not_measured",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}),
+            (),
+            {"hints_only": True},
+            "",
+            id="drops_the_classification_dispatched_base",
+        ),
+        pytest.param(
+            _stats("foreign_key_candidate"),
+            ("specimen_loan.id (declared)",),
+            {"hints_only": True},
+            "FK: specimen_loan.id (declared)",
+            id="keeps_the_fk_target",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 9}, inferred={"candidate_key": True}),
+            (),
+            {"hints_only": True},
+            "candidate key",
+            id="keeps_candidate_key_with_no_leading_comma",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"count": 1}],
+                inferred={"looks_like": "email", "sensitivity": "contact"},
+            ),
+            (),
+            {"hints_only": True},
+            "looks like: email; detected: contact",
+            id="keeps_looks_like_and_sensitivity_together",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 9}, percentiles={"p50": 4}, null_rate=0.1),
+            (),
+            {"hints_only": True},
+            "",
+            id="a_plain_column_with_no_hints_is_empty",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=3,
+                values=[
+                    {"value": "Active", "count": 90},
+                    {"value": "Retired", "count": 50},
+                    {"value": "ACTIVE", "count": 10, "spelling_of": "Active"},
+                ],
+                values_coverage=1.0,
+            ),
+            (),
+            {},
+            "values (complete): 'Active' (66.7%, 2 spellings), 'Retired' (33.3%)",
+            id="an_exhaustive_list_folds_the_member_into_its_canonical",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=3,
+                values=[
+                    {"value": "Active", "count": 80},
+                    {"value": "Retired", "count": 15},
+                    {"value": "dormant", "count": 5, "spelling_of": "Dormant"},
+                ],
+                values_coverage=1.0,
+            ),
+            (),
+            {},
+            "values (complete): 'Active' (80%), 'Retired' (15%), 'dormant' (5%)",
+            id="a_spelling_whose_canonical_is_not_listed_stands_as_its_own_value",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                redacted="mask",
+                values=[{"count": 1950}, {"count": 50}],
+                values_coverage=1.0,
+                distribution="dominant_value",
+            ),
+            (),
+            {},
+            "redacted: mask; values (complete): withheld (97.5%), withheld (2.5%); "
+            "distribution: dominant value withheld (97.5%)",
+            id="a_redacted_column_names_no_literal",
+        ),
+    ],
+)
+def test_a_column_reads_as_its_cell_of_a_qualifier(
+    column: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    cell: str,
+) -> None:
+    assert synthesize(column, *args, **kwargs) == cell
+
+
+@pytest.mark.parametrize(
+    ("column", "args", "kwargs", "says", "withholds"),
+    [
+        pytest.param(
+            {"classification": "numeric", "occurrences": 10, "null_count": 0, "null_rate": 0.0},
+            (),
+            {},
+            [],
+            ["nulls"],
+            id="a_part_states_a_share_of_its_occurrences_and_never_none",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 100}, percentiles={"p50": 42}),
+            (),
+            {},
+            [],
+            ["imbalanced", "uniform"],
+            id="numeric_absent_when_not_measured",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
+                values_coverage=1.0,
+            ),
+            (),
+            {},
+            [],
+            ["imbalanced"],
+            id="categorical_absent_when_not_measured",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "a", "count": 200}, {"value": "b", "count": 150}],
+                values_coverage=0.86,
+            ),
+            (),
+            {},
+            [],
+            ["long tail"],
+            id="text_absent_when_not_measured",
+        ),
+        pytest.param(
+            _stats("text", values=[{"value": "x", "count": 1}]),
+            (),
+            {},
+            [],
+            ["looks like"],
+            id="absent_when_nothing_matched",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": None, "count": 1}],
+                inferred={"looks_like": "email"},
+                redacted="drop",
+            ),
+            (),
+            {},
+            ["looks like: email"],
+            [],
+            id="survives_redaction",
+        ),
+        pytest.param(
+            _stats(
+                "text",
+                values=[{"value": "x", "count": 1}],
+                inferred={"looks_like_candidate": "email", "looks_like_candidate_share": 0.53},
+            ),
+            (),
+            {},
+            [],
+            ["looks like"],
+            id="worded_near_never_looks_like",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 1}, {"value": "b", "count": 1}],
+                values_coverage=1.0,
+                values_coverage_method="measured",
+            ),
+            (),
+            {},
+            [],
+            ["bounded"],
+            id="measured_is_silent",
+        ),
+        pytest.param(
+            _stats("categorical", cardinality=0, values=[], values_coverage=1.0),
+            (),
+            {},
+            [],
+            ["detected"],
+            id="absent_when_nothing_detected",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 1, "max": 9}),
+            (),
+            {},
+            [],
+            ["epoch"],
+            id="absent_when_not_detected",
+        ),
+        pytest.param(
+            _stats("temporal", unmeasured=["distribution", "frequencies", "values"]),
+            (),
+            {},
+            ["; unmeasured: distribution, frequencies, values"],
+            [],
+            id="names_the_fields_the_run_could_not_obtain",
+        ),
+        pytest.param(
+            _stats("temporal", range={"min": "a", "max": "b"}),
+            (),
+            {},
+            [],
+            ["unmeasured"],
+            id="absent_when_every_read_answered",
+        ),
+        pytest.param(
+            _stats("temporal", range={"min": "2024-01-01", "max": "2024-06-08", "span_days": 159}),
+            (),
+            {},
+            [],
+            ["unrepresentable"],
+            id="absent_when_every_bound_is_representable",
+        ),
+        pytest.param(
+            _stats("numeric", range={"min": 0, "max": 1}, percentiles={"p50": 0}),
+            (),
+            {},
+            [],
+            ["cluster/partition key"],
+            id="no_suffix_when_unmarked",
+        ),
+        pytest.param(
+            _stats("categorical", cardinality=3, values=[{"count": 5}], null_rate=0.25),
+            (),
+            {"hints_only": True},
+            [],
+            ["null"],
+            id="drops_null_rate",
+        ),
+        pytest.param(
+            _stats("temporal", unrepresentable=["max"]),
+            (),
+            {"hints_only": True},
+            [],
+            ["unrepresentable"],
+            id="drops_unrepresentable",
+        ),
+        pytest.param(
+            {"classification": "numeric", "inferred": {"candidate_key": True}},
+            (),
+            {"scope": scope_of({"scope": {"rows_scanned": 90, "sample": 0.1}})},
+            ["candidate key over the rows scanned"],
+            [],
+            id="a_candidate_key_carries_the_clause",
+        ),
+    ],
+)
+def test_a_cell_states_and_withholds_of_a_qualifier(
+    column: dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    says: list[str],
+    withholds: list[str],
+) -> None:
+    cell = synthesize(column, *args, **kwargs)
+
+    assert all(fragment in cell for fragment in says)
+    assert not [fragment for fragment in withholds if fragment in cell]

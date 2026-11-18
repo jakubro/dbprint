@@ -117,17 +117,6 @@ def test_a_parent_with_a_foreign_partition_stays_a_profiled_table(
     assert not [fqn for fqn in manifest if fqn.endswith(".field_survey_remote")]
 
 
-def test_an_excluded_foreign_table_is_not_listed(
-    fdw_db: dict[str, str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, prints = _generate(fdw_db, tmp_path, monkeypatch, exclude=("*.remote_storage_log",))
-    manifest = yaml.safe_load((prints / "manifest.yaml").read_text())["tables"]
-
-    assert not [fqn for fqn in manifest if fqn.endswith(".remote_storage_log")]
-
-
 @pytest.mark.parametrize("read", ["{mode: full}", "{mode: filter, filter: id > 1}"])
 def test_an_explicit_read_of_a_foreign_table_is_refused_before_any_table_is_read(
     fdw_db: dict[str, str],

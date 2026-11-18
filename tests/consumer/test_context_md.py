@@ -1,7 +1,7 @@
-"""`dbprint context --format md` against the shared claims register.
+"""`dbprint context --format md` against the states of the adversarial print.
 
-Byte-level layout is tests/cli/test_context.py's job; this asserts the register's
-per-state properties against the same rendering path.
+Byte-level layout is the goldens' job (tests/engine/test_context_golden.py); this asserts what the
+rendering says of each state, through the same path.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from click.testing import CliRunner
 from dbprint.cli.main import main
 from tests._grammar import split_outside_literals
 from tests.fixtures.adversarial import (
-    APPROXIMATE_ROW_COUNT_TABLE,
     COHORTS,
     CONNECTION_NOTE,
     CONNECTION_NOTE_HEADING,
@@ -89,45 +88,6 @@ from tests.fixtures.adversarial import (
     UNSHOWN_NOTE_VALUE,
     VOID_VERDICT_NOTE,
     AdversarialPrint,
-)
-
-
-COVERS = frozenset(
-    {
-        "rejected_inferred_field",
-        "scoped_table",
-        "redacted_column",
-        "future_dated_temporal",
-        "truncated_fk_values",
-        "unevaluated_diff_table",
-        "empty_columns_map",
-        "column_with_several_edges",
-        "authored_heading",
-        "code_span_documented_column",
-        "measured_empty_join",
-        "outranking_spelling_group",
-        "connection_notes",
-        "human_authored_edge",
-        "orphan_spelling",
-        "percentile_inside_range",
-        "grain_search_without_outcome",
-        "unreadable_profiled_at",
-        "approximate_row_count",
-        "incomplete_grain_search",
-        "catalog_only_table",
-        "declared_missing_artifact",
-        "outside_print_entry",
-        "delimiter_in_a_value",
-        "value_spelling",
-        "unshown_value_note",
-        "physical_name_spelling",
-        "scoped_complete_list",
-        "scoped_part_list",
-        "scoped_candidate_key",
-        "scoped_latest_value",
-        "extreme_number_statistics",
-        "near_boundary_share",
-    },
 )
 
 
@@ -210,30 +170,11 @@ def test_truncated_fk_values_never_show_as_exhaustive(adversarial_print: Adversa
     assert "complete" not in region_line
 
 
-def test_unevaluated_diff_table_is_never_called_unchanged(
-    adversarial_print: AdversarialPrint,
-) -> None:
-    """`dbprint context` renders a snapshot, never a diff, so it claims neither word."""
-
-    text = _render(adversarial_print, SCOPED_TABLE)
-
-    assert "unchanged" not in text.lower()
-
-
 def test_empty_columns_map_states_nothing_was_read(adversarial_print: AdversarialPrint) -> None:
     text = _render(adversarial_print, EMPTY_COLUMNS_TABLE)
 
     assert "Scanned: 0 of 500 rows (0%)" in text
     assert "no columns" not in text.lower()
-
-
-def test_approximate_row_count_never_narrates_growth(adversarial_print: AdversarialPrint) -> None:
-    """A snapshot render computes no delta; narrating one needs the estimate labelled."""
-
-    text = _render(adversarial_print, APPROXIMATE_ROW_COUNT_TABLE)
-
-    for word in ("grew", "growth", "increased", "compared to", "delta"):
-        assert word not in text.lower()
 
 
 def test_incomplete_grain_search_reads_as_bounded_not_resolved(

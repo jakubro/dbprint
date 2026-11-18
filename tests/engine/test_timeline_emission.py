@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
+import pytest
 
 from dbprint.adapters import (
     ColumnStats,
@@ -27,204 +27,136 @@ from dbprint.config import (
 from dbprint.config.project import RedactRule
 from dbprint.conformance import validate_print
 from dbprint.engine import Engine
-from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from tests._engine_run import artifact
 from tests._prints import columns, mock_table
 
 
 class TestAnchorSelection:
-    def test_physical_layout_key_wins_over_lower_null_rate(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200), "clustered_at": ("timestamp", 500, 200)},
-            physical_layout=PhysicalLayout(
-                mechanism="cluster",
-                keys=(PhysicalLayoutKey(expression="clustered_at", column="clustered_at"),),
+    @pytest.mark.parametrize(
+        ("spec", "extra", "anchor"),
+        [
+            pytest.param(
+                {"created_at": ("timestamp", 0, 200), "clustered_at": ("timestamp", 500, 200)},
+                {
+                    "physical_layout": PhysicalLayout(
+                        mechanism="cluster",
+                        keys=(PhysicalLayoutKey(expression="clustered_at", column="clustered_at"),),
+                    ),
+                    "timeline_buckets": {"clustered_at": (("2024-01-01T00:00:00", 5),)},
+                },
+                "clustered_at",
+                id="the physical layout key wins over a lower null rate",
             ),
-            timeline_buckets={"clustered_at": (("2024-01-01T00:00:00", 5),)},
-        )
+            pytest.param(
+                {"created_at": ("timestamp", 100, 200), "updated_at": ("timestamp", 50, 200)},
+                {"timeline_buckets": {"updated_at": (("2024-01-01T00:00:00", 5),)}},
+                "updated_at",
+                id="the lowest null rate wins",
+            ),
+            pytest.param(
+                {"a_col": ("timestamp", 0, 100), "b_col": ("timestamp", 0, 300)},
+                {"timeline_buckets": {"b_col": (("2024-01-01T00:00:00", 5),)}},
+                "b_col",
+                id="ties break on higher cardinality",
+            ),
+            pytest.param(
+                {"zeta": ("timestamp", 0, 200), "alpha": ("timestamp", 0, 200)},
+                {"timeline_buckets": {"alpha": (("2024-01-01T00:00:00", 5),)}},
+                "alpha",
+                id="ties break lexicographically on the column name",
+            ),
+            pytest.param(
+                {"secret_at": ("timestamp", 0, 200)},
+                {"redact": (RedactRule(columns=("*.secret_at",), with_="mask"),)},
+                None,
+                id="a redacted temporal column is never chosen",
+            ),
+            pytest.param(
+                {"clock_only": ("time", 0, 200)},
+                {},
+                None,
+                id="a time-only column never qualifies",
+            ),
+            pytest.param(
+                {"name": ("text", 0, 300)},
+                {},
+                None,
+                id="no temporal column means absent",
+            ),
+        ],
+    )
+    def test_the_anchor_is_chosen_by_the_rule_or_absent(
+        self,
+        tmp_path: Path,
+        spec: dict[str, tuple[str, int, int]],
+        extra: dict[str, Any],
+        anchor: str | None,
+    ) -> None:
+        payload = _generate(tmp_path, spec, **extra)
 
-        assert payload["timeline"]["column"] == "clustered_at"
-
-    def test_lowest_null_rate_wins_among_eligible_columns(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 100, 200), "updated_at": ("timestamp", 50, 200)},
-            timeline_buckets={"updated_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["column"] == "updated_at"
-
-    def test_ties_break_on_higher_cardinality(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"a_col": ("timestamp", 0, 100), "b_col": ("timestamp", 0, 300)},
-            timeline_buckets={"b_col": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["column"] == "b_col"
-
-    def test_ties_break_lexicographically_on_column_name(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"zeta": ("timestamp", 0, 200), "alpha": ("timestamp", 0, 200)},
-            timeline_buckets={"alpha": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["column"] == "alpha"
-
-    def test_a_redacted_temporal_column_is_never_chosen(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"secret_at": ("timestamp", 0, 200)},
-            redact=(RedactRule(columns=("*.secret_at",), with_="mask"),),
-        )
-
-        assert "timeline" not in payload
-
-    def test_a_time_only_column_never_qualifies(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, {"clock_only": ("time", 0, 200)})
-
-        assert "timeline" not in payload
-
-    def test_no_temporal_column_means_absent(self, tmp_path: Path) -> None:
-        payload = _generate(tmp_path, {"name": ("text", 0, 300)})
-
-        assert "timeline" not in payload
+        assert payload.get("timeline", {}).get("column") == anchor
+        assert (anchor is None) is ("timeline" not in payload)
 
 
 class TestUnitSelection:
-    def test_a_short_span_buckets_by_day(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": 30},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["unit"] == "day"
-
-    def test_span_of_exactly_90_days_still_buckets_by_day(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": 90},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["unit"] == "day"
-
-    def test_span_of_91_days_widens_to_week(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": 91},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["unit"] == "week"
-
-    def test_span_of_exactly_730_days_still_buckets_by_week(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": 730},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["unit"] == "week"
-
-    def test_span_of_731_days_widens_to_month(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": 731},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert payload["timeline"]["unit"] == "month"
-
-    def test_an_unmeasured_span_defaults_to_day(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            spans={"created_at": None},
-            timeline_buckets={},
-        )
-
-        assert payload["timeline"]["unit"] == "day"
-
-
-class TestBucketsAndCoverage:
-    def test_buckets_echo_the_probe_verbatim_and_ascending(self, tmp_path: Path) -> None:
-        buckets = (("2024-01-01T00:00:00", 10), ("2024-03-01T00:00:00", 5))
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            row_count=100,
-            timeline_buckets={"created_at": buckets},
-        )
-
-        assert payload["timeline"]["buckets"] == [
-            {"start": "2024-01-01T00:00:00", "count": 10},
-            {"start": "2024-03-01T00:00:00", "count": 5},
-        ]
-
-    def test_coverage_is_the_listed_counts_over_rows_scanned(self, tmp_path: Path) -> None:
-        buckets = (("2024-01-01T00:00:00", 30), ("2024-02-01T00:00:00", 20))
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            row_count=100,
-            timeline_buckets={"created_at": buckets},
-        )
-
-        assert payload["timeline"]["coverage"] == 0.5  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_no_buckets_from_the_probe_is_a_present_empty_list(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            row_count=100,
-            timeline_buckets={},
-        )
-
-        assert payload["timeline"]["buckets"] == []
-        assert payload["timeline"]["coverage"] == 0.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_coverage_rounds_a_long_decimal_tail_to_six_places(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            row_count=7,
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 6),)},
-        )
-
-        assert payload["timeline"]["coverage"] == 0.857143  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_a_fully_covered_anchor_reads_exactly_one_not_the_clamp(
+    @pytest.mark.parametrize(
+        ("span", "unit"),
+        [(30, "day"), (90, "day"), (91, "week"), (730, "week"), (731, "month"), (None, "day")],
+    )
+    def test_the_unit_widens_with_the_span_at_90_and_730_days(
         self,
         tmp_path: Path,
+        span: int | None,
+        unit: str,
     ) -> None:
         payload = _generate(
             tmp_path,
             {"created_at": ("timestamp", 0, 200)},
-            row_count=100,
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 100),)},
+            spans={"created_at": span},
+            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)}
+            if span is not None
+            else {},
         )
 
-        assert payload["timeline"]["coverage"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
+        assert payload["timeline"]["unit"] == unit
 
-    def test_covered_exceeding_rows_scanned_clamps_below_one(self, tmp_path: Path) -> None:
+
+class TestBucketsAndCoverage:
+    @pytest.mark.parametrize(
+        ("row_count", "rows_scanned", "buckets", "coverage"),
+        [
+            (100, None, (("2024-01-01T00:00:00", 30), ("2024-02-01T00:00:00", 20)), 0.5),
+            (100, None, (), 0.0),
+            (7, None, (("2024-01-01T00:00:00", 6),), 0.857143),
+            (100, None, (("2024-01-01T00:00:00", 100),), 1.0),
+            (100, 90, (("2024-01-01T00:00:00", 100),), 0.999999),
+        ],
+        ids=[
+            "listed over scanned",
+            "no buckets",
+            "six places",
+            "fully covered reads one",
+            "an overrun clamps below one",
+        ],
+    )
+    def test_coverage_is_the_listed_counts_over_rows_scanned(
+        self,
+        tmp_path: Path,
+        row_count: int,
+        rows_scanned: int | None,
+        buckets: tuple[tuple[str, int], ...],
+        coverage: float,
+    ) -> None:
         payload = _generate(
             tmp_path,
             {"created_at": ("timestamp", 0, 200)},
-            row_count=100,
-            rows_scanned=90,
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 100),)},
+            row_count=row_count,
+            rows_scanned=rows_scanned,
+            timeline_buckets={"created_at": buckets} if buckets else {},
         )
 
-        assert payload["timeline"]["coverage"] == 0.999999  # noqa: RUF069 - the expected value is an exact literal
+        assert payload["timeline"]["coverage"] == coverage
+        assert payload["timeline"]["buckets"] == [{"start": s, "count": c} for s, c in buckets]
 
     def test_a_clamped_coverage_is_conformant_and_reports_the_overrun(
         self,
@@ -244,87 +176,30 @@ class TestBucketsAndCoverage:
 
 
 class TestSkipConditions:
-    def test_scope_suppresses_the_block(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-            sample=0.5,
-        )
-
-        assert "timeline" not in payload
-
-    def test_an_empty_table_suppresses_the_block(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            row_count=0,
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-
-        assert "timeline" not in payload
-
-    def test_a_switched_off_timeline_is_absent_and_named_disabled(self, tmp_path: Path) -> None:
-        payload = _generate(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-            compute_timeline=False,
-        )
-
-        assert "timeline" not in payload
-        assert "timeline" in payload["disabled"]
-        assert not [c for c in payload["columns"].values() if "populated" in c]
-
-
-class TestContextRendering:
-    def test_the_summary_line_names_anchor_unit_bucket_count_span_and_coverage(
+    @pytest.mark.parametrize(
+        ("extra", "disabled"),
+        [
+            pytest.param({"sample": 0.5}, False, id="a narrowed read"),
+            pytest.param({"row_count": 0}, False, id="an empty table"),
+            pytest.param({"compute_timeline": False}, True, id="switched off, and named disabled"),
+        ],
+    )
+    def test_the_block_is_suppressed_where_it_cannot_be_measured(
         self,
         tmp_path: Path,
+        extra: dict[str, Any],
+        disabled: bool,
     ) -> None:
-        text = _context(
-            tmp_path,
-            {"created_at": ("timestamp", 0, 200)},
-            timeline_buckets={
-                "created_at": (("2024-01-01T00:00:00", 10), ("2024-02-01T00:00:00", 5)),
-            },
-            row_count=100,
-        )
-
-        assert (
-            "Timeline: created_at (month); buckets: 2; "
-            "bucket starts: '2024-01-01T00:00:00' -> '2024-02-01T00:00:00'; "
-            "covers: 15% of scanned rows" in text
-        )
-
-    def test_no_anchor_says_nothing(self, tmp_path: Path) -> None:
-        text = _context(tmp_path, {"name": ("text", 0, 300)})
-
-        assert "Timeline:" not in text
-
-
-class TestStructuredFormats:
-    def test_the_structured_yaml_carries_the_block_whole(self, tmp_path: Path) -> None:
-        _generate(
+        payload = _generate(
             tmp_path,
             {"created_at": ("timestamp", 0, 200)},
             timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5),)},
-        )
-        root = tmp_path / "w"
-        manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-        rendered = yaml.safe_load(
-            assemble(
-                manifest,
-                root,
-                ["public.wide"],
-                AssemblyOptions(format="yaml", include_ddl=False),
-            ).text,
+            **extra,
         )
 
-        assert rendered["statistics"]["timeline"]["column"] == "created_at"
-        assert rendered["statistics"]["timeline"]["buckets"] == [
-            {"start": "2024-01-01T00:00:00", "count": 5},
-        ]
+        assert "timeline" not in payload
+        assert ("timeline" in payload.get("disabled", [])) is disabled
+        assert not [c for c in payload["columns"].values() if "populated" in c]
 
 
 def _generate(
@@ -367,23 +242,6 @@ def _generate(
     Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
     return artifact(tmp_path / "w", "public.wide")
-
-
-def _context(
-    tmp_path: Path,
-    columns_spec: dict[str, tuple[str, int, int]],
-    **kwargs: Any,
-) -> str:
-    _generate(tmp_path, columns_spec, **kwargs)
-    root = tmp_path / "w"
-    manifest = yaml.safe_load((root / "manifest.yaml").read_text())
-
-    return assemble(
-        manifest,
-        root,
-        ["public.wide"],
-        AssemblyOptions(format="md", include_ddl=False),
-    ).text
 
 
 # Temporal raw types the anchor rule accepts calendar bucketing for. "time" rides one test

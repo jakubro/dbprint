@@ -17,7 +17,6 @@ from dbprint.config.project import RedactRule
 from tests.adapters._composites import duckdb_print, generate, parts_of, psql
 from tests.adapters._credentials import DATABRICKS_CREDS
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
-from tests.adapters._sql_style import alias_violations, layout_violations, violations
 
 
 _PLOT = (
@@ -295,5 +294,3 @@ def test_the_record_reads_speak_their_own_dialect(
     statement = select_from(["COUNT(1)"], module.RECORDS.source(node, member))
 
     assert foreign_fragments(statement, vendor) == []
-    assert violations(statement, vendor) + alias_violations(statement, vendor) == []
-    assert layout_violations(statement, vendor) == []

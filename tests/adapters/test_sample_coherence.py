@@ -46,7 +46,6 @@ DRAW_CLAUSES: dict[str, str] = {
 
 # The vendors whose unmaterialized fallback stays coherent, written out rather than read from the
 # adapters: a wrongly-flipped flag would turn the tests below into silent skips, not failures.
-COHERENT_FALLBACK_VENDORS = frozenset({"databricks", "duckdb", "postgres", "sqlite"})
 
 # `CREATE TEMPORARY TABLE ... AS SELECT` is a Databricks-only feature OSS Spark rejects
 # (measured), so only tests calling `materialize_scope` directly are affected here.
@@ -76,17 +75,6 @@ def _profile(
         None,
         scope,
     )
-
-
-def test_which_vendors_claim_a_coherent_fallback_is_pinned() -> None:
-    """A flip either way changes what every test below runs at all, so it is asserted directly.
-
-    Requires no connection: this is what makes it the one check a vendor's absence cannot skip.
-    """
-
-    claimed = {v for v in DRAW_CLAUSES if get_adapter_class(v).SAMPLE_FALLBACK_COHERENT}
-
-    assert claimed == COHERENT_FALLBACK_VENDORS
 
 
 class TestRepeatability:

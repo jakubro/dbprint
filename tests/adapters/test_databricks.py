@@ -91,18 +91,6 @@ class TestTheMetastoreFoldsNamesItself:
         assert counts.row_count == 2
 
 
-class TestUnityCatalogDetection:
-    def test_the_local_substrate_is_detected_as_the_fallback(self, databricks_test_schema) -> None:
-        """No `information_schema` locally, so the probe fails and `connect()` records that."""
-
-        adapter = _databricks_adapter(databricks_test_schema)
-
-        try:
-            assert adapter._unity_catalog is False
-        finally:
-            adapter.close()
-
-
 class TestFallbackColumnsCarryNoNullability:
     def test_a_not_null_column_is_still_reported_nullable(self, databricks_test_schema) -> None:
         """`DESCRIBE TABLE` carries no nullability field at all on the fallback path - reporting
@@ -307,7 +295,7 @@ class TestUnmappedTableType:
         finally:
             adapter.close()
 
-    def test_every_documented_table_type_is_mapped(self) -> None:
+    def test_every_documented_table_type_is_mapped_and_only_a_foreign_one_is_external(self) -> None:
         documented = [
             "MANAGED",
             "EXTERNAL",
@@ -325,36 +313,22 @@ class TestUnmappedTableType:
 
         try:
             tables = {
-                t.fqn.split(".")[-1]: t.type for t in adapter.list_tables(include=["*"], exclude=[])
-            }
-        finally:
-            adapter.close()
-
-        assert tables == {
-            "t_0": "table",
-            "t_1": "table",
-            "t_2": "view",
-            "t_3": "table",
-            "t_4": "table",
-            "t_5": "matview",
-            "t_6": "table",
-            "t_7": "table",
-        }
-
-    def test_only_a_foreign_table_is_marked_external(self) -> None:
-        kinds = ["MANAGED", "EXTERNAL", "FOREIGN", "STREAMING_TABLE", "EXTERNAL_SHALLOW_CLONE"]
-        responses = {"tables": [("garden", f"t_{i}", t) for i, t in enumerate(kinds)]}
-        adapter = _uc_adapter(responses)
-
-        try:
-            marks = {
-                t.fqn.split(".")[-1]: t.external
+                t.fqn.split(".")[-1]: (t.type, t.external)
                 for t in adapter.list_tables(include=["*"], exclude=[])
             }
         finally:
             adapter.close()
 
-        assert marks == {"t_0": False, "t_1": False, "t_2": True, "t_3": False, "t_4": False}
+        assert tables == {
+            "t_0": ("table", False),
+            "t_1": ("table", False),
+            "t_2": ("view", False),
+            "t_3": ("table", True),
+            "t_4": ("table", False),
+            "t_5": ("matview", False),
+            "t_6": ("table", False),
+            "t_7": ("table", False),
+        }
 
 
 class TestUnityCatalogColumns:

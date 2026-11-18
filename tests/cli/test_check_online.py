@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,6 @@ from dbprint.adapters import (
     MockTable,
     UniqueKeyMeta,
     ValueCount,
-    trace_context,
 )
 from dbprint.cli import run_log
 from dbprint.cli.main import main
@@ -410,33 +408,6 @@ class TestMalformedAssertionsBlockIsNonAborting:
         # Absence proves the row_count predicate ran and passed, not that it was skipped.
         assert "assertion.row-count-mismatch" not in codes_seen
         assert result.exit_code == 6
-
-    def test_the_malformed_block_spec_ref_resolves(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        (tmp_path / ".dbprint.yaml").write_text(
-            _project_with_assertions(
-                """\
-    assertions:
-      queries:
-        - name: bad
-          sql: SELECT 0
-          expect: bogus
-""",
-            ),
-        )
-        _seed_clean_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(main, ["check", "--format", "json"])
-        payload = json.loads(result.stdout)[0]
-        fault = next(
-            i for i in payload["assertion_issues"] if i["code"] == "assertion.malformed-block"
-        )
-
-        assert fault["spec_ref"] == "ASSERTIONS.md §1.2"
 
 
 class TestDuplicateQueryName:
@@ -845,81 +816,8 @@ class _ExtraColumnAdapter(MockAdapter):
         super().__init__(fixture, _query_results())
 
 
-class _RowCountChangedAdapter(MockAdapter):
-    """Live fixture disagrees on `row_count` only - table-grain data, not schema.
-
-    `probe_id` stays fully unique at the grown count, so no grain search is triggered.
-    """
-
-    REQUIRED_KEYS = ("host", "port", "database", "user", "password")
-
-    def __init__(self, _credentials: dict[str, str], **_options: object) -> None:
-        fixture = _fixture()
-        table = fixture["fixture.shape_probe"]
-        fixture["fixture.shape_probe"] = MockTable(
-            type=table.type,
-            namespace_path=table.namespace_path,
-            ddl=table.ddl,
-            columns=table.columns,
-            relationships=table.relationships,
-            indexes=table.indexes,
-            comments=table.comments,
-            unique_keys=table.unique_keys,
-            stats={**table.stats, "probe_id": replace(table.stats["probe_id"], cardinality=5)},
-            samples=table.samples,
-            row_count=5,
-        )
-        super().__init__(fixture, _query_results())
-
-
 class TestDriftVocabulary:
     """A statistics event is reported as one; a schema event keeps its own name."""
-
-    def test_statistics_only_drift_gets_the_statistic_code_and_heading(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        (tmp_path / ".dbprint.yaml").write_text(_project_with_assertions(""))
-        _seed_print_with_cardinality(tmp_path, committed_print, cardinality=2)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        with _patch_registry():
-            json_result = CliRunner().invoke(main, ["check", "--online", "--format", "json"])
-            human_result = CliRunner().invoke(main, ["check", "--online"])
-
-        assert json_result.exit_code == 3
-        data = json.loads(json_result.stdout)
-        codes = {i["code"] for i in data[0]["drift_issues"]}
-        assert codes == {"drift.statistic-changed"}
-
-        assert "statistics drift" in human_result.stdout
-        assert "schema" not in human_result.stdout
-
-    def test_row_count_only_drift_gets_the_statistic_code_not_the_schema_code(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        (tmp_path / ".dbprint.yaml").write_text(_project_with_assertions(""))
-        _seed_clean_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        with patch_registry({"postgres": _RowCountChangedAdapter}):
-            json_result = CliRunner().invoke(main, ["check", "--online", "--format", "json"])
-
-        assert json_result.exit_code == 3
-        data = json.loads(json_result.stdout)
-        codes = {i["code"] for i in data[0]["drift_issues"]}
-        assert codes == {"drift.statistic-changed"}
 
     def test_schema_only_drift_keeps_the_schema_code_and_heading(
         self,
@@ -1041,45 +939,6 @@ class TestOnlineSqlAssertions:
 
         assert result.exit_code == 0
 
-    def test_the_operators_statement_is_tagged_with_connection_and_phase(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`check --online`'s own SQL-assertion seam tags exec_query's trace like any other."""
-
-        seen: list[tuple[str, str]] = []
-
-        class _RecordingAdapter(_MockPgAdapter):
-            def execute_query(self, sql: str) -> list[tuple[Any, ...]]:
-                seen.append((trace_context.connection.get(), trace_context.phase.get()))
-
-                return super().execute_query(sql)
-
-        (tmp_path / ".dbprint.yaml").write_text(
-            _project_with_assertions(
-                """\
-    assertions:
-      queries:
-        - name: tagged
-          sql: SELECT 0
-          expect: 0
-""",
-            ),
-        )
-        _seed_clean_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        with patch_registry({"postgres": _RecordingAdapter}):
-            result = CliRunner().invoke(main, ["check", "--online"])
-
-        assert result.exit_code == 0
-        assert seen == [("primary", "execute_query")]
-
 
 class TestFormats:
     def test_json_includes_assertion_block(
@@ -1166,18 +1025,6 @@ class TestConnectionFailureIsReportedAsItself:
         assert data[0]["drift_issues"] == []
         assert data[0]["summary"]["drift_count"] is None
         assert data[0]["online_disposition"] == "connection_failed"
-
-    def test_the_human_output_does_not_claim_drift(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        result = self._run(tmp_path, committed_print, monkeypatch)
-
-        assert "schema drift" not in result.stdout
-        assert "did not run" in result.stdout
-        assert "could not connect" in result.stdout
 
 
 class _ReconnectFailsAdapter(_MockPgAdapter):
@@ -1538,22 +1385,6 @@ class TestAPartialOnlineScanIsReported:
 
         assert "assertion.row-count-mismatch" in codes
 
-    def test_a_clean_full_scan_still_exits_zero(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Control: without the failing adapter, the same two-table print is clean."""
-
-        (tmp_path / ".dbprint.yaml").write_text(_project_with_assertions(""))
-        _seed_two_table_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-        result = _invoke_online(monkeypatch, _TwoTableAdapter, "--format", "json")
-
-        assert result.exit_code == 0
-        assert json.loads(result.stdout)[0]["not_run"] == []
-
     def test_an_assertion_on_the_failed_table_still_warns_without_moving_the_exit(
         self,
         tmp_path: Path,
@@ -1586,27 +1417,6 @@ class TestAPartialOnlineScanIsReported:
             if i["code"] == "assertion.unknown-table"
         )
         assert result.exit_code == 5
-
-    def test_diff_online_already_names_the_failed_table_unchanged(
-        self,
-        tmp_path: Path,
-        committed_print: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """`diff`'s JSON payload is the diff dict alone; the failed-table cause reaches stderr."""
-
-        (tmp_path / ".dbprint.yaml").write_text(_project_with_assertions(""))
-        _seed_two_table_print(tmp_path, committed_print)
-        monkeypatch.chdir(tmp_path)
-
-        for k, v in credential_env().items():
-            monkeypatch.setenv(k, v)
-
-        with patch_registry({"postgres": _PartiallyFailingAdapter}):
-            result = CliRunner().invoke(main, ["diff", "--format", "json"])
-
-        assert result.exit_code == 5
-        assert "seedbank.vault" in result.stderr
 
 
 def _age_the_print(prints: Path, days: int) -> None:

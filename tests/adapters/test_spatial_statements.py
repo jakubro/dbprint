@@ -15,7 +15,6 @@ from dbprint.adapters.base import ExtentNotMeasured
 from dbprint.adapters.dialect import Vendor
 from dbprint.adapters.errors import QueryFailed
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
-from tests.adapters._sql_style import alias_violations, layout_violations, violations
 
 
 _SPATIAL_TYPES: dict[str, str] = {
@@ -57,8 +56,6 @@ def test_the_spatial_read_speaks_its_own_dialect(
 
     assert len(grouped) == 1, statements
     assert foreign_fragments(grouped[0], vendor) == []
-    assert violations(grouped[0], vendor) + alias_violations(grouped[0], vendor) == []
-    assert layout_violations(grouped[0], vendor) == []
 
 
 def test_a_geographic_extent_failure_keeps_the_mysql_geometry(

@@ -16,7 +16,7 @@ WARNINGS := UV_RUN + " python " + justfile_directory() / "scripts/warning_lines.
 RUFF_FORMAT := UV_RUN + " ruff format --config \"lint.ignore = ['COM812']\""
 # Python runner: auto-selects container venv
 PYTHON := UV_RUN + " python -m"
-# Test runner wrapper: time and total resident memory caps, each with a backstop, and a per-process limit
+# Test runner wrapper: time and total memory-in-use (PSS) caps, each with a backstop, and a per-process limit
 RUN_CAPPED := justfile_directory() / "scripts/run-capped.sh"
 # Clone detector, pinned exactly: its fingerprints are the baseline's format
 JSCPD := "npx --yes jscpd@5.4.2 --config .jscpd.json --baseline .jscpd-baseline.json"
@@ -60,6 +60,11 @@ lint:
     {{ UV_RUN }} ruff check 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
     PYTHONPATH= {{ UV_RUN }} ty check 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
     {{ UV_RUN }} deptry src 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
+    {{ UV_RUN }} python scripts/lint_number_spelling.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
+    {{ UV_RUN }} python scripts/lint_identifiers.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
+    {{ UV_RUN }} python scripts/lint_rendering_rules.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
+    {{ UV_RUN }} python scripts/lint_exact_numerics.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
+    {{ UV_RUN }} python scripts/lint_sql_style.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
     PYTHONPATH=src {{ UV_RUN }} lint-imports --no-logo --cache-dir /tmp/.import-linter-dbprint 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log
     {{ JSCPD }} --fail-on-new-clones --reporters json,sarif,silent 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log \
         || { {{ UV_RUN }} python scripts/new_clones.py /tmp/dbprint--jscpd/jscpd-report.json \
@@ -106,6 +111,7 @@ docs:
     {{ UV_RUN }} python scripts/gen_statistics_matrix.py 2>&1 | tee -a /tmp/dbprint--docs.log
     {{ UV_RUN }} python scripts/gen_reading_guide.py 2>&1 | tee -a /tmp/dbprint--docs.log
     {{ UV_RUN }} python scripts/gen_annotation_schemas.py 2>&1 | tee -a /tmp/dbprint--docs.log
+    {{ UV_RUN }} python scripts/gen_project_schema.py 2>&1 | tee -a /tmp/dbprint--docs.log
 
 # Regenerate the v1 reference example against a throwaway Postgres; golden-tested by check
 example:

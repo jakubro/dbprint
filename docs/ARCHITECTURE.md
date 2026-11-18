@@ -171,7 +171,7 @@ This map is maintained by hand. It is not generated from the tree and nothing ch
     ├── mcp/
     ├── spec/
     ├── docs/
-    ├── consumer/                           # the surface register every consumer surface registers in
+    ├── consumer/                           # what each consumer surface (context, MCP, docs site) states of a print
     ├── fixtures/                           # shared print fixtures
     ├── integration/                        # end-to-end against an ephemeral local cluster
     └── live/                               # environment-gated; skipped without live credentials
@@ -437,7 +437,7 @@ Two consequences worth stating plainly. `TABLESAMPLE` binds to a base table and 
 
 ### Contract test suite
 
-`tests/adapters/test_base_contract.py` is a parameterized pytest module that any adapter implementation must pass. It asserts structural invariants: abstract method coverage, return-type shapes, `list_tables` honours include / exclude, `extract_ddl` returns a non-empty string for a known table, and so on. Every concrete adapter runs through the same battery against its own test substrate (see §10).
+`tests/adapters/test_base_contract.py` is a parameterized pytest module that any adapter implementation must pass. It asserts what every adapter must answer the same way: `list_tables` honours include / exclude, `extract_ddl` returns a non-empty string for a known table, seeded-literal statistics and day counts, grain, timeline and dependency probes, hash-ordered draws, identifier rejection, the last statement's rows, estimate sentinels, phase-A degradation per column, a relation never enumerated refused, and credentials refused at construction. Every concrete adapter runs through the same battery against its own test substrate (see §10).
 
 ### Cursor-factory injection (for testability)
 
@@ -1172,7 +1172,7 @@ A print's own vocabulary is presentation-sensitive — the site does not just fo
 - **`sketch`** renders as a presence badge only — never the base64 payload, which runs to several kilobytes per column.
 - **Markup.** A print is text written by whoever can commit to it, so none of it reaches the page live. User Markdown (`description.md`, notes, connection notes) renders through `web._render_markdown`, which shows raw HTML as text and keeps only `http`, `https`, `mailto` and relative targets live, judged after decoding character references the way a browser does; a refused link keeps its text and loses its target. Every other print value is autoescaped by Jinja. `app.js` writes data into the page only as text, and every diagram label is written in Mermaid's `#<code>;` entity form, so a quote or a pipe in a column name cannot end a label and start a statement.
 - **Mentions.** A table or column named in a description or a column note links to its page or row, a plural naming the same table too. The link is made on the rendered page's text, never inside a link, an image, a code block, an address or a code span other than one naming the table exactly.
-- **Shared readings.** Every surface reads one engine function per table-level fact and words its result: `baseline.read_manifest` (what a manifest holds and why it cannot be read), `freshness.classify` (live, stale or dormant), `value_list` (a value's count, its spellings and its notes), `notes_synthesis.holds_no_value` (a column holding no value, which states no `distribution`), `table_readings` (grain, statistics parameters, cardinality saturation, which annotations stand), `spec.edges.rejected_edges` (which verdicts bind) and `spec.rejection.without_rejected` (a column less the inferred fields a human rejected). `tests/consumer/register.py` pins each state a surface has disagreed on.
+- **Shared readings.** Every surface reads one engine function per table-level fact and words its result: `baseline.read_manifest` (what a manifest holds and why it cannot be read), `freshness.classify` (live, stale or dormant), `value_list` (a value's count, its spellings and its notes), `notes_synthesis.holds_no_value` (a column holding no value, which states no `distribution`), `table_readings` (grain, statistics parameters, cardinality saturation, which annotations stand), `spec.edges.rejected_edges` (which verdicts bind) and `spec.rejection.without_rejected` (a column less the inferred fields a human rejected). `tests/fixtures/adversarial.py` carries each state a surface has disagreed on, and the renderers assert what they show of it.
 
 ### Static build
 

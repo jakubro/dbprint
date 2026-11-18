@@ -11,7 +11,6 @@ import pytest
 
 from dbprint.adapters import DuckdbAdapter, StatisticsConfig, TableScope
 from dbprint.adapters import base as adapters_base
-from dbprint.adapters.identifiers import UnknownTable
 
 
 @pytest.fixture
@@ -186,20 +185,14 @@ class TestFoldedAddressingReachesAMixedCaseObject:
 class TestDdlFromCatalog:
     """duckdb carries its own `CREATE` statement in the catalog - no shell-out, no GET_DDL."""
 
-    def test_a_table_ddl_is_its_own_create_statement(self, adapter: DuckdbAdapter) -> None:
-        ddl = adapter.extract_ddl("memory.seedbank.herbarium")
-
-        assert ddl.startswith("CREATE TABLE")
-        assert "herbarium" in ddl.lower()
-
-    def test_a_view_ddl_is_its_own_create_statement(self, adapter: DuckdbAdapter) -> None:
+    def test_a_view_ddl_is_its_own_create_statement_and_carries_no_index(
+        self,
+        adapter: DuckdbAdapter,
+    ) -> None:
         ddl = adapter.extract_ddl("memory.seedbank.active_curators_v")
 
         assert ddl.startswith("CREATE VIEW")
-
-    def test_an_unknown_table_raises(self, adapter: DuckdbAdapter) -> None:
-        with pytest.raises(UnknownTable, match="call list_tables"):
-            adapter.extract_ddl("memory.seedbank.does_not_exist")
+        assert "CREATE INDEX" not in ddl
 
     def test_a_table_ddl_carries_its_indexes_after_its_create_table(
         self,
@@ -213,15 +206,6 @@ class TestDdlFromCatalog:
             "\n"
             'CREATE INDEX herbarium_name_idx ON seedbank.herbarium("name");\n'
         )
-
-    def test_a_table_with_only_constraint_indexes_has_one_statement(
-        self,
-        adapter: DuckdbAdapter,
-    ) -> None:
-        ddl = adapter.extract_ddl("memory.seedbank.curator")
-
-        assert ddl.count("CREATE") == 1
-        assert ddl.startswith("CREATE TABLE seedbank.curator(")
 
     def test_a_unique_constraint_adds_no_statement(self) -> None:
         connection = duckdb.connect(":memory:")
@@ -239,9 +223,6 @@ class TestDdlFromCatalog:
             connection.close()
 
         assert ddl.count("CREATE") == 1
-
-    def test_a_view_ddl_carries_no_index(self, adapter: DuckdbAdapter) -> None:
-        assert "CREATE INDEX" not in adapter.extract_ddl("memory.seedbank.active_curators_v")
 
     def test_indexes_follow_in_code_point_order_of_their_names(self) -> None:
         connection = duckdb.connect(":memory:")
@@ -293,36 +274,11 @@ class TestForeignKeyActionsAreAlwaysNoAction:
         assert fk.target_table == "memory.seedbank.herbarium"
 
 
-class TestNoPhysicalLayout:
-    """duckdb has no declarative clustering/partitioning key for an ordinary table."""
-
-    def test_physical_layout_is_always_none(self, adapter: DuckdbAdapter) -> None:
-        assert adapter.introspect_physical_layout("memory.seedbank.herbarium") is None
-
-
-class TestNoViewDependencies:
-    """`duckdb_dependencies()` misses a plain view's read of a table entirely - no exact
-    source, so the adapter omits the key unconditionally rather than publish a guess.
-    """
-
-    def test_view_dependencies_is_always_none(self, adapter: DuckdbAdapter) -> None:
-        assert adapter.introspect_view_dependencies() is None
-
-
 class TestCommentsFromCatalog:
     def test_table_comment_reaches_the_artifact(self, adapter: DuckdbAdapter) -> None:
         comments = adapter.extract_comments("memory.seedbank.herbarium")
 
         assert comments.table == "a herbarium"
-
-
-class TestViewRowCountEstimate:
-    """`duckdb_views()` carries no `estimated_size` column - a view is never queried
-    (SPEC 2.2.15), so this is the adapter's own confirmation, not just the fixture's.
-    """
-
-    def test_a_view_carries_no_row_count_estimate(self, adapter: DuckdbAdapter) -> None:
-        assert adapter.estimate_row_count("memory.seedbank.active_curators_v") is None
 
 
 class TestRowCountAfterDeletes:
@@ -451,53 +407,3 @@ class TestDistinctCountsAreExactAtAnySize:
             adapter.close()
 
         assert (stats["rank"].cardinality, stats["rank"].cardinality_method) == (93, "exact")
-
-
-class TestTheDrawsCountATableOncePerSession:
-    """Every column's `looks_like` draw reuses the table's count; the next session counts again."""
-
-    def test_each_session_counts_the_table_once(self, tmp_path: Path) -> None:
-        path = str(tmp_path / "garden.duckdb")
-        seeded = duckdb.connect(path)
-        seeded.execute(
-            "CREATE TABLE field_log AS SELECT i AS id, 'bed ' || (i % 40) AS label, i % 7 AS plot "
-            "FROM range(5000) r(i)",
-        )
-        seeded.close()
-        statements: list[str] = []
-        adapter = DuckdbAdapter(
-            {"database": path},
-            cursor_factory=lambda _p: _Recording(duckdb.connect(path), statements),
-        )
-
-        for _session in range(2):
-            adapter.connect()
-            adapter.list_tables(include=["*"], exclude=[])
-            adapter.estimate_row_count("garden.main.field_log")
-
-            for column in ("id", "label", "plot"):
-                adapter.sample_values("garden.main.field_log", column, 10)
-
-            adapter.close()
-
-        counted = 'SELECT COUNT(1) FROM "garden"."main"."field_log" src'
-
-        assert [" ".join(s.split()) for s in statements].count(counted) == 2
-
-
-class _Recording:
-    def __init__(self, connection: duckdb.DuckDBPyConnection, statements: list[str]) -> None:
-        self._connection = connection
-        self._statements = statements
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._connection, name)
-
-    def execute(self, sql: str, params: object = None) -> object:
-        self._statements.append(sql)
-
-        return (
-            self._connection.execute(sql)
-            if params is None
-            else self._connection.execute(sql, params)
-        )

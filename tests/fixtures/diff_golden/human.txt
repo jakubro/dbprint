@@ -1,0 +1,89 @@
+Connection: primary
+Comparing committed prints against live DB...
+
+Baseline: prints/primary, generated 2026-01-01T00:00:00Z, dbprint 0.4.2
+Target: live database, scanned 2026-08-26T12:00:00Z, 12 tables scanned, selectors include=['public.*'] exclude=['public.tmp_*']
+Summary: columns_added=1, statistics_drifted=5, unchanged_tables=10
+
+Modified (DDL):
+  public.curator
+    + email   varchar (nullable=True)
+    ~ seed_count: type 'int' -> 'bigint'
+    - legacy_code
+    ~ herbarium_id: nullable True -> False
+    ~ is_active: default None -> 'true'
+    ~ comment on column email: None -> 'user-facing email address'
+  public.herbarium
+    ~ comment on table: 'who curates' -> None
+  s.t
+    ~ object type table -> view
+    ~ b: spelled 'b' -> 'B'
+    ~ b: collation 'en_US' -> 'C'
+
+Modified (row count):
+  public.curator
+    ~ row_count: 100 -> 120 (+20)
+    ~ row_count: 1000000 -> 1050000 (+50000) (approximate)
+    ~ row_count: 120 -> 100 (-20)
+
+Modified (grain):
+  public.curator
+    ~ grain: none -> (id) declared
+  public.herbarium
+    ~ grain: none [search exhausted=False] -> none [search exhausted=True]
+
+Modified (physical layout):
+  public.curation_event
+    ~ physical_layout: none -> cluster (logged_at::date)
+
+Modified (merging engine):
+  public.curation_event
+    ~ merging: none -> ReplacingMergeTree (id) rows stored
+
+Modified (depends_on):
+  public.daily_viability_mv
+    ~ depends_on: none -> seedbank.germination_reading
+  public.germination_by_taxon_mv
+    ~ depends_on: seedbank.germination_trial -> seedbank.germination_reading
+
+Modified (external):
+  public.remote_lot
+    ~ rows: local -> external
+
+Modified (statistics):
+  public.gauge
+    id cardinality_ratio: 1.0 -> 0.95 (-5%)
+    sparse mean: 0.00000005 -> 0.00000006 (+0.02%)
+    sparse mean: 18446744073709548000.0 -> 18446744073709543000.0 (-0.001%)
+    sparse null_rate: 0.9996 -> 0.9995 (-0.01%)
+    status classification: categorical -> text
+    status values: [{value: ok, count: 2}] -> [{value: ok, count: 3}]
+
+Modified (relationships):
+  public.curator
+    + -> public.herbarium.id  (via herbarium_id)   declared
+    + <- public.specimen_loan.curator_id  (via id)   inferred
+    - <- public.herbarium.curator_id  (via id)   declared
+    ~ -> public.herbarium.id  (via herbarium_id)   on_delete NO ACTION -> CASCADE
+  public.herbarium
+    + <- public.curator.herbarium_id  (via id)   declared
+    - -> public.curator.id  (via curator_id)   declared
+    ~ <- public.curator.herbarium_id  (via id)   on_delete NO ACTION -> CASCADE
+  public.specimen_loan
+    + -> public.curator.id  (via curator_id)   inferred
+
+Modified (indexes):
+  public.curator
+    + curator_email_idx: (email) unique=True type=btree
+    - curator_old_idx
+    ~ curator_email_idx: (email) -> (email)   type btree -> hash
+    ~ curator_email_idx: (email) -> (email)   unique True -> False
+    ~ curator_email_idx: (email) -> (email,id)
+
+Added:
+  public.curation_event   (table)
+
+Removed:
+  public.legacy
+
+Run `dbprint generate` to refresh — the new diff.yaml will capture this.

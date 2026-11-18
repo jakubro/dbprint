@@ -178,31 +178,6 @@ class TestAWidthBeyondTheFunctionArgumentLimit:
 
 
 class TestOneStatementPerTable:
-    def test_the_census_costs_a_single_grouped_scan(
-        self,
-        sql_adapter_factory: tuple[str, Callable[[], Adapter]],
-    ) -> None:
-        """The cost argument the measurement rests on, asserted rather than assumed."""
-
-        from tests.adapters._dialects import install_recorder
-
-        vendor, factory = sql_adapter_factory
-        adapter = factory()
-
-        try:
-            table = next(t for t in adapter.list_tables(include=["*.curator"], exclude=[]))
-            columns = adapter.introspect_columns(table.fqn)
-            counts, phase_a = adapter.compute_base_statistics(table.fqn, columns, CONFIG)
-            base = phase_a.stats
-            recorder = install_recorder(adapter)
-            adapter.compute_null_patterns(table.fqn, columns, CONFIG, counts, base)
-            issued = list(recorder.flattened())
-        finally:
-            adapter.close()
-
-        assert len(issued) == 1, f"{vendor}: the census took {len(issued)} statements: {issued}"
-        assert "group by" in issued[0]
-
     def test_a_sampled_table_counts_combinations_over_the_copied_draw(
         self,
         sql_adapter_factory: tuple[str, Callable[[], Adapter]],

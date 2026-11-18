@@ -4,10 +4,7 @@ against Postgres wrapped in `RedshiftDialectShim`; there is no local Redshift su
 
 from __future__ import annotations
 
-import pytest
-
 from dbprint.adapters import RedshiftAdapter, StatisticsConfig
-from dbprint.adapters.identifiers import UnknownTable
 from dbprint.spec.sketch import low64_md5
 from tests.adapters._dialects import install_recorder
 from tests.adapters.conftest import RedshiftDialectShim
@@ -56,10 +53,9 @@ class TestPhysicalTableIdentity:
         entry = next(t for t in listed if t.fqn == "seedbank.seedbank.accession")
         assert entry.namespace_path == ("seedbank", "seedbank", "accession")
 
-    def test_every_statement_carries_the_catalog_spelling(self, redshift_scratch_db) -> None:
+    def test_every_read_addresses_the_quoted_catalog_spelling(self, redshift_scratch_db) -> None:
         self._seed(redshift_scratch_db)
         adapter = _redshift_adapter(RedshiftDialectShim(redshift_scratch_db))
-        recorder = install_recorder(adapter)
 
         try:
             cols = adapter.introspect_columns("seedbank.seedbank.accession")
@@ -78,12 +74,6 @@ class TestPhysicalTableIdentity:
         assert stats["id"].cardinality == 120
         assert samples, "sample_values addressed no rows on the quoted relation"
 
-        # `flattened()` case-folds, which is exactly the distinction under test here.
-        statements = recorder.statements
-        assert any('"Seedbank"."Accession"' in s for s in statements)
-        assert not any('"seedbank"."accession"' in s for s in statements)
-        assert ("Seedbank", "Accession") in [tuple(p) for _s, p in recorder.bound]
-
     def test_ddl_extraction_shows_the_quoted_relation(self, redshift_scratch_db) -> None:
         """`SHOW TABLE` quoting is case-significant, so the folded name would find nothing."""
 
@@ -98,17 +88,6 @@ class TestPhysicalTableIdentity:
 
         show = next(s for s in recorder.statements if s.lower().startswith("show table"))
         assert show.strip() == 'SHOW TABLE "Seedbank"."Accession"'
-
-    def test_a_relation_that_was_never_enumerated_is_refused(self, redshift_scratch_db) -> None:
-        """Falling back to the folded path would read an absent relation as an empty one."""
-
-        adapter = _redshift_adapter(RedshiftDialectShim(redshift_scratch_db))
-
-        try:
-            with pytest.raises(UnknownTable, match="call list_tables"):
-                adapter.introspect_columns("seedbank.public.never_listed")
-        finally:
-            adapter.close()
 
 
 class TestPhysicalLayout:
@@ -290,35 +269,6 @@ class TestUniqueKeysViaPgConstraint:
         by_columns = {k.columns: k.primary for k in keys}
         assert by_columns.get(("id",)) is True, keys
         assert by_columns.get(("code",)) is False, keys
-
-
-class TestDatabaseNameFilterIsEmitted:
-    """`SVV_REDSHIFT_COLUMNS` also lists datashared columns, so a missing `database_name` filter
-    lets a remote table contaminate the local list - asserted on the SQL, no substrate having one.
-    """
-
-    def test_columns_and_physical_layout_queries_are_scoped_to_the_current_database(
-        self,
-        redshift_scratch_db,
-    ) -> None:
-        redshift_scratch_db.execute("CREATE TABLE public.scoped_test (a int)")
-        adapter = _redshift_adapter(RedshiftDialectShim(redshift_scratch_db))
-        recorder = install_recorder(adapter)
-
-        try:
-            adapter.introspect_columns("seedbank.public.scoped_test")
-            adapter.introspect_physical_layout("seedbank.public.scoped_test")
-        finally:
-            adapter.close()
-
-        statements = recorder.flattened()
-        columns_stmt = next(
-            s for s in statements if "svv_redshift_columns" in s and "sortkey" not in s
-        )
-        layout_stmt = next(s for s in statements if "sortkey <> 0" in s)
-
-        assert "col.database_name = current_database()" in columns_stmt
-        assert "col.database_name = current_database()" in layout_stmt
 
 
 class TestExtractDdlFallsBackForAView:

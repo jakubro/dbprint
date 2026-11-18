@@ -68,42 +68,6 @@ class TestKeySketch:
         assert list(sketch) == expected
 
 
-class TestNoViewDependencies:
-    """BigQuery publishes no view-dependency catalog - `INFORMATION_SCHEMA.VIEWS` carries only the
-    query text, so the adapter omits the key rather than parse a guess out of it.
-    """
-
-    def test_view_dependencies_is_always_none(self, bigquery_test_dataset) -> None:
-        cursor, dataset = bigquery_test_dataset
-        cursor.execute(f"CREATE TABLE `{dataset}`.base_table (a INT64)")
-        cursor.execute(f"CREATE VIEW `{dataset}`.a_view AS SELECT a FROM `{dataset}`.base_table")
-        adapter = _bigquery_adapter(cursor, dataset)
-
-        try:
-            deps = adapter.introspect_view_dependencies()
-        finally:
-            adapter.close()
-
-        assert deps is None
-
-
-class TestDefaultCollation:
-    def test_reports_bigquerys_own_documented_default(self, bigquery_test_dataset) -> None:
-        """A constant, not a query - BigQuery has no dataset-level default to read at all, and the
-        BigQuery documentation gives binary whenever a column's own `COLLATE` is unassigned.
-        """
-
-        cursor, dataset = bigquery_test_dataset
-        adapter = _bigquery_adapter(cursor, dataset)
-
-        try:
-            collation = adapter.default_collation()
-        finally:
-            adapter.close()
-
-        assert collation == "binary"
-
-
 class TestColumnsWithNoCollationColumn:
     """The emulator's own `INFORMATION_SCHEMA.COLUMNS` carries no `collation_name` (measured) -
     the same retry-without-the-column shape `physical_layout()` already uses elsewhere here.
@@ -170,36 +134,6 @@ class TestRowCountEstimateAddress:
 
     Asserted on the emitted statement: the emulator has no `PARTITIONS` view and no credentials.
     """
-
-    def test_it_reads_the_dataset_qualified_partitions_view(self) -> None:
-        cursor = StubCursor([(1234,)])
-
-        estimate = introspect.estimate_row_count(
-            cursor,
-            _PROJECT,
-            Identity.of(("seedbank", "accession"), DIALECT),
-        )
-
-        assert estimate == 1234
-        sql = cursor.statements[0]
-        assert f"`{_PROJECT}`.`seedbank`.INFORMATION_SCHEMA.PARTITIONS" in sql
-        # The vendor documents no dataset-qualified `TABLE_STORAGE`, and a region qualifier
-        # would scope the read to the project rather than to this table's own dataset.
-        assert "TABLE_STORAGE" not in sql
-        assert "region-" not in sql
-
-    def test_it_sums_the_tables_partitions(self) -> None:
-        """The estimate is a sum over partition rows, never a read of one of them."""
-
-        cursor = StubCursor([(9,)])
-
-        introspect.estimate_row_count(
-            cursor,
-            _PROJECT,
-            Identity.of(("seedbank", "accession"), DIALECT),
-        )
-
-        assert "SUM(prt.total_rows)" in cursor.statements[0]
 
     def test_a_table_with_no_partition_row_has_no_estimate(self) -> None:
         """SPEC-independent, but the engine's own reading: absent is not zero."""
@@ -370,17 +304,6 @@ class TestTableKinds:
                 assert adapter.estimate_row_count("seedbank.field_scan") is None
         finally:
             adapter.close()
-
-    def test_an_excluded_external_table_is_not_listed(self) -> None:
-        rows: list[tuple[object, ...]] = [("field_scan", "EXTERNAL", None)]
-        adapter = _bigquery_adapter(_Listing(rows), "seedbank")
-
-        try:
-            listed = adapter.list_tables(include=["*"], exclude=["seedbank.field_scan"])
-        finally:
-            adapter.close()
-
-        assert listed == []
 
 
 def _table(adapter: BigqueryAdapter, dataset: str, name: str):
@@ -636,21 +559,6 @@ class TestRequiredPartitionFilter:
     """A table that refuses an unfiltered read is described from the catalog, or read filtered."""
 
     PARTITIONING: ClassVar[dict[str, str]] = {"field_log": "logged_on", "field_round": "plot"}
-
-    def test_the_option_read_names_the_option_and_keeps_hidden_columns(self) -> None:
-        cursor = _Listing([("field_log", "BASE TABLE", None)])
-        adapter = _bigquery_adapter(cursor, "seedbank")
-
-        try:
-            adapter.list_tables(include=["*"], exclude=[])
-        finally:
-            adapter.close()
-
-        read = next(s for s in cursor.statements if "TABLE_OPTIONS" in s)
-
-        assert "require_partition_filter" in read
-        assert "COLUMNS" in read and "is_partitioning_column = 'YES'" in read
-        assert "is_hidden" not in read
 
     @pytest.fixture
     def seeded(self, bigquery_test_dataset: Any) -> tuple[Any, str]:

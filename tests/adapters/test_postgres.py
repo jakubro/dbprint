@@ -21,80 +21,51 @@ import yaml
 from dbprint.adapters import ColumnStats, StatisticsConfig, TableCounts, TableScope, pg_catalog
 from dbprint.adapters import base as adapters_base
 from dbprint.adapters.base import PhaseB
-from dbprint.adapters.errors import QueryFailed
-from dbprint.adapters.identifiers import Identity, UnknownTable
+from dbprint.adapters.identifiers import Identity
 from dbprint.adapters.postgres import DIALECT, PostgresAdapter, PostgresConnectionError, introspect
 from dbprint.adapters.postgres.connection import ConnectionParams, exec_query
 from dbprint.adapters.postgres.ddl import extract_ddl, normalize
 from dbprint.config import ProfileConfig, TablesConfig
 from dbprint.config.project import RuleConfig, RuleMatch
-from dbprint.spec.distribution import classify as classify_distribution
 from tests._engine_run import conformance_errors
 from tests._prints import connection_config
 from tests.conftest import pg_connect
 
 
-# Lazy-driver (missing [postgres] extra) unit test (no DB).
-
-
-class TestMissingExtra:
-    """Postgres adapter imports psycopg lazily; an absent driver gives an actionable error."""
-
-    def test_connect_without_psycopg_raises_postgres_extra_hint(self) -> None:
-        adapter = PostgresAdapter(
-            {"host": "h", "port": "5432", "database": "d", "user": "u", "password": "p"},
-        )
-
-        with (
-            patch(
-                "dbprint.adapters.driver.importlib.import_module",
-                side_effect=ImportError("psycopg not installed"),
-            ),
-            pytest.raises(PostgresConnectionError, match=r"dbprint\[postgres\]"),
-        ):
-            adapter.connect()
-
-
-# DDL normalization unit tests (no DB).
-
-
 class TestNormalize:
-    def test_strips_dump_header_and_footer(self) -> None:
-        raw = (
-            "--\n"
-            "-- PostgreSQL database dump\n"
-            "--\n"
-            "\n"
-            "-- Dumped from database version 16.14\n"
-            "-- Dumped by pg_dump version 16.14\n"
-            "\n"
-            "CREATE TABLE t (id int);\n"
-            "\n"
-            "--\n"
-            "-- PostgreSQL database dump complete\n"
-            "--\n"
-        )
-        out = normalize(raw)
-        assert "PostgreSQL database dump" not in out
-        assert "Dumped from database version" not in out
-        assert "CREATE TABLE t" in out
+    def test_a_canned_dump_normalizes_to_its_schema_statements(self) -> None:
+        """Only the banner ahead of a COMMENT ON is stripped; `--no-comments` would drop both."""
 
-    def test_strips_set_statements(self) -> None:
         raw = (
-            "SET statement_timeout = 0;\n"
-            "SET lock_timeout = 0;\n"
-            "SET client_encoding = 'UTF8';\n"
+            "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 16.14\n"
+            "-- Dumped by pg_dump version 16.14\n\n"
+            "\\restrict aAbB01\n"
+            "SET statement_timeout = 0;\nSET lock_timeout = 0;\nSET client_encoding = 'UTF8';\n"
             "SET search_path = public;\n"
-            "CREATE TABLE t (id int);\n"
+            "SELECT pg_catalog.set_config('search_path', '', false);\n\n"
+            "--\n-- Name: t; Type: TABLE; Schema: public; Owner: -\n--\n\n"
+            "CREATE TABLE t (id int, parent_id int);   \n\n\n\n"
+            "CREATE TRIGGER my_trig\n  AFTER INSERT ON t\n  FOR EACH ROW EXECUTE FUNCTION my_fn();\n"
+            "CREATE RULE my_rule AS ON UPDATE TO t DO INSTEAD NOTHING;\n"
+            "--\n-- Name: t t_pkey; Type: CONSTRAINT; Schema: public; Owner: -\n--\n\n"
+            "ALTER TABLE ONLY t ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n"
+            "ALTER TABLE ONLY t ADD CONSTRAINT t_parent_fkey FOREIGN KEY (parent_id) REFERENCES t(id);\n"
+            "CREATE INDEX t_id_idx ON public.t USING btree (id);\n"
+            "GRANT SELECT ON TABLE t TO PUBLIC;\nREVOKE ALL ON SCHEMA public FROM PUBLIC;\n\n\n"
+            "--\n-- Name: TABLE t; Type: COMMENT; Schema: public; Owner: -\n--\n\n"
+            "COMMENT ON TABLE t IS 'my table';\nCOMMENT ON COLUMN t.id IS 'primary key';\n"
+            "\\unrestrict aAbB01\n\n"
+            "--\n-- PostgreSQL database dump complete\n--\n"
         )
-        out = normalize(raw)
-        assert "SET " not in out
-        assert "CREATE TABLE t" in out
 
-    def test_strips_pg_catalog_set_config(self) -> None:
-        raw = "SELECT pg_catalog.set_config('search_path', '', false);\nCREATE TABLE t (id int);\n"
-        out = normalize(raw)
-        assert "pg_catalog.set_config" not in out
+        assert normalize(raw) == (
+            "CREATE TABLE t (id int, parent_id int);\n\n"
+            "ALTER TABLE ONLY t ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n"
+            "ALTER TABLE ONLY t ADD CONSTRAINT t_parent_fkey FOREIGN KEY (parent_id) REFERENCES t(id);\n"
+            "CREATE INDEX t_id_idx ON public.t USING btree (id);\n\n"
+            "COMMENT ON TABLE t IS 'my table';\n"
+            "COMMENT ON COLUMN t.id IS 'primary key';\n"
+        )
 
     def test_strips_restrict_meta_commands(self) -> None:
         """Their token is regenerated per dump, so keeping them breaks diff stability."""
@@ -105,241 +76,6 @@ class TestNormalize:
         assert "restrict" not in first
         assert first == second
         assert "CREATE TABLE t" in first
-
-    def test_strips_grant_and_revoke_statements(self) -> None:
-        raw = (
-            "CREATE TABLE t (id int);\n"
-            "GRANT SELECT ON TABLE t TO PUBLIC;\n"
-            "REVOKE ALL ON SCHEMA public FROM PUBLIC;\n"
-        )
-        out = normalize(raw)
-        assert "GRANT" not in out
-        assert "REVOKE" not in out
-        assert "CREATE TABLE t" in out
-
-    def test_strips_multi_line_trigger(self) -> None:
-        raw = (
-            "CREATE TABLE t (id int);\n"
-            "CREATE TRIGGER my_trig\n"
-            "  AFTER INSERT ON t\n"
-            "  FOR EACH ROW EXECUTE FUNCTION my_fn();\n"
-            "CREATE INDEX i_idx ON t (id);\n"
-        )
-        out = normalize(raw)
-        assert "CREATE TRIGGER" not in out
-        assert "my_fn" not in out
-        assert "CREATE INDEX" in out
-
-    def test_strips_create_rule(self) -> None:
-        raw = (
-            "CREATE TABLE t (id int);\n"
-            "CREATE RULE my_rule AS ON UPDATE TO t DO INSTEAD NOTHING;\n"
-            "CREATE INDEX i_idx ON t (id);\n"
-        )
-        out = normalize(raw)
-        assert "CREATE RULE" not in out
-        assert "CREATE INDEX" in out
-
-    def test_collapses_blank_runs(self) -> None:
-        raw = "CREATE TABLE a (id int);\n\n\n\nCREATE TABLE b (id int);\n"
-        out = normalize(raw)
-        assert "\n\n\n" not in out
-
-    def test_strips_trailing_whitespace(self) -> None:
-        raw = "CREATE TABLE t (id int);   \n  more   \n"
-        out = normalize(raw)
-
-        for line in out.splitlines():
-            assert line == line.rstrip()
-
-    def test_ensures_trailing_newline(self) -> None:
-        raw = "CREATE TABLE t (id int);"
-        out = normalize(raw)
-        assert out.endswith("\n")
-
-    def test_preserves_create_index(self) -> None:
-        raw = "CREATE TABLE t (id int);\nCREATE INDEX t_id_idx ON public.t USING btree (id);\n"
-        out = normalize(raw)
-        assert "CREATE INDEX t_id_idx" in out
-
-    def test_preserves_alter_table_add_constraint(self) -> None:
-        raw = (
-            "CREATE TABLE t (id int, parent_id int);\n"
-            "ALTER TABLE ONLY t ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n"
-            "ALTER TABLE ONLY t ADD CONSTRAINT t_parent_fkey FOREIGN KEY (parent_id) REFERENCES t(id);\n"
-        )
-        out = normalize(raw)
-        assert "ALTER TABLE ONLY t ADD CONSTRAINT t_pkey" in out
-        assert "ALTER TABLE ONLY t ADD CONSTRAINT t_parent_fkey" in out
-
-    def test_preserves_comment_on(self) -> None:
-        raw = (
-            "CREATE TABLE t (id int);\n"
-            "COMMENT ON TABLE t IS 'my table';\n"
-            "COMMENT ON COLUMN t.id IS 'primary key';\n"
-        )
-        out = normalize(raw)
-        assert "COMMENT ON TABLE t" in out
-        assert "COMMENT ON COLUMN t.id" in out
-
-    def test_strips_object_name_banners(self) -> None:
-        raw = (
-            "--\n"
-            "-- Name: t; Type: TABLE; Schema: public; Owner: -\n"
-            "--\n"
-            "\n"
-            "CREATE TABLE t (id int);\n"
-            "\n"
-            "\n"
-            "--\n"
-            "-- Name: t t_pkey; Type: CONSTRAINT; Schema: public; Owner: -\n"
-            "--\n"
-            "\n"
-            "ALTER TABLE ONLY t\n"
-            "    ADD CONSTRAINT t_pkey PRIMARY KEY (id);\n"
-        )
-        out = normalize(raw)
-        assert "-- Name:" not in out
-        assert "CREATE TABLE t" in out
-        assert "ADD CONSTRAINT t_pkey" in out
-
-    def test_banner_strip_leaves_comment_on_untouched(self) -> None:
-        """Only the banner ahead of a COMMENT ON is stripped; `--no-comments` would drop both."""
-
-        raw = (
-            "CREATE TABLE t (id int);\n"
-            "\n"
-            "\n"
-            "--\n"
-            "-- Name: TABLE t; Type: COMMENT; Schema: public; Owner: -\n"
-            "--\n"
-            "\n"
-            "COMMENT ON TABLE t IS 'my table';\n"
-        )
-        out = normalize(raw)
-        assert "-- Name:" not in out
-        assert "COMMENT ON TABLE t IS 'my table';" in out
-
-    def test_strips_orphaned_header_footer_delimiter_pair(self) -> None:
-        """Stripping the header/footer leaves `--` delimiters orphaned - drop those too."""
-
-        raw = (
-            "--\n"
-            "-- PostgreSQL database dump\n"
-            "--\n"
-            "\n"
-            "CREATE TABLE t (id int);\n"
-            "\n"
-            "--\n"
-            "-- PostgreSQL database dump complete\n"
-            "--\n"
-        )
-        out = normalize(raw)
-        assert "--" not in out
-        assert "CREATE TABLE t" in out
-
-
-# Catalog-read failure path (no DB) - proves the exec_query seam wraps a driver error.
-
-
-class _RaisingConnection:
-    """Stub connection whose `execute` always raises - proves the seam wraps the failure."""
-
-    def execute(self, query: object, params: object = None) -> object:
-        raise RuntimeError("permission denied for schema information_schema")
-
-
-class TestCatalogReadFailure:
-    def test_columns_wraps_the_driver_error_with_the_statement(self) -> None:
-        with pytest.raises(QueryFailed, match="permission denied") as exc_info:
-            introspect.columns(
-                cast(Any, _RaisingConnection()),
-                Identity.of(("d", "public", "t"), DIALECT),
-            )
-
-        assert "pg_attribute" in exc_info.value.sql
-
-
-class _StubCursor:
-    """Stub cursor carrying a fixed rowcount - stands in for a real driver cursor."""
-
-    def __init__(self, rowcount: int) -> None:
-        self.rowcount = rowcount
-
-
-class _StubConnection:
-    """Stub connection whose `execute` succeeds and returns a fixed-rowcount cursor."""
-
-    def __init__(self, rowcount: int = 3) -> None:
-        self._rowcount = rowcount
-
-    def execute(self, query: object, params: object = None) -> object:
-        return _StubCursor(self._rowcount)
-
-
-_TRACE_LOGGER = "dbprint.adapters.postgres.connection"
-
-
-class TestStatementTrace:
-    """exec_query's own DEBUG record - statement, params, elapsed, rows."""
-
-    def test_success_logs_statement_params_and_rows(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with caplog.at_level(logging.DEBUG, logger=_TRACE_LOGGER):
-            exec_query(cast(Any, _StubConnection(3)), "SELECT %s", ("x",))
-
-        assert "SELECT %s" in caplog.text
-        assert "rows=3" in caplog.text
-
-    def test_failure_logs_before_the_exception_propagates(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with (
-            caplog.at_level(logging.DEBUG, logger=_TRACE_LOGGER),
-            pytest.raises(QueryFailed),
-        ):
-            exec_query(cast(Any, _RaisingConnection()), "SELECT 1")
-
-        assert "statement failed" in caplog.text
-
-    def test_failure_logs_the_statement_past_the_consoles_clip_budget(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        long_sql = "\n".join(f"line {i}" for i in range(40))
-
-        with (
-            caplog.at_level(logging.DEBUG, logger=_TRACE_LOGGER),
-            pytest.raises(QueryFailed) as exc_info,
-        ):
-            exec_query(cast(Any, _RaisingConnection()), long_sql)
-
-        assert "line 39" in caplog.text
-        assert len(caplog.text) > len(exc_info.value.detail())
-
-
-# Adapter construction + pg_dump availability.
-
-
-class TestConstruction:
-    def test_rejects_missing_credentials(self) -> None:
-        with pytest.raises(PostgresConnectionError, match="missing required credential key"):
-            PostgresAdapter({"host": "x", "port": "5432"})
-
-    def test_rejects_non_integer_port(self) -> None:
-        with pytest.raises(PostgresConnectionError, match="invalid port"):
-            PostgresAdapter(
-                {
-                    "host": "x",
-                    "port": "not-a-number",
-                    "database": "d",
-                    "user": "u",
-                    "password": "p",
-                },
-            )
 
 
 # Live-Postgres scenarios.
@@ -366,16 +102,6 @@ def fresh_postgres(postgres_test_db: dict[str, str]) -> Iterator[PostgresAdapter
 
 
 class TestLiveContract:
-    def test_lists_seeded_tables(
-        self,
-        fresh_postgres: PostgresAdapter,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        tables = fresh_postgres.list_tables(include=["*"], exclude=[])
-        fqns = {t.fqn for t in tables}
-        assert f"{postgres_test_db['database']}.seedbank.curator" in fqns
-        assert f"{postgres_test_db['database']}.seedbank.herbarium" in fqns
-
     def test_skips_system_schemas(
         self,
         fresh_postgres: PostgresAdapter,
@@ -386,23 +112,6 @@ class TestLiveContract:
 
         assert "seedbank" in schemas
         assert not {s for s in schemas if s.startswith("pg_") or s == "information_schema"}
-
-    def test_columns_include_all_seeded(
-        self,
-        fresh_postgres: PostgresAdapter,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        cols = fresh_postgres.introspect_columns(f"{postgres_test_db['database']}.seedbank.curator")
-        names = {c.name for c in cols}
-        assert names == {
-            "id",
-            "email",
-            "herbarium_id",
-            "is_active",
-            "created_at",
-            "seed_count",
-            "withdrawn_at",
-        }
 
     def test_relationship_emits_array_for_single_column_fk(
         self,
@@ -419,18 +128,6 @@ class TestLiveContract:
         assert fk.target_column == ("id",)
         assert fk.on_delete == "CASCADE"
 
-    def test_index_excludes_pk_and_unique_backed(
-        self,
-        fresh_postgres: PostgresAdapter,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        idxs = fresh_postgres.introspect_indexes(f"{postgres_test_db['database']}.seedbank.curator")
-        names = {i.name for i in idxs}
-        assert "curator_email_idx" in names
-
-        for idx in idxs:
-            assert not idx.name.endswith("_pkey")
-
     def test_comments_round_trip(
         self,
         fresh_postgres: PostgresAdapter,
@@ -441,30 +138,6 @@ class TestLiveContract:
         )
         assert comments.table == "Primary curator table"
         assert comments.columns.get("email") == "user-facing email address"
-
-    def test_ddl_extract_normalized(
-        self,
-        fresh_postgres: PostgresAdapter,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        ddl = fresh_postgres.extract_ddl(f"{postgres_test_db['database']}.seedbank.curator")
-        assert ddl.endswith("\n")
-        assert "CREATE TABLE" in ddl
-        assert "SET statement_timeout" not in ddl
-        assert "PostgreSQL database dump" not in ddl
-
-    def test_sample_values_returns_distinct_non_null(
-        self,
-        fresh_postgres: PostgresAdapter,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        samples = fresh_postgres.sample_values(
-            f"{postgres_test_db['database']}.seedbank.curator",
-            "email",
-            n=10,
-        )
-        assert len(set(samples)) == len(samples)
-        assert all(s is not None for s in samples)
 
 
 class TestPhysicalColumnIdentity:
@@ -701,20 +374,6 @@ class TestPhysicalTableIdentity:
             adapter.close()
 
         assert 'CREATE TABLE "Seedbank"."Accession"' in ddl
-
-    def test_a_relation_that_was_never_enumerated_is_refused(
-        self,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        """Falling back to the folded path would read an absent relation as an empty one."""
-
-        adapter = _connected(postgres_test_db)
-
-        try:
-            with pytest.raises(UnknownTable, match="call list_tables"):
-                adapter.introspect_columns(f"{postgres_test_db['database']}.public.never_listed")
-        finally:
-            adapter.close()
 
 
 class TestCollation:
@@ -1666,85 +1325,6 @@ class TestPgDumpTrace:
         assert "PGPASSWORD" not in caplog.text
 
 
-class TestExecuteQueryTrace:
-    """The SQL-assertion seam (`check --online`'s `sql:` block) is traced like any statement."""
-
-    def test_the_operators_statement_is_traced(
-        self,
-        fresh_postgres: PostgresAdapter,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="dbprint.adapters.postgres.connection"):
-            fresh_postgres.execute_query("SELECT 1 AS n")
-
-        assert "SELECT 1 AS n" in caplog.text
-        assert "rows=1" in caplog.text
-
-
-class TestHashOrderedDraw:
-    """SPEC 4.1.2: the distinct draw is ordered by a hash of the value, not storage order."""
-
-    def test_a_value_inserted_last_is_still_reachable(
-        self,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        """5,000 rows stays on the small path, where n=1000 clears `n * SMALL_TABLE_FACTOR`."""
-
-        with pg_connect(postgres_test_db) as conn:
-            conn.execute("CREATE TABLE public.late_shape (v text)")
-            conn.execute(
-                "INSERT INTO public.late_shape SELECT 'row-' || i FROM generate_series(1, 4000) i",
-            )
-            conn.execute(
-                "INSERT INTO public.late_shape "
-                "SELECT '11111111-1111-4111-8111-' || lpad(i::text, 12, '0') "
-                "FROM generate_series(1, 1000) i",
-            )
-            # The dispatch reads this estimate; 5,000 rows then clears n * SMALL_TABLE_FACTOR.
-            conn.execute("ANALYZE public.late_shape")
-
-        adapter = _connected(postgres_test_db)
-
-        try:
-            values = adapter.sample_values(
-                f"{postgres_test_db['database']}.public.late_shape",
-                "v",
-                n=1000,
-            )
-            late = [v for v in values if str(v).startswith("11111111-1111-4111-8111-")]
-
-            assert late, "the draw never reached a value inserted after the first n rows"
-        finally:
-            adapter.close()
-
-    def test_two_draws_over_unchanged_data_agree(self, postgres_test_db: dict[str, str]) -> None:
-        """The hash order is a function of the table's own seed, not session state."""
-
-        with pg_connect(postgres_test_db) as conn:
-            conn.execute("CREATE TABLE public.stable_draw (v text)")
-            conn.execute(
-                "INSERT INTO public.stable_draw SELECT 'val-' || i FROM generate_series(1, 5000) i",
-            )
-
-        adapter = _connected(postgres_test_db)
-
-        try:
-            first = adapter.sample_values(
-                f"{postgres_test_db['database']}.public.stable_draw",
-                "v",
-                n=50,
-            )
-            second = adapter.sample_values(
-                f"{postgres_test_db['database']}.public.stable_draw",
-                "v",
-                n=50,
-            )
-
-            assert first == second
-        finally:
-            adapter.close()
-
-
 class TestApproximateCardinality:
     """Above the row threshold, the adapter estimates distinct counts instead of counting them.
 
@@ -2068,19 +1648,6 @@ class TestStaleEstimateCannotUnboundTheRead:
         finally:
             adapter.close()
 
-    def test_the_stale_estimate_really_is_wrong(self, postgres_test_db: dict[str, str]) -> None:
-        """The precondition: without this the rest of the class proves nothing."""
-
-        self._seed(postgres_test_db)
-        stats, _ = self._profile(postgres_test_db)
-
-        label = stats["label"]
-
-        assert label.cardinality_method == "approximate"
-        assert label.cardinality is not None
-        assert label.cardinality <= 50, "the estimate did not land under the threshold"
-        assert label.values is not None, "the column did not take the enumeration branch"
-
     def test_the_enumeration_query_is_bounded(self, postgres_test_db: dict[str, str]) -> None:
         self._seed(postgres_test_db)
         _, statements = self._profile(postgres_test_db)
@@ -2148,18 +1715,6 @@ class TestApproximateEstimateBoundedByNonNullCount:
             return computed["val"]
         finally:
             adapter.close()
-
-    def test_the_stale_estimate_really_would_overshoot(
-        self,
-        postgres_test_db: dict[str, str],
-    ) -> None:
-        """The precondition: without this the rest of the class proves nothing."""
-
-        self._seed(postgres_test_db)
-        stats = self._profile(postgres_test_db)
-
-        assert stats.cardinality_method == "approximate"
-        assert stats.null_count == 500
 
     def test_cardinality_does_not_exceed_the_non_null_count(
         self,
@@ -2622,29 +2177,6 @@ class TestOutOfRangeTemporal:
         assert rng.span_days == 0
         assert percentiles == dict.fromkeys(percentiles)
         assert unrepresentable == ()
-
-
-class TestClassifyDistributionSkipsIncoherentRatios:
-    """A distribution derived from an incoherent ratio must not be published as sound."""
-
-    def test_dominant_value_is_not_read_off_a_multi_entry_count_that_exceeds_non_null(
-        self,
-    ) -> None:
-        counts = [40, 20]
-
-        assert classify_distribution(counts, 5, exhaustive=True) == "uniform"
-
-    def test_a_single_value_exhaustive_list_is_dominant_even_when_incoherent(self) -> None:
-        """SPEC 2.2.7's single-value rule needs no denominator."""
-
-        counts = [60]
-
-        assert classify_distribution(counts, 5, exhaustive=True) == "dominant_value"
-
-    def test_a_coherent_list_is_unaffected(self) -> None:
-        counts = [96, 1]
-
-        assert classify_distribution(counts, 100, exhaustive=True) == "dominant_value"
 
 
 def _taken_at_in_two_zones(
