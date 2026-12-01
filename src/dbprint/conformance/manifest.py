@@ -21,6 +21,7 @@ from dbprint.spec.artifacts import (
 from dbprint.spec.fqn import directory_segments
 from dbprint.spec.fqn import split as split_fqn
 from dbprint.spec.profile import DISABLEABLE, effective_profile, switched_off
+from dbprint.spec.scope import scanned_nothing
 from .issue import Issue
 from .progress import TableSink
 from .yaml_utils import load_yaml
@@ -166,14 +167,13 @@ def check(
                     if key == "statistics":
                         manifest_count = tbl_entry.get("columns")
                         stats_columns = data.get("columns")
-                        # A scoped read that matched no rows carries an empty columns map by
-                        # design (SPEC 2.6.4), while the manifest counts real DDL columns.
-                        scoped_empty = not stats_columns and isinstance(data.get("scope"), dict)
+                        # The manifest counts DDL columns; a scan that read no row lists none (SPEC 2.2.7).
+                        scan_empty = scanned_nothing(data)
 
                         if (
                             isinstance(manifest_count, int)
                             and isinstance(stats_columns, dict)
-                            and not scoped_empty
+                            and not scan_empty
                         ):
                             actual_count = len(stats_columns)
 

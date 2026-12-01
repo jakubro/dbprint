@@ -154,6 +154,23 @@ def render_domain(expr: str, sql_type: str) -> str:
             assert_never(shape)
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` as SPEC 2.2.4 writes a listed temporal value, exactly as `range` writes it.
+
+    The driver reads a `TIME` whole, and `TIME WITH TIME ZONE` keeps its stored offset.
+    """
+
+    shape = temporal_shape(sql_type)
+
+    if shape is None or (shape == "time" and not stores_below_microsecond(sql_type)):
+        return expr
+
+    if shape == "time_tz":
+        return _stored_offset_clock(expr)
+
+    return render_domain(expr, sql_type)
+
+
 def render_binary(expr: str) -> str:
     """A binary value as SPEC 2.2.4 spells it: lowercase hex, no prefix."""
 
@@ -174,6 +191,33 @@ def render_canonical(expr: str, sql_type: str, kind: SketchKind) -> str:
 
 def _clock(time_expr: str) -> str:
     return _stripped(f"STRFTIME(DATE '1970-01-01' + {time_expr}, '{_CLOCK_PICTURE}')")
+
+
+def _stored_offset_clock(expr: str) -> str:
+    # `STRFTIME` would roll `24:00:00` into the next day, so the clock is built from its microseconds.
+    micros = f"EPOCH_US(CAST({expr} AS TIME))"
+    offset = f"ABS(DATE_PART('timezone', {expr}))"
+    clock = (
+        f"{_two_digits(f'{micros} // 3600000000')} || ':' "
+        f"|| {_two_digits(f'{micros} // 60000000 % 60')} || ':' "
+        f"|| {_two_digits(f'{micros} // 1000000 % 60')} "
+        f"|| '.' || LPAD(CAST({micros} % 1000000 AS VARCHAR), 6, '0')"
+    )
+    seconds = f"{_two_digits(f'{offset} % 60')}"
+    zone = (
+        f"CASE WHEN DATE_PART('timezone', {expr}) < 0 THEN '-' ELSE '+' END "
+        f"|| {_two_digits(f'{offset} // 3600')} || ':' || {_two_digits(f'{offset} % 3600 // 60')} "
+        f"|| CASE WHEN {offset} % 60 = 0 THEN '' ELSE ':' || {seconds} END"
+    )
+
+    return (
+        f"{_stripped(f'({clock})')} "
+        f"|| CASE WHEN DATE_PART('timezone', {expr}) = 0 THEN 'Z' ELSE ({zone}) END"
+    )
+
+
+def _two_digits(number: str) -> str:
+    return f"LPAD(CAST({number} AS VARCHAR), 2, '0')"
 
 
 def _nanosecond(rendered: str) -> str:

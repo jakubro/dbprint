@@ -4,8 +4,7 @@
   "type": "module",
   "scripts": {
     "prebuild": "node scripts/copy-schemas.mjs",
-    "build": "node scripts/build.mjs",
-    "postbuild": "node scripts/check-links.mjs",
+    "build": "astro build",
     "dev": "astro dev",
     "preview": "astro preview"
   },
@@ -15,7 +14,11 @@
     "astro": "7.4.2",
     "astro-mermaid": "2.2.0",
     "mermaid": "12.2.0",
-    "starlight-theme-rapide": "0.6.0",
-    "unist-util-visit": "5.2.0"
+    "starlight-theme-rapide": "0.6.0"
+  },
+  "devDependencies": {
+    "knip": "6.43.0",
+    "typescript": "7.0.2",
+    "@biomejs/biome": "2.6.3"
   }
 }

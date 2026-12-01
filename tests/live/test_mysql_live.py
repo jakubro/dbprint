@@ -18,13 +18,16 @@ from tests.live import _harness as harness
 # reason names produces a run rather than a KeyError inside the first test.
 _REQUIRED_ENV = ("MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER")
 
-pytestmark = pytest.mark.skipif(
-    not all(os.environ.get(name) for name in _REQUIRED_ENV),
-    reason=(
-        f"set {', '.join(_REQUIRED_ENV)} to run the live MySQL e2e "
-        "(MYSQL_PORT defaults to 3306, MYSQL_PASSWORD to empty)"
+pytestmark = [
+    pytest.mark.skipif(
+        not all(os.environ.get(name) for name in _REQUIRED_ENV),
+        reason=(
+            f"set {', '.join(_REQUIRED_ENV)} to run the live MySQL e2e "
+            "(MYSQL_PORT defaults to 3306, MYSQL_PASSWORD to empty)"
+        ),
     ),
-)
+    pytest.mark.enable_socket,
+]
 
 CONN_NAME = "mysql_live"
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "mysql"

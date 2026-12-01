@@ -31,6 +31,7 @@ from .rendering import (
     render_binary,
     render_domain,
     render_operand,
+    render_temporal,
     render_text,
     sum_expression,
     temporal_shape,
@@ -373,7 +374,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"JSONB_TYPEOF({_document(operand)})",
     null_name="null",
     general="jsonb",
-    object_name="object",
     array_name="array",
     key_sql_type="text",
     names=frozenset({"json", "jsonb", "object", "array"}),
@@ -836,7 +836,7 @@ def _fetch_value_list(
 ) -> ValueList:
     """Ordered value list, its coverage, and whether it enumerates the column.
 
-    A tz-bearing timestamp renders through `range`'s UTC-pinning path, never the session zone.
+    A temporal value renders as `range` writes it, never as the driver builds it.
     """
 
     cn = _operand(col)
@@ -844,8 +844,8 @@ def _fetch_value_list(
 
     if is_binary_type(col.classified_type):
         select_expr = render_binary(cn)
-    elif temporal_shape(col.classified_type) == "timestamp_tz":
-        select_expr = render_domain(cn, col.classified_type)
+    elif temporal_shape(col.classified_type) is not None:
+        select_expr = render_temporal(cn, col.classified_type)
     elif is_string_like(col.classified_type, _is_unsupported):
         select_expr = render_text(cn, col.classified_type)
 
@@ -966,12 +966,6 @@ def _fetch_numeric_block(
     )
 
 
-# UTC bounds a calendar value is clamped to before date arithmetic; inside this window,
-# subtracting an infinite timestamp cannot raise `DatetimeFieldOverflow` server-side.
-_EPOCH_FLOOR = "0001-01-01T00:00:00Z"
-_EPOCH_CEIL = "9999-12-31T23:59:59.999999Z"
-
-
 def _fetch_temporal_block(
     conn: psycopg.Connection,
     source: str,
@@ -1010,26 +1004,39 @@ def _fetch_clock_temporal_block(
 ]:
     """TIME / TIME WITH TIME ZONE fetch path - neither carries a year, an `infinity` sentinel or
     a date to truncate to (SPEC 2.2.4), so span is 0 and `quantized_count` always absent.
+
+    Each value renders in SQL, since psycopg refuses `24:00:00`.
     """
 
     cn = render_operand(source_column(col, DIALECT), col.classified_type)
     percentile_keys = config.percentiles
     # percentile_disc takes any sortable type; percentile_cont only double precision/interval.
-    pct_select = [
-        f"PERCENTILE_DISC({p / 100.0}::DOUBLE PRECISION) WITHIN GROUP (ORDER BY {cn}) AS p_{p:02d}"
-        for p in percentile_keys
+    agg_select = [
+        f"MIN({cn}) AS mn",
+        f"MAX({cn}) AS mx",
+        *(
+            f"PERCENTILE_DISC({p / 100.0}::DOUBLE PRECISION) WITHIN GROUP (ORDER BY {cn}) AS p_{p:02d}"
+            for p in percentile_keys
+        ),
+    ]
+    outer_select = [
+        f"{render_temporal(name, col.classified_type)} AS {name}_text"
+        for name in ("mn", "mx", *(f"p_{p:02d}" for p in percentile_keys))
     ]
     row = exec_query(
         conn,
         f"""
         SELECT
-          MIN({cn}) AS mn,
-          MAX({cn}) AS mx,
-          {listed(pct_select, 10)}
+          {listed(outer_select, 10)}
         FROM
-          {indented(source, 10)}
-        WHERE
-          {cn} IS NOT NULL
+          (
+            SELECT
+              {listed(agg_select, 14)}
+            FROM
+              {indented(source, 14)}
+            WHERE
+              {cn} IS NOT NULL
+          ) agg
         """,
     ).fetchone()
 
@@ -1050,7 +1057,7 @@ def _fetch_clock_temporal_block(
     distribution, frequencies, values = _approximate_distribution_via_top_n(
         conn,
         source,
-        cn,
+        render_temporal(cn, col.classified_type),
         cn,
         non_null,
         config,
@@ -1084,13 +1091,6 @@ def _fetch_calendar_temporal_block(
     cn = render_operand(source_column(col, DIALECT), col.classified_type)
     percentile_keys = config.percentiles
     date_only = temporal_shape(col.classified_type) == "date"
-    cast_type = (
-        "TIMESTAMPTZ"
-        if temporal_shape(col.classified_type) == "timestamp_tz"
-        else "DATE"
-        if date_only
-        else "TIMESTAMP"
-    )
     # A DATE value is always its own day-truncation (SPEC 2.2.3): the count would be a truism,
     # so `quantized_count` is omitted - judged, as the validator does, on the published type.
     day_aligned = has_day_resolution(col.sql_type)
@@ -1112,22 +1112,24 @@ def _fetch_calendar_temporal_block(
         (f"p{p:02d}", render_domain(f"p_{p:02d}", col.classified_type)) for p in percentile_keys
     ]
 
-    lo, hi = f"'{_EPOCH_FLOOR}'::{cast_type}", f"'{_EPOCH_CEIL}'::{cast_type}"
-    clamped_mn = f"LEAST(GREATEST(mn, {lo}), {hi})"
-    clamped_mx = f"LEAST(GREATEST(mx, {lo}), {hi})"
-    # Each operand differences in its own type: a naive one cast to TIMESTAMPTZ would pass
-    # through the session zone and gain or lose a daylight-saving hour.
+    # `date - date` raises for an infinite date and an interval between the type's extremes
+    # overflows, so the count differences dates, one less where the later time of day is earlier.
+    umn, umx = _utc_reading("mn", col.classified_type), _utc_reading("mx", col.classified_type)
     elapsed = (
-        f"{clamped_mx} - {clamped_mn}"
+        "mx - mn"
         if date_only
-        else f"EXTRACT(DAY FROM ({clamped_mx} - {clamped_mn}))"
+        else f"""
+          ({umx}::DATE - {umn}::DATE)
+          - CASE
+            WHEN {umx}::TIME < {umn}::TIME THEN 1
+            ELSE 0
+          END
+        """
     )
-    # GREATEST/LEAST ignore a NULL argument rather than propagating it, so an empty column
-    # would otherwise clamp to a real bound and report a span for data that does not exist.
     span_days = f"""
         CASE
-          WHEN mn IS NULL THEN NULL
-          ELSE {elapsed}
+          WHEN ISFINITE(mn) AND ISFINITE(mx) THEN {elapsed}
+          ELSE NULL
         END
         """
 
@@ -1171,7 +1173,7 @@ def _fetch_calendar_temporal_block(
     quantized_count = int(row[2 + n_pct + 1]) if day_aligned else None
 
     # Floored in SQL per SPEC 2.2.4; this only narrows the type.
-    span_days_val = int(span_raw) if span_raw is not None else 0
+    span_days_val = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),

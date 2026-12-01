@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 import pytest
 
@@ -10,6 +11,7 @@ from dbprint.spec.normalization import fold
 from dbprint.spec.redaction import (
     apply_redaction_rule,
     coarsen_day_count,
+    governed_literals,
     is_digest,
     redact_value,
 )
@@ -18,10 +20,6 @@ from dbprint.spec.redaction import (
 @pytest.mark.parametrize(("days", "expected"), [(0, 0), (89, 0), (90, 90), (179, 90), (180, 180)])
 def test_a_day_count_floors_to_ninety(days: int, expected: int) -> None:
     assert coarsen_day_count(days) == expected
-
-
-def test_a_digest_is_stable_across_releases() -> None:
-    assert redact_value("alice", "hash", "pepper") == "62d0a49769945fd4"
 
 
 def test_a_digest_depends_on_the_salt_and_the_value() -> None:
@@ -34,14 +32,6 @@ def test_a_digest_depends_on_the_salt_and_the_value() -> None:
     assert len(digests) == 3
 
 
-def test_an_exact_number_is_digested_as_the_artifact_spells_it() -> None:
-    assert redact_value(Decimal("1.50"), "hash", "pepper") == redact_value(
-        Decimal("1.5"),
-        "hash",
-        "pepper",
-    )
-
-
 @pytest.mark.parametrize("salt", [None, "", "   "])
 def test_a_digest_without_a_salt_is_refused(salt: str | None) -> None:
     with pytest.raises(
@@ -49,10 +39,6 @@ def test_a_digest_without_a_salt_is_refused(salt: str | None) -> None:
         match=r"^hash redaction requires a redaction_salt carrying a value$",
     ):
         redact_value("alice", "hash", salt)
-
-
-def test_a_mask_substitutes_the_placeholder() -> None:
-    assert redact_value("alice", "mask", None) == "[redacted]"
 
 
 @pytest.mark.parametrize("value", ["alice", 7, Decimal("1.50"), True, "", "[redacted]"])
@@ -83,9 +69,64 @@ def test_withholding_tolerates_a_field_already_absent() -> None:
     assert column == {"redacted": "mask"}
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [("  Ab C ", "ab c"), ("\tAb\t", "\tab\t"), ("XY ", "xy")],
-)
-def test_fold_trims_spaces_only_then_lowercases(text: str, expected: str) -> None:
-    assert fold(text) == expected
+_EQUALS = [
+    pytest.param(lambda: fold("  Ab C "), "ab c", id="test_fold_trims_spaces_only_then_lowercases"),
+    pytest.param(
+        lambda: fold("\tAb\t"),
+        "\tab\t",
+        id="test_fold_trims_spaces_only_then_lowercases",
+    ),
+    pytest.param(lambda: fold("XY "), "xy", id="test_fold_trims_spaces_only_then_lowercases"),
+    pytest.param(
+        lambda: governed_literals(
+            {
+                "values": [{"value": "a", "count": 2}, {"value": 7, "count": 1}],
+                "range": {"min": "a", "max": "z"},
+                "percentiles": {"p50": "m", "p99": "y"},
+                "cardinality": 3,
+            },
+        ),
+        {"values": ["a", 7], "range": ["a", "z"], "percentiles": ["m", "y"]},
+        id="test_governed_literals_lists_every_published_literal_per_field",
+    ),
+    pytest.param(
+        lambda: governed_literals({"values": [{"count": 2}], "redacted": "drop"}),
+        {"values": [], "range": [], "percentiles": []},
+        id="test_governed_literals_reads_nothing_from_a_dropped_or_malformed_block",
+    ),
+    pytest.param(
+        lambda: governed_literals({"values": "x", "range": ["a"], "percentiles": 3}),
+        {"values": [], "range": [], "percentiles": []},
+        id="test_governed_literals_reads_nothing_from_a_dropped_or_malformed_block",
+    ),
+    pytest.param(
+        lambda: governed_literals({"values": ["x", None, {"count": 1}], "range": {}}),
+        {"values": [], "range": [], "percentiles": []},
+        id="test_governed_literals_reads_nothing_from_a_dropped_or_malformed_block",
+    ),
+    pytest.param(
+        lambda: governed_literals({}),
+        {"values": [], "range": [], "percentiles": []},
+        id="test_governed_literals_reads_nothing_from_a_dropped_or_malformed_block",
+    ),
+    pytest.param(
+        lambda: redact_value("alice", "hash", "pepper"),
+        "62d0a49769945fd4",
+        id="test_a_digest_is_stable_across_releases",
+    ),
+    pytest.param(
+        lambda: redact_value(Decimal("1.50"), "hash", "pepper"),
+        redact_value(Decimal("1.5"), "hash", "pepper"),
+        id="test_an_exact_number_is_digested_as_the_artifact_spells_it",
+    ),
+    pytest.param(
+        lambda: redact_value("alice", "mask", None),
+        "[redacted]",
+        id="test_a_mask_substitutes_the_placeholder",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

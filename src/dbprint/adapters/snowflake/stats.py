@@ -36,6 +36,7 @@ from .rendering import (
     mean_expression,
     render_binary,
     render_domain,
+    render_temporal,
     render_text,
     sum_expression,
     temporal_shape,
@@ -304,7 +305,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"TYPEOF({operand}::VARIANT)",
     null_name="NULL_VALUE",
     general="VARIANT",
-    object_name="OBJECT",
     array_name="ARRAY",
     key_sql_type="VARCHAR",
     names=frozenset({"variant", "object"}),
@@ -654,17 +654,17 @@ def _fetch_value_list(
 ) -> ValueList:
     """Ordered value list, its coverage, and whether it enumerates the column.
 
-    A tz-bearing timestamp renders through `range`'s UTC-pinning path, never the session zone.
+    A temporal value renders as `range` writes it.
     """
 
     cn = identity.source_column(col.name)
-    # A timestamp or time groups on its SPEC 2.2.4 rendering, which reads the fraction per value.
+    # A temporal value groups on its SPEC 2.2.4 rendering, which reads the fraction per value.
     select_expr = cn
 
     if is_binary_type(col.classified_type):
         select_expr = render_binary(cn)
-    elif temporal_shape(col.classified_type) in ("timestamp", "timestamp_tz", "time"):
-        select_expr = render_domain(cn, col.classified_type)
+    elif temporal_shape(col.classified_type) is not None:
+        select_expr = render_temporal(cn, col.classified_type)
     elif is_string_like(col.classified_type, _is_unsupported):
         select_expr = render_text(cn, col.classified_type)
 
@@ -1025,7 +1025,7 @@ def _fetch_calendar_temporal_block(
     quantized_count = int(row[3 + n_pct]) if day_aligned else None
 
     # Floored in SQL per SPEC 2.2.4; this only narrows the type.
-    span_days = int(span_raw) if span_raw is not None else 0
+    span_days = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),

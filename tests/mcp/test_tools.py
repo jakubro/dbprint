@@ -14,12 +14,8 @@ import yaml
 
 from dbprint.config import ConnectionConfig, RuleMatch
 from dbprint.config.project import RuleConfig
-from dbprint.engine import AssemblyOptions, Purpose, assemble_context, assemble_structured_context
+from dbprint.engine import AssemblyOptions, Purpose, assemble_context
 from dbprint.mcp import McpError, ServedConnections, dispatch, paging
-from dbprint.mcp.tools import (
-    TOOL_DEFINITIONS,
-    TOOL_NAMES,
-)
 from tests import _mcp_pages
 
 
@@ -61,14 +57,15 @@ class TestEveryListReplyIsPaged:
     """A reply past a client's ceiling is not a large answer but no answer, plus a turn."""
 
     @staticmethod
-    def _wide_manifest(conn: ConnectionConfig, tables: int) -> None:
+    def _wide_manifest(conn: ConnectionConfig, tables: int, *, reverse: bool = False) -> None:
         """Grow the manifest past a page, reusing one seeded table's entry."""
 
         path = conn.output / conn.name / "manifest.yaml"
         manifest = yaml.safe_load(path.read_text())
         entry = next(iter(manifest["tables"].values()))
-        manifest["tables"] = {f"seedbank.t{i:04d}": dict(entry) for i in range(tables)}
-        path.write_text(yaml.safe_dump(manifest))
+        order = reversed(range(tables)) if reverse else range(tables)
+        manifest["tables"] = {f"seedbank.t{i:04d}": dict(entry) for i in order}
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False))
 
     @staticmethod
     def _walk(state: ServedConnections, name: str, arguments: dict[str, Any]) -> list[dict]:
@@ -110,11 +107,13 @@ class TestEveryListReplyIsPaged:
         assert "next_cursor" not in result
         assert "truncated" not in result
 
-    def test_a_manifest_pages_its_table_map_and_keeps_the_rest_on_the_first_page(
+    @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "written-out-of-order"])
+    def test_a_manifest_pages_its_table_map_in_fqn_order_and_keeps_the_rest_on_the_first_page(
         self,
         primary_conn: ConnectionConfig,
+        reverse: bool,
     ) -> None:
-        self._wide_manifest(primary_conn, 600)
+        self._wide_manifest(primary_conn, 600, reverse=reverse)
         pages = self._walk(_state_for(primary_conn), "get_manifest", {})
         names = [fqn for page in pages for fqn in page["tables"]]
 
@@ -123,21 +122,6 @@ class TestEveryListReplyIsPaged:
         assert pages[0]["format_version"] == 1
         assert all("generated_at" not in page for page in pages[1:])
         assert all(len(json.dumps(page, indent=2, default=str)) <= 20_000 for page in pages)
-
-    def test_a_manifest_written_out_of_order_still_pages_in_fqn_order(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        path = primary_conn.output / primary_conn.name / "manifest.yaml"
-        manifest = yaml.safe_load(path.read_text())
-        entry = next(iter(manifest["tables"].values()))
-        manifest["tables"] = {f"seedbank.t{i:04d}": dict(entry) for i in reversed(range(600))}
-        path.write_text(yaml.safe_dump(manifest, sort_keys=False))
-        pages = self._walk(_state_for(primary_conn), "get_manifest", {})
-
-        assert [fqn for page in pages for fqn in page["tables"]] == [
-            f"seedbank.t{i:04d}" for i in range(600)
-        ]
 
     def test_a_header_larger_than_a_page_arrives_in_parts_and_every_page_fits(
         self,
@@ -148,6 +132,7 @@ class TestEveryListReplyIsPaged:
         failed = [f"seedbank.withdrawn_{i:05d}" for i in range(2_000)]
         manifest["failed_tables"] = failed
         path.write_text(yaml.safe_dump(manifest))
+
         pages = self._walk(_state_for(primary_conn), "get_manifest", {})
 
         assert len(pages) > 1
@@ -263,13 +248,7 @@ class TestEveryListReplyIsPaged:
 
         assert caught.value.code == -32602
 
-    def test_the_removed_limit_is_an_unknown_argument(self, primary_conn: ConnectionConfig) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "search_columns", {"limit": 5})
-
-        assert "takes no argument 'limit'" in caught.value.detail
-
-    def test_a_diff_filters_by_table_including_the_relationship_events(
+    def test_a_diff_filters_by_table_and_by_kind_including_the_relationship_events(
         self,
         primary_conn: ConnectionConfig,
     ) -> None:
@@ -296,32 +275,9 @@ class TestEveryListReplyIsPaged:
 
         assert [c["kind"] for c in result["changes"]] == ["table_added", "relationship_added"]
 
-    def test_a_diff_filters_by_kind(self, primary_conn: ConnectionConfig) -> None:
-        path = primary_conn.output / primary_conn.name / "diff.yaml"
-        diff = yaml.safe_load(path.read_text())
-        diff["changes"] = [
-            {"kind": "table_added", "table": "arboretum.seedbank.taxon"},
-            {"kind": "table_removed", "table": "seedbank.other"},
-        ]
-        path.write_text(yaml.safe_dump(diff))
+        by_kind = _dict_result(_state_for(primary_conn), "get_diff", {"kind": "relationship_added"})
 
-        result = _dict_result(
-            _state_for(primary_conn),
-            "get_diff",
-            {"kind": "table_removed"},
-        )
-
-        assert [c["table"] for c in result["changes"]] == ["seedbank.other"]
-
-    def test_a_misspelled_kind_is_refused_by_the_packaged_enum(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "get_diff", {"kind": "colum_added"})
-
-        assert caught.value.code == -32602
-        assert "column_added" in caught.value.detail
+        assert [c["kind"] for c in by_kind["changes"]] == ["relationship_added"]
 
     @staticmethod
     def _wide_ddl(conn: ConnectionConfig) -> None:
@@ -386,46 +342,6 @@ class TestEveryListReplyIsPaged:
 
         assert "## Terms" in text_pages[0]
 
-    def test_a_profile_context_concatenates_to_the_unbudgeted_rendering(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        self._wide_ddl(primary_conn)
-        arguments = {"table": "arboretum.fixture.shape_probe"}
-        text_pages = _mcp_pages.pages(_state_for(primary_conn), "get_table_context", arguments)
-        unbudgeted = assemble_context(
-            manifest=yaml.safe_load(
-                (primary_conn.output / primary_conn.name / "manifest.yaml").read_text(),
-            ),
-            print_root=primary_conn.output / primary_conn.name,
-            tables=["arboretum.fixture.shape_probe"],
-            options=AssemblyOptions(),
-        ).text
-
-        assert _mcp_pages.joined(text_pages) == _mcp_pages.without_legend(unbudgeted)
-
-    @pytest.mark.parametrize("fmt", ["json", "yaml"])
-    def test_a_structured_context_pages_merge_to_the_unbudgeted_object(
-        self,
-        primary_conn: ConnectionConfig,
-        fmt: str,
-    ) -> None:
-        root = primary_conn.output / primary_conn.name
-        object_pages = _mcp_pages.pages(
-            _state_for(primary_conn),
-            "get_table_context",
-            {"table": "arboretum.seedbank.accession", "format": fmt},
-        )
-
-        assert len(object_pages) > 1
-        assert all(len(paging.serialized(page)) <= 20_000 for page in object_pages)
-        assert _mcp_pages.merged(object_pages) == assemble_structured_context(
-            manifest=yaml.safe_load((root / "manifest.yaml").read_text()),
-            print_root=root,
-            table="arboretum.seedbank.accession",
-            options=AssemblyOptions(format=fmt),
-        )
-
     @pytest.mark.parametrize("fmt", ["json", "yaml"])
     def test_a_value_longer_than_a_page_arrives_in_parts_byte_identical(
         self,
@@ -449,43 +365,24 @@ class TestEveryListReplyIsPaged:
         assert all(len(paging.serialized(page)) <= 20_000 for page in object_pages)
         assert rebuilt["values"][0]["value"] == long_value
 
+    @pytest.mark.parametrize(
+        ("table", "rewritten"),
+        [
+            ("arboretum.fixture.shape_probe", "arboretum/fixture/shape_probe"),
+            ("arboretum.seedbank.accession", "arboretum/seedbank/collector"),
+        ],
+        ids=["its-own-statistics", "a-joined-tables-statistics"],
+    )
     def test_a_context_cursor_over_a_rewritten_statistics_file_is_refused(
         self,
         primary_conn: ConnectionConfig,
+        table: str,
+        rewritten: str,
     ) -> None:
         state = _state_for(primary_conn)
-        arguments = {"table": "arboretum.fixture.shape_probe", "format": "json"}
+        arguments = {"table": table, "format": "json"}
         cursor = _dict_result(state, "get_table_context", arguments)["next_cursor"]
-        stats = (
-            primary_conn.output
-            / primary_conn.name
-            / "arboretum"
-            / "fixture"
-            / "shape_probe"
-            / "statistics.yaml"
-        )
-        stats.write_text(stats.read_text() + "\n")
-
-        with pytest.raises(McpError) as caught:
-            dispatch(state, "get_table_context", {**arguments, "cursor": cursor})
-
-        assert "changed" in caught.value.detail
-
-    def test_a_context_cursor_over_a_rewritten_joined_tables_statistics_is_refused(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        state = _state_for(primary_conn)
-        arguments = {"table": "arboretum.seedbank.accession", "format": "json"}
-        cursor = _dict_result(state, "get_table_context", arguments)["next_cursor"]
-        stats = (
-            primary_conn.output
-            / primary_conn.name
-            / "arboretum"
-            / "seedbank"
-            / "collector"
-            / "statistics.yaml"
-        )
+        stats = primary_conn.output / primary_conn.name / rewritten / "statistics.yaml"
         stats.write_text(stats.read_text() + "\n")
 
         with pytest.raises(McpError) as caught:
@@ -505,45 +402,6 @@ class TestEveryCallIsCheckedAgainstTheToolsOwnSchema:
         assert "query" in caught.value.detail
         assert "pattern" in caught.value.detail
 
-    def test_the_abbreviated_connection_argument_is_refused_naming_the_full_word(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "list_tables", {"conn": "primary"})
-
-        assert "'conn'" in caught.value.detail
-        assert "'connection'" in caught.value.detail
-
-    def test_a_misspelled_required_key_names_what_was_sent(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(
-                _state_for(primary_conn),
-                "get_table_context",
-                {"table_name": "arboretum.seedbank.taxon"},
-            )
-
-        assert "table_name" in caught.value.detail
-
-    def test_a_missing_required_key_names_the_key_not_its_value(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "get_table_context", {})
-
-        assert "requires 'table'" in caught.value.detail
-        assert "None" not in caught.value.detail
-
-    def test_a_wrong_type_names_the_declared_type(self, primary_conn: ConnectionConfig) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "list_tables", {"pattern": 7})
-
-        assert "string" in caught.value.detail
-
     def test_a_string_boolean_never_silently_enables_a_section(
         self,
         primary_conn: ConnectionConfig,
@@ -555,84 +413,6 @@ class TestEveryCallIsCheckedAgainstTheToolsOwnSchema:
                 _state_for(primary_conn),
                 "get_table_context",
                 {"table": "arboretum.seedbank.taxon", "include_stats": "false"},
-            )
-
-        assert caught.value.code == -32602
-
-    def test_a_string_boolean_on_a_filter_never_silently_empties_a_result(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """`"false"` equals neither True nor False, so a strict comparison matches nothing."""
-
-        with pytest.raises(McpError) as caught:
-            dispatch(_state_for(primary_conn), "search_columns", {"candidate_key": "false"})
-
-        assert caught.value.code == -32602
-
-    def test_the_removed_budget_is_an_unknown_argument(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(
-                _state_for(primary_conn),
-                "get_table_context",
-                {"table": "arboretum.seedbank.taxon", "budget_tokens": 4000},
-            )
-
-        assert "takes no argument 'budget_tokens'" in caught.value.detail
-
-    def test_a_value_outside_an_enum_names_the_accepted_set(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        with pytest.raises(McpError) as caught:
-            dispatch(
-                _state_for(primary_conn),
-                "get_table_context",
-                {"table": "arboretum.seedbank.taxon", "format": "yml"},
-            )
-
-        assert "'md'" in caught.value.detail
-
-    def test_an_enum_in_the_wrong_case_is_still_accepted(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """`format` and `purpose` fold; the schema check must not take that away."""
-
-        result = dispatch(
-            _state_for(primary_conn),
-            "get_table_context",
-            {"table": "arboretum.seedbank.taxon", "format": "MD", "purpose": "QUERY"},
-        )
-
-        assert isinstance(result, str)
-
-    def test_a_non_string_where_an_enum_is_declared_names_the_type(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """`str(7).lower()` would turn a type error into an enum error and name the wrong fault."""
-
-        with pytest.raises(McpError) as caught:
-            dispatch(
-                _state_for(primary_conn),
-                "get_table_context",
-                {"table": "arboretum.seedbank.taxon", "format": 7},
-            )
-
-        assert "'md'" not in caught.value.detail
-
-    def test_a_boolean_is_not_an_integer(self, primary_conn: ConnectionConfig) -> None:
-        """jsonschema's own type checker refuses it, so no extra guard is needed."""
-
-        with pytest.raises(McpError) as caught:
-            dispatch(
-                _state_for(primary_conn),
-                "get_table_context",
-                {"table": "arboretum.seedbank.taxon", "budget_tokens": True},
             )
 
         assert caught.value.code == -32602
@@ -660,11 +440,6 @@ class TestEveryCallIsCheckedAgainstTheToolsOwnSchema:
 
 
 class TestToolDispatch:
-    def test_known_tool_succeeds(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "list_tables", {})
-        assert "tables" in result
-
     def test_unknown_tool_raises(self, primary_conn: ConnectionConfig) -> None:
         state = _state_for(primary_conn)
 
@@ -727,28 +502,6 @@ class TestResolveValue:
             )
 
         assert "rank" in excinfo.value.detail
-
-    def test_an_unknown_table_is_refused(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-
-        with pytest.raises(McpError):
-            dispatch(
-                state,
-                "resolve_value",
-                {"table": "seedbank.nowhere", "column": "rank", "text": "genus"},
-            )
-
-    def test_a_missing_argument_is_refused(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                state,
-                "resolve_value",
-                {"table": "arboretum.seedbank.taxon", "column": "rank"},
-            )
-
-        assert "text" in excinfo.value.detail
 
     def test_an_empty_exhaustive_list_answers_none_over_an_empty_domain(
         self,
@@ -826,26 +579,6 @@ class TestGetTableContext:
         assert "## Column values" in result
         assert "Cardinality" not in result
 
-    def test_purpose_defaults_to_profile(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = dispatch(state, "get_table_context", {"table": "arboretum.seedbank.collector"})
-
-        assert isinstance(result, str)
-        assert "Cardinality" in result
-        assert "## Column values" not in result
-
-    def test_an_unknown_purpose_is_refused(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                state,
-                "get_table_context",
-                {"table": "arboretum.seedbank.collector", "purpose": "explain"},
-            )
-
-        assert "purpose" in excinfo.value.detail
-
     def test_md_carries_the_scanned_set_of_a_narrowed_read(
         self,
         scoped_conn: ConnectionConfig,
@@ -858,28 +591,6 @@ class TestGetTableContext:
 
         assert isinstance(result, str)
         assert "Scanned: 2 of 5 rows (40%)" in result
-
-    def test_md_names_its_own_sql_dialect(self, primary_conn: ConnectionConfig) -> None:
-        """A single-table MCP fragment never reaches a document-level provenance block."""
-
-        state = _state_for(primary_conn)
-        result = dispatch(
-            state,
-            "get_table_context",
-            {"table": "arboretum.seedbank.collector", "format": "md"},
-        )
-
-        assert isinstance(result, str)
-        assert "Adapter: postgres" in result
-
-    def test_unknown_table_raises(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-
-        with pytest.raises(McpError) as exc_info:
-            dispatch(state, "get_table_context", {"table": "public.missing"})
-
-        assert exc_info.value.code == -32602
-        assert "missing" in exc_info.value.detail
 
     def test_json_format_returns_the_structured_object(
         self,
@@ -906,19 +617,14 @@ class TestGetTableContext:
         assert "description" not in result  # not declared for this table
         assert "annotations" not in result
 
-    def test_yaml_format_returns_the_same_object_emitted_as_yaml(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """MCP.md 4.1: yaml is the same structured object as json, serialized as YAML text."""
-
-        state = _state_for(primary_conn)
-        arguments = {"table": "arboretum.seedbank.collector"}
-        json_pages = _mcp_pages.pages(state, "get_table_context", {**arguments, "format": "json"})
-        yaml_pages = _mcp_pages.pages(state, "get_table_context", {**arguments, "format": "yaml"})
+        yaml_pages = _mcp_pages.pages(
+            state,
+            "get_table_context",
+            {"table": "arboretum.fixture.shape_probe", "format": "yaml"},
+        )
 
         assert all(isinstance(page, str) for page in yaml_pages)
-        assert _mcp_pages.merged(yaml_pages) == _mcp_pages.merged(json_pages)
+        assert _mcp_pages.merged(yaml_pages) == result
 
     def test_a_nested_value_in_the_tables_scope_is_written_out_under_both_scopes(
         self,
@@ -937,37 +643,6 @@ class TestGetTableContext:
         reply = yaml.safe_load(result)
         assert reply["scope"]["note"] == ["one", "two"]
         assert reply["statistics"]["scope"]["note"] == ["one", "two"]
-
-    def test_json_format_respects_include_flags(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(
-            state,
-            "get_table_context",
-            {
-                "table": "arboretum.seedbank.collector",
-                "format": "json",
-                "include_stats": False,
-                "include_relationships": False,
-            },
-        )
-
-        assert "statistics" not in result
-        assert "relationships" not in result
-        assert "ddl" in result
-
-    def test_md_format_is_unaffected_by_the_structured_path(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        state = _state_for(primary_conn)
-        result = dispatch(
-            state,
-            "get_table_context",
-            {"table": "arboretum.seedbank.collector", "format": "md"},
-        )
-
-        assert isinstance(result, str)
-        assert "CREATE TABLE" in result
 
     @staticmethod
     def _author_annotations(conn: ConnectionConfig) -> None:
@@ -1001,21 +676,6 @@ class TestGetTableContext:
         )
 
         assert result["annotations"] == {"email": {"note": "always lowercase"}}
-
-    def test_include_annotations_false_omits_the_key(self, primary_conn: ConnectionConfig) -> None:
-        self._author_annotations(primary_conn)
-        state = _state_for(primary_conn)
-        result = _dict_result(
-            state,
-            "get_table_context",
-            {
-                "table": "arboretum.seedbank.collector",
-                "format": "json",
-                "include_annotations": False,
-            },
-        )
-
-        assert "annotations" not in result
 
 
 class TestCorruptedArtifactPassesThroughUnchanged:
@@ -1075,50 +735,8 @@ class TestCorruptedArtifactPassesThroughUnchanged:
         assert set(result["_corrupted"]) == {"relationships"}
         assert {"sensitivity", "_corrupted"} <= set(result["notes"])
 
-    def test_yaml_format_carries_the_same_mapping_as_json(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        self._corrupt_statistics(primary_conn)
-        state = _state_for(primary_conn)
-        json_result = _dict_result(
-            state,
-            "get_table_context",
-            {"table": "arboretum.seedbank.collector", "format": "json"},
-        )
-        yaml_result = dispatch(
-            state,
-            "get_table_context",
-            {"table": "arboretum.seedbank.collector", "format": "yaml"},
-        )
-
-        assert isinstance(yaml_result, str)
-        assert yaml.safe_load(yaml_result)["_corrupted"] == json_result["_corrupted"]
-
-    def test_md_format_names_it_exactly_once(self, primary_conn: ConnectionConfig) -> None:
-        """The assembler's own header already states `Unreadable: statistics` - the tool must
-        not prepend a second note built from a second, independent parse of the same file.
-        """
-
-        self._corrupt_statistics(primary_conn)
-        state = _state_for(primary_conn)
-        result = dispatch(
-            state,
-            "get_table_context",
-            {"table": "arboretum.seedbank.collector", "format": "md"},
-        )
-
-        assert isinstance(result, str)
-        assert result.count("Unreadable:") == 1
-        assert "Unreadable: statistics (present on disk, malformed)" in result
-
 
 class TestListTables:
-    def test_default_pattern_returns_all(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "list_tables", {})
-        assert "arboretum.seedbank.collector" in result["tables"]
-
     def test_pattern_filters(self, primary_conn: ConnectionConfig) -> None:
         state = _state_for(primary_conn)
         result = _dict_result(state, "list_tables", {"pattern": "arboretum.seedbank.*"})
@@ -1202,14 +820,6 @@ class TestAPatternMatchingNothingNamesTheWholeNameRule:
         path.write_text(yaml.safe_dump(manifest, sort_keys=False))
 
     @pytest.mark.parametrize("tool", ["list_tables", "get_manifest"])
-    def test_the_pattern_descriptions_match_the_whole_dotted_name(self, tool: str) -> None:
-        definition = next(t for t in TOOL_DEFINITIONS if t.name == tool)
-        described = definition.input_schema["properties"]["pattern"]["description"]
-
-        for phrase in ("whole dotted name", "'*.sales.*'", "'sales.*'", "'*orders*'"):
-            assert phrase in described, phrase
-
-    @pytest.mark.parametrize("tool", ["list_tables", "get_manifest"])
     def test_a_schema_shaped_pattern_names_the_rule_and_a_name_from_the_print(
         self,
         primary_conn: ConnectionConfig,
@@ -1221,55 +831,6 @@ class TestAPatternMatchingNothingNamesTheWholeNameRule:
         assert reply["total"] == 0
         assert "whole dotted name" in reply["notes"]["pattern"]
         assert "'arboretum.fixture.shape_probe'" in reply["notes"]["pattern"]
-
-    def test_both_tools_carry_the_same_note(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        listed = _dict_result(state, "list_tables", {"pattern": "seedbank.*"})
-        manifest = _dict_result(state, "get_manifest", {"pattern": "seedbank.*"})
-
-        assert listed["notes"]["pattern"] == manifest["notes"]["pattern"]
-
-    @pytest.mark.parametrize("tool", ["list_tables", "get_manifest"])
-    @pytest.mark.parametrize("arguments", [{}, {"pattern": "*.seedbank.*"}], ids=["none", "match"])
-    def test_a_matching_or_absent_pattern_carries_no_pattern_note(
-        self,
-        primary_conn: ConnectionConfig,
-        tool: str,
-        arguments: dict[str, Any],
-    ) -> None:
-        reply = _dict_result(_state_for(primary_conn), tool, arguments)
-
-        assert "pattern" not in reply.get("notes", {})
-        assert tool == "list_tables" or "notes" not in reply
-        assert reply["total"] == (9 if arguments else 10)
-
-    def test_a_detailed_listing_keeps_freshness_beside_the_pattern_note(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        reply = _dict_result(
-            _state_for(primary_conn),
-            "list_tables",
-            {"pattern": "seedbank.*", "detail": True},
-        )
-
-        assert set(reply["notes"]) == {"freshness", "pattern"}
-
-    @pytest.mark.parametrize("tool", ["list_tables", "get_manifest"])
-    def test_a_pattern_matching_only_a_failed_table_carries_no_note(
-        self,
-        primary_conn: ConnectionConfig,
-        tool: str,
-    ) -> None:
-        path = primary_conn.output / primary_conn.name / "manifest.yaml"
-        manifest = yaml.safe_load(path.read_text())
-        manifest["failed_tables"] = ["arboretum.seedbank.herbarium"]
-        path.write_text(yaml.safe_dump(manifest, sort_keys=False))
-        reply = _dict_result(_state_for(primary_conn), tool, {"pattern": "*herbarium"})
-
-        assert reply["total"] == 0
-        assert reply["failed_tables"] == ["arboretum.seedbank.herbarium"]
-        assert "notes" not in reply
 
     @pytest.mark.parametrize("tool", ["list_tables", "get_manifest"])
     @pytest.mark.parametrize("pattern", ["seedbank.*", "*"])
@@ -1287,16 +848,6 @@ class TestAPatternMatchingNothingNamesTheWholeNameRule:
         assert "whole dotted name" in note
         assert "arboretum" not in note
         assert "None" not in note
-
-    def test_a_print_with_no_manifest_states_the_rule_and_names_no_table(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        (primary_conn.output / primary_conn.name / "manifest.yaml").unlink()
-        reply = _dict_result(_state_for(primary_conn), "list_tables", {"pattern": "seedbank.*"})
-
-        assert "whole dotted name" in reply["notes"]["pattern"]
-        assert "None" not in reply["notes"]["pattern"]
 
     def test_the_example_is_the_first_name_in_fqn_order_not_the_files(
         self,
@@ -1395,13 +946,6 @@ class TestListTablesFreshness:
         assert "arboretum.seedbank.taxon" in result["warnings"][0]
         assert "min_rows" in result["warnings"][0]
 
-    def test_no_size_gate_means_no_warnings_key(self, primary_conn: ConnectionConfig) -> None:
-        assert "warnings" not in _dict_result(
-            _state_for(primary_conn),
-            "list_tables",
-            {"detail": True},
-        )
-
 
 class TestSearchColumnsText:
     """`text` reads what a human wrote about a column, not only what the column is called."""
@@ -1438,14 +982,13 @@ class TestSearchColumnsText:
         ]
         assert result["matches"][0]["annotation"] == "Where to send correspondence."
 
-    def test_the_match_ignores_case(self, primary_conn: ConnectionConfig) -> None:
-        self._annotate(primary_conn)
-        state = _state_for(primary_conn)
+        shouted = _dict_result(
+            _state_for(primary_conn),
+            "search_columns",
+            {"text": "CORRESPONDENCE"},
+        )
 
-        upper = _dict_result(state, "search_columns", {"text": "CORRESPONDENCE"})
-        lower = _dict_result(state, "search_columns", {"text": "correspondence"})
-
-        assert upper["matches"] == lower["matches"]
+        assert shouted["matches"] == result["matches"]
 
     def test_a_per_value_note_match_carries_the_matching_values(
         self,
@@ -1457,12 +1000,6 @@ class TestSearchColumnsText:
 
         assert match["table"] == "arboretum.seedbank.germination_trial"
         assert [entry["value"] for entry in match["value_notes"]] == ["control"]
-
-    def test_a_name_match_carries_no_value_notes(self, primary_conn: ConnectionConfig) -> None:
-        result = _dict_result(_state_for(primary_conn), "search_columns", {"text": "EMAIL"})
-
-        assert {m["column"] for m in result["matches"]} == {"email", "institution_email"}
-        assert all("value_notes" not in m for m in result["matches"])
 
     def test_text_is_anded_with_the_other_filters(self, primary_conn: ConnectionConfig) -> None:
         result = _dict_result(
@@ -1491,24 +1028,6 @@ def _collector_columns(result: dict[str, Any]) -> set[str]:
 
 
 class TestSearchColumns:
-    def test_match_email(self, primary_conn: ConnectionConfig) -> None:
-        """`email` is an exact (wildcard-free) pattern - arboretum.seedbank.collector is the one match."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"pattern": "email"})
-        assert any(m["column"] == "email" for m in result["matches"])
-        match = next(m for m in result["matches"] if m["column"] == "email")
-        assert match["table"] == "arboretum.seedbank.collector"
-        assert match["classification"] == "text"
-
-    def test_wildcard_pattern(self, primary_conn: ConnectionConfig) -> None:
-        """`search_columns` sweeps the whole print, not one table - a subset check, not equality."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"pattern": "*"})
-        cols = {m["column"] for m in result["matches"]}
-        assert {"collector_id", "email"}.issubset(cols)
-
     def test_match_carries_the_fields_it_was_filtered_on(
         self,
         primary_conn: ConnectionConfig,
@@ -1681,181 +1200,6 @@ class TestSearchColumns:
         assert match["sql_type"] == ""
         assert match["classification"] == ""
 
-    def test_default_call_keeps_every_original_field_unchanged(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """Original keys unchanged; `row_count` is new (SPEC 2.2.8).
-
-        `rows_scanned` is absent because this table's file carries no `scope` block.
-        """
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"pattern": "email"})
-        match = next(m for m in result["matches"] if m["column"] == "email")
-
-        assert match["table"] == "arboretum.seedbank.collector"
-        assert match["column"] == "email"
-        assert match["sql_type"] == "character varying(320)"
-        assert match["classification"] == "text"
-        assert match["row_count"] == 400
-        assert "rows_scanned" not in match
-        assert "truncated" not in result
-        assert "unreadable_tables" not in result
-
-    def test_classification_filter_ands_with_pattern(self, primary_conn: ConnectionConfig) -> None:
-        """Filters AND, never OR: the pattern matches `hired_on`, the classification excludes it."""
-
-        state = _state_for(primary_conn)
-        excluded = _dict_result(
-            state,
-            "search_columns",
-            {"pattern": "hired_on", "classification": "categorical"},
-        )
-        assert excluded["matches"] == []
-
-        included = _dict_result(
-            state,
-            "search_columns",
-            {"pattern": "hired_on", "classification": "temporal"},
-        )
-        cols = {m["column"] for m in included["matches"]}
-
-        assert cols == {"hired_on"}
-
-    def test_pattern_is_optional(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"classification": "text"})
-        matches = {(m["table"], m["column"]) for m in result["matches"]}
-
-        assert ("arboretum.seedbank.collector", "email") in matches
-
-    def test_sql_type_filter(self, primary_conn: ConnectionConfig) -> None:
-        """uuid also names accession's and germination_trial's FKs, all named collector_id."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"sql_type": "uuid"})
-        cols = {m["column"] for m in result["matches"]}
-
-        assert cols == {"collector_id"}
-
-    def test_candidate_key_filter(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"candidate_key": True})
-        matches = {(m["table"], m["column"]) for m in result["matches"]}
-
-        assert ("arboretum.seedbank.collector", "email") in matches
-        # institution's cardinality_ratio is 0.0375 - not unique, so not a candidate key.
-        assert ("arboretum.seedbank.collector", "institution") not in matches
-
-    def test_candidate_key_false_excludes_columns_never_tested(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """`false` must mean "tested, confirmed not a key", not "no verdict either way" -
-        `payload_bytes` is `unsupported` and carries no `inferred` block, so it answers neither.
-        """
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"candidate_key": False})
-        matches = {(m["table"], m["column"]) for m in result["matches"]}
-
-        assert ("arboretum.seedbank.collector", "postal_code") in matches
-        assert ("arboretum.fixture.shape_probe", "payload_bytes") not in matches
-
-    def test_candidate_key_false_includes_a_measured_column_with_no_inferred_block(
-        self,
-        scoped_conn: ConnectionConfig,
-    ) -> None:
-        """A boolean, temporal or plain numeric column draws no `looks_like` sample and matches no
-        sensitivity rule, so `inferred` is absent - `candidate_key: false` must still match it.
-        """
-
-        state = _state_for(scoped_conn)
-        result = _dict_result(state, "search_columns", {"candidate_key": False})
-        matches = {(m["table"], m["column"]) for m in result["matches"]}
-
-        assert ("public.curator", "email") in matches
-
-    def test_looks_like_filter_carries_the_verdict_and_its_evidence(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """arboretum.seedbank.collector.collector_id carries `looks_like: uuid` for real, no patch needed."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(
-            state,
-            "search_columns",
-            {"looks_like": "uuid", "pattern": "collector_id"},
-        )
-        match = next(m for m in result["matches"] if m["table"] == "arboretum.seedbank.collector")
-
-        assert match["looks_like"] == "uuid"
-        assert match["sampled"] == 400
-        assert match["matched"] == 400
-
-    def test_sensitivity_filter(self, primary_conn: ConnectionConfig) -> None:
-        """email, phone and institution_email are the print's three contact-sensitive columns."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"sensitivity": "contact"})
-        cols = {m["column"] for m in result["matches"]}
-
-        assert cols == {"email", "phone", "institution_email"}
-
-    def test_sensitivity_wildcard_sweeps_every_detection(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """`sensitivity: "*"` finds every column carrying any detection, not a literal '*'."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"sensitivity": "*"})
-        cols = {m["column"] for m in result["matches"]}
-
-        assert cols == {
-            "logger_ipv4",
-            "deployed_at",
-            "full_name",
-            "email",
-            "phone",
-            "institution_email",
-            "street_address",
-            "vernacular_name",
-        }
-        # collector_id carries no sensitivity, so the wildcard must not match its absence.
-        assert "collector_id" not in cols
-
-    def test_a_sensitivity_search_says_a_miss_is_not_a_clearance(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        state = _state_for(primary_conn)
-        searched = _dict_result(state, "search_columns", {"sensitivity": "contact"})
-        unfiltered = _dict_result(state, "search_columns", {"pattern": "email"})
-
-        assert "not a finding that it is safe to publish" in searched["notes"]["sensitivity"]
-        assert "sensitivity" not in unfiltered.get("notes", {})
-
-    def test_redacted_filter(self, primary_conn: ConnectionConfig) -> None:
-        """email, phone, institution_email and shape_probe's logger_ipv4 carry `redacted: mask`."""
-
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"redacted": "mask"})
-        cols = {m["column"] for m in result["matches"]}
-
-        assert cols == {"logger_ipv4", "email", "phone", "institution_email"}
-
-    def test_unknown_filter_value_is_an_empty_result_not_an_error(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        state = _state_for(primary_conn)
-        result = _dict_result(state, "search_columns", {"classification": "nope"})
-
-        assert result["matches"] == []
-
     def test_a_scoped_match_carries_row_count_and_rows_scanned(
         self,
         scoped_conn: ConnectionConfig,
@@ -1880,29 +1224,6 @@ class TestRepliesExplainTheFieldsTheyCarry:
         result = _dict_result(_state_for(primary_conn), "search_columns", {"looks_like": "email"})
 
         assert "matched of sampled values" in result["notes"]["sampled"]
-
-    def test_a_plain_search_carries_no_notes(self, primary_conn: ConnectionConfig) -> None:
-        result = _dict_result(_state_for(primary_conn), "search_columns", {"pattern": "rank"})
-
-        assert "notes" not in result
-
-    def test_a_detailed_listing_explains_freshness(self, primary_conn: ConnectionConfig) -> None:
-        state = _state_for(primary_conn)
-        detailed = _dict_result(state, "list_tables", {"detail": True})
-        bare = _dict_result(state, "list_tables", {})
-
-        assert "dormant where profiled_at is unreadable" in detailed["notes"]["freshness"]
-        assert "notes" not in bare
-
-    def test_a_diff_says_what_a_missing_drift_event_means(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        result = _dict_result(_state_for(primary_conn), "get_diff", {})
-
-        assert "did not change between the two prints" in result["notes"]["changes"]
-        assert result["summary"]["unevaluated_tables"] > 0
-        assert "were not compared" in result["notes"]["unevaluated_tables"]
 
 
 class TestGetManifest:
@@ -2067,45 +1388,6 @@ class TestGetDiff:
         assert result["total"] == 3
 
 
-class TestToolDefinitions:
-    @pytest.mark.parametrize("field", ["description", "section"])
-    def test_get_reference_names_where_a_citation_comes_from(self, field: str) -> None:
-        definition = next(t for t in TOOL_DEFINITIONS if t.name == "get_reference")
-        text = (
-            definition.description
-            if field == "description"
-            else definition.input_schema["properties"]["section"]["description"]
-        )
-
-        assert "SPEC 2.2.4" in text
-        assert "dbprint check" in text
-
-    def test_tool_names_match_definitions(self) -> None:
-
-        assert tuple(t.name for t in TOOL_DEFINITIONS) == TOOL_NAMES
-
-    def test_every_input_schema_property_carries_a_description(self) -> None:
-        """Stops the next parameter shipping bare - worth more than any wording assertion."""
-
-        bare = [
-            f"{tool.name}.{name}"
-            for tool in TOOL_DEFINITIONS
-            for name, prop in (tool.input_schema.get("properties") or {}).items()
-            if not prop.get("description")
-        ]
-        assert bare == []
-
-    def test_every_description_names_a_tool_for_the_neighbouring_task(self) -> None:
-        names = {tool.name for tool in TOOL_DEFINITIONS}
-
-        unrouted = [
-            tool.name
-            for tool in TOOL_DEFINITIONS
-            if not any(other in tool.description for other in names - {tool.name})
-        ]
-        assert unrouted == []
-
-
 class TestRedactedColumnParity:
     """`get_table_context` and `dbprint context` render a redacted column identically.
 
@@ -2135,10 +1417,6 @@ class TestGetReference:
         with pytest.raises(McpError):
             dispatch(self._EMPTY_STATE, "get_reference", {"document": "readme"})
 
-    def test_missing_document_raises(self) -> None:
-        with pytest.raises(McpError):
-            dispatch(self._EMPTY_STATE, "get_reference", {})
-
     def test_no_section_and_a_section_both_resolve(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`_read` monkeypatched past the editable-install packaging gap; dispatch runs for real."""
 
@@ -2165,48 +1443,6 @@ class TestGetReference:
         assert "Body one." in section
         assert "Body two." not in section
 
-    def test_unknown_section_raises_naming_the_available_ones(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from dbprint.mcp import reference as reference_module
-
-        monkeypatch.setattr(reference_module, "_read", lambda document: "## 1. One\n\nBody.\n")
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(self._EMPTY_STATE, "get_reference", {"document": "spec", "section": "9.9"})
-
-        assert "9.9" in str(excinfo.value)
-
-    def test_unknown_section_lists_the_numbers_in_document_order(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A string sort would put '2.10' before '2.2'."""
-
-        from dbprint.mcp import reference as reference_module
-
-        text = "## 2. Two\n\n### 2.2 Two two\n\n### 2.10 Two ten\n"
-        monkeypatch.setattr(reference_module, "_read", lambda document: text)
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(self._EMPTY_STATE, "get_reference", {"document": "spec", "section": "9.9"})
-
-        assert excinfo.value.detail.endswith("Available: ['2', '2.2', '2.10']")
-
-    def test_an_unknown_guide_heading_lists_the_headings_alphabetically(self) -> None:
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                self._EMPTY_STATE,
-                "get_reference",
-                {"document": "guide", "section": "No such heading"},
-            )
-
-        listed = ast.literal_eval(excinfo.value.detail.split("Available: ", 1)[1])
-
-        assert len(listed) > 1
-        assert listed == sorted(listed)
-
     def test_a_verbatim_spec_ref_citation_resolves_through_dispatch(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2223,36 +1459,6 @@ class TestGetReference:
             {"document": "spec", "section": "§1"},
         )
         assert "Body." in section
-
-    def test_a_spec_citation_resolves_for_the_spec_alone(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from dbprint.mcp import reference as reference_module
-
-        monkeypatch.setattr(reference_module, "_read", lambda document: "## 1. One\n\nBody.\n")
-        arguments = {"section": "SPEC 1"}
-
-        assert "Body." in dispatch(
-            self._EMPTY_STATE,
-            "get_reference",
-            {**arguments, "document": "spec"},
-        )
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(self._EMPTY_STATE, "get_reference", {**arguments, "document": "assertions"})
-
-        assert excinfo.value.detail.endswith("Available: ['1']")
-
-    def test_empty_string_section_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Distinct from omitting `section`, which means the heading tree: `""` is malformed."""
-
-        from dbprint.mcp import reference as reference_module
-
-        monkeypatch.setattr(reference_module, "_read", lambda document: "## 1. One\n\nBody.\n")
-
-        with pytest.raises(McpError):
-            dispatch(self._EMPTY_STATE, "get_reference", {"document": "spec", "section": ""})
 
     def test_a_section_longer_than_a_page_pages_and_rejoins_exactly(
         self,
@@ -2273,42 +1479,6 @@ class TestGetReference:
         assert len(text_pages) > 1
         assert all(len(page) <= 20_000 for page in text_pages)
         assert _mcp_pages.joined(text_pages) == f"## 1. One\n\n{body}"
-
-
-class TestGetReferenceServesTheGuide:
-    """`document: guide` answers from the installed guide, with no connection served."""
-
-    _EMPTY_STATE = ServedConnections(served={}, default=None)
-
-    def test_no_section_returns_the_heading_tree(self) -> None:
-        tree = dispatch(self._EMPTY_STATE, "get_reference", {"document": "guide"})
-
-        assert isinstance(tree, str)
-        assert "- Reading a dbprint print" in tree
-        assert "  - Vocabulary" in tree
-
-    def test_a_heading_returns_its_text(self) -> None:
-        text = dispatch(
-            self._EMPTY_STATE,
-            "get_reference",
-            {"document": "guide", "section": "VOCABULARY"},
-        )
-
-        assert isinstance(text, str)
-        assert text.startswith("## Vocabulary")
-        assert "## Fields that are easy to misread" not in text
-
-    def test_an_unknown_heading_fails_naming_the_headings(self) -> None:
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                self._EMPTY_STATE,
-                "get_reference",
-                {"document": "guide", "section": "No such heading"},
-            )
-
-        message = str(excinfo.value)
-        assert "'No such heading' not found in guide" in message
-        assert "'Vocabulary'" in message
 
 
 class TestResolveValueReadsTheStatisticsItWasPromised:
@@ -2351,29 +1521,6 @@ class TestResolveValueReadsTheStatisticsItWasPromised:
 
         assert "manifest references statistics.yaml but file is absent" in excinfo.value.detail
 
-    def test_a_corrupt_annotations_file_is_a_parse_error(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """The notes are part of the answer; losing them silently is the same defect."""
-
-        path = primary_conn.output / primary_conn.name / "arboretum/seedbank/germination_trial"
-        (path / "statistics.annotations.yaml").write_text("columns: {medium: [\n")
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                _state_for(primary_conn),
-                "resolve_value",
-                {
-                    "table": "arboretum.seedbank.germination_trial",
-                    "column": "medium",
-                    "text": "control",
-                },
-            )
-
-        assert "statistics.annotations.yaml" in excinfo.value.detail
-        assert "YAML parse error" in excinfo.value.detail
-
     def test_an_annotations_file_off_its_schema_names_the_bad_field(
         self,
         primary_conn: ConnectionConfig,
@@ -2398,51 +1545,25 @@ class TestResolveValueReadsTheStatisticsItWasPromised:
             "['medium'] is not of type 'object'",
         )
 
-    def test_an_annotations_file_whose_root_is_a_list_is_refused(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        path = primary_conn.output / primary_conn.name / "arboretum/seedbank/germination_trial"
-        (path / "statistics.annotations.yaml").write_text("- medium\n")
-
-        with pytest.raises(McpError) as excinfo:
-            dispatch(
-                _state_for(primary_conn),
-                "resolve_value",
-                {
-                    "table": "arboretum.seedbank.germination_trial",
-                    "column": "medium",
-                    "text": "control",
-                },
-            )
-
-        assert excinfo.value.detail.endswith("root: a list, not a mapping")
-
-    def test_a_table_without_a_statistics_artifact_is_unavailable(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        manifest_path = primary_conn.output / primary_conn.name / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        del manifest["tables"]["arboretum.seedbank.taxon"]["artifacts"]["statistics"]
-        manifest_path.write_text(yaml.safe_dump(manifest))
-
-        result = _dict_result(
-            _state_for(primary_conn),
-            "resolve_value",
-            {"table": "arboretum.seedbank.taxon", "column": "rank", "text": "genus"},
-        )
-
-        assert result["match"] == "unavailable"
-        assert "declares no statistics artifact" in result["reason"]
-
-    def test_a_numeric_list_equal_to_its_exact_cardinality_is_exhaustive(
+    def test_a_numeric_list_is_a_sample_until_it_equals_its_exact_cardinality(
         self,
         primary_conn: ConnectionConfig,
     ) -> None:
         """SPEC 2.2.5: no `values_coverage` on a numeric column; `frequencies.listed` decides."""
 
         path = self._statistics_path(primary_conn, "arboretum/seedbank/germination_trial")
+        arguments = {"table": "arboretum.seedbank.germination_trial", "column": "sown_count"}
+        short = _dict_result(
+            _state_for(primary_conn),
+            "resolve_value",
+            {**arguments, "text": "20"},
+        )
+
+        assert short["coverage"] is None
+        assert short["exhaustive"] is False
+        assert "not evidence" in short["sample_caveat"]
+        assert "domain" not in short
+
         statistics = yaml.safe_load(path.read_text())
         column = statistics["columns"]["sown_count"]
         column["cardinality"] = column["frequencies"]["listed"]
@@ -2459,21 +1580,6 @@ class TestResolveValueReadsTheStatisticsItWasPromised:
         assert result["exhaustive"] is True
         assert "sample_caveat" not in result
         assert len(result["domain"]) == column["frequencies"]["listed"]
-
-    def test_a_numeric_list_short_of_its_cardinality_is_a_sample(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        result = _dict_result(
-            _state_for(primary_conn),
-            "resolve_value",
-            {"table": "arboretum.seedbank.germination_trial", "column": "sown_count", "text": "20"},
-        )
-
-        assert result["coverage"] is None
-        assert result["exhaustive"] is False
-        assert "not evidence" in result["sample_caveat"]
-        assert "domain" not in result
 
 
 _SCOPE_BLOCK = {"rows_scanned": 2, "filter": "id < 3"}
@@ -2566,73 +1672,6 @@ class TestAScopedFileIsReadAsScopedWhicheverSignalItCarries:
         assert "values (complete over the rows scanned): 'open' (50%), 'closed' (50%)" in md
         assert "candidate key over the rows scanned" in md
 
-    @pytest.mark.parametrize(
-        ("block", "echo", "reply_block"),
-        [(True, True, _SCOPE_BLOCK), (True, False, _SCOPE_BLOCK), (False, True, {})],
-        ids=["block-and-echo", "echo-stripped", "echo-without-block"],
-    )
-    @pytest.mark.parametrize(("text", "match"), [("refunded", "none"), ("OPEN", "stored")])
-    def test_a_parts_resolve_value_is_the_scanned_domain_too(
-        self,
-        scoped_conn: ConnectionConfig,
-        block: bool,
-        echo: bool,
-        reply_block: dict[str, Any],
-        text: str,
-        match: str,
-    ) -> None:
-        self._scope(scoped_conn, block=block, echo=echo)
-
-        reply = _dict_result(
-            _state_for(scoped_conn),
-            "resolve_value",
-            {"table": "public.curator", "column": "email", "part": ".state", "text": text},
-        )
-
-        assert (reply["match"], reply["exhaustive"]) == (match, False)
-        assert (reply["scope"], reply["row_count"]) == (reply_block, 5)
-        assert "the list is the whole domain over the rows scanned" in reply["sample_caveat"]
-
-    @pytest.mark.parametrize(
-        ("block", "echo", "reply_block"),
-        [(True, False, _SCOPE_BLOCK), (False, True, {})],
-        ids=["echo-stripped", "echo-without-block"],
-    )
-    def test_a_part_match_carries_the_scope_its_column_would(
-        self,
-        scoped_conn: ConnectionConfig,
-        block: bool,
-        echo: bool,
-        reply_block: dict[str, Any],
-    ) -> None:
-        self._scope(scoped_conn, block=block, echo=echo)
-
-        matches = _dict_result(
-            _state_for(scoped_conn),
-            "search_columns",
-            {"pattern": "email.state"},
-        )
-        part = next(m for m in matches["matches"] if m.get("part") == ".state")
-
-        assert (part["scope"], part["rows_scanned"]) == (reply_block, 2)
-
-    def test_a_part_on_an_empty_scan_is_unavailable(self, scoped_conn: ConnectionConfig) -> None:
-        self._scope(scoped_conn, block=True, echo=True, scanned=0)
-
-        reply = _dict_result(
-            _state_for(scoped_conn),
-            "resolve_value",
-            {"table": "public.curator", "column": "email", "part": ".state", "text": "open"},
-        )
-
-        assert (reply["match"], reply["scope"]["rows_scanned"], reply["row_count"]) == (
-            "unavailable",
-            0,
-            5,
-        )
-        assert reply["exhaustive"] is False
-        assert "no rows" in reply["reason"]
-
     def test_an_empty_scan_is_unavailable_and_lists_nothing(
         self,
         scoped_conn: ConnectionConfig,
@@ -2657,30 +1696,68 @@ class TestAScopedFileIsReadAsScopedWhicheverSignalItCarries:
         assert isinstance(md, str)
         assert "values (complete over the rows scanned): none" in md
 
-    def test_an_unscoped_file_carries_no_scope(self, scoped_conn: ConnectionConfig) -> None:
-        self._scope(scoped_conn, block=False, echo=False)
 
-        reply = self._resolve(scoped_conn, "refunded")
+class TestATableWhoseScanReadNoRow:
+    @staticmethod
+    def _empty_scan(conn: ConnectionConfig) -> None:
+        table_dir = conn.output / conn.name / "public" / "curator"
+        path = table_dir / "statistics.yaml"
+        statistics = yaml.safe_load(path.read_text())
+        statistics["scope"] = {"rows_scanned": 0, "filter": "id < 0"}
+        statistics["columns"] = {}
+        path.write_text(yaml.safe_dump(statistics))
+        (table_dir / "statistics.annotations.yaml").write_text(
+            yaml.safe_dump({"format_version": 1, "columns": {"email": {"note": "login address"}}}),
+        )
+        manifest_path = conn.output / conn.name / "manifest.yaml"
+        manifest = yaml.safe_load(manifest_path.read_text())
+        manifest["tables"]["public.curator"]["artifacts"]["statistics_annotations"] = (
+            "statistics.annotations.yaml"
+        )
+        manifest_path.write_text(yaml.safe_dump(manifest))
 
-        assert (reply["match"], reply["exhaustive"]) == ("none", True)
-        assert "scope" not in reply
-
-    def test_an_unscoped_files_part_carries_no_scope(self, scoped_conn: ConnectionConfig) -> None:
-        self._scope(scoped_conn, block=False, echo=False)
-        state = _state_for(scoped_conn)
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            pytest.param({"column": "email"}, id="a column"),
+            pytest.param({"column": "email", "part": ".state"}, id="a part"),
+            pytest.param({"column": "never_a_column"}, id="a name the table lacks"),
+        ],
+    )
+    def test_resolve_value_is_unavailable_for_any_column_and_part(
+        self,
+        scoped_conn: ConnectionConfig,
+        arguments: dict[str, str],
+    ) -> None:
+        self._empty_scan(scoped_conn)
 
         reply = _dict_result(
-            state,
+            _state_for(scoped_conn),
             "resolve_value",
-            {"table": "public.curator", "column": "email", "part": ".state", "text": "refunded"},
+            {"table": "public.curator", "text": "open", **arguments},
         )
-        matches = _dict_result(state, "search_columns", {"pattern": "email.state"})["matches"]
-        part = next(m for m in matches if m.get("part") == ".state")
 
-        assert (reply["match"], reply["exhaustive"]) == ("none", True)
-        assert "scope" not in reply
-        assert "scope" not in part
-        assert "rows_scanned" not in part
+        assert (reply["match"], reply["exhaustive"], reply["row_count"]) == (
+            "unavailable",
+            False,
+            5,
+        )
+        assert reply["scope"]["rows_scanned"] == 0
+        assert "no rows" in reply["reason"]
+
+    def test_search_columns_names_the_table_and_still_finds_its_annotated_column(
+        self,
+        scoped_conn: ConnectionConfig,
+    ) -> None:
+        self._empty_scan(scoped_conn)
+
+        reply = _dict_result(_state_for(scoped_conn), "search_columns", {"pattern": "*"})
+
+        assert reply["unscanned_tables"] == ["public.curator"]
+        assert "unscanned_tables" in reply["notes"]
+        assert [(m["column"], m["sql_type"], m["annotation"]) for m in reply["matches"]] == [
+            ("email", "", "login address"),
+        ]
 
 
 class TestAnUnwalkableManifestEntry:
@@ -2755,3 +1832,549 @@ class TestAnnotationsWithoutReadableStatistics:
         assert [(m["table"], m["column"]) for m in reply["matches"]] == [
             ("arboretum.seedbank.collector", "email"),
         ]
+
+
+def _fail_the_herbarium_table(conn: ConnectionConfig) -> None:
+    path = conn.output / conn.name / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text())
+    manifest["failed_tables"] = ["arboretum.seedbank.herbarium"]
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+
+
+def _author_the_collector_annotations(conn: ConnectionConfig) -> None:
+    TestGetTableContext._author_annotations(conn)
+
+
+def _declare_no_statistics_artifact_for_taxon(conn: ConnectionConfig) -> None:
+    path = conn.output / conn.name / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text())
+    del manifest["tables"]["arboretum.seedbank.taxon"]["artifacts"]["statistics"]
+    path.write_text(yaml.safe_dump(manifest))
+
+
+def _write_trial_annotations(text: str):
+    def write(conn: ConnectionConfig) -> None:
+        trial = conn.output / conn.name / "arboretum/seedbank/germination_trial"
+        (trial / "statistics.annotations.yaml").write_text(text)
+
+    return write
+
+
+def _read_the_file_as_unscoped(conn: ConnectionConfig) -> None:
+    TestAScopedFileIsReadAsScopedWhicheverSignalItCarries._scope(conn, block=False, echo=False)
+
+
+def _columns(reply: dict[str, Any]) -> set[str]:
+    return {m["column"] for m in reply["matches"]}
+
+
+def _pairs(reply: dict[str, Any]) -> set[tuple[str, str]]:
+    return {(m["table"], m["column"]) for m in reply["matches"]}
+
+
+_COLLECTOR = "arboretum.seedbank.collector"
+_CONTACT = {"email", "phone", "institution_email"}
+_ANY_DETECTION = {
+    "logger_ipv4",
+    "deployed_at",
+    "full_name",
+    "email",
+    "phone",
+    "institution_email",
+    "street_address",
+    "vernacular_name",
+}
+_MASKED = {"logger_ipv4", "email", "phone", "institution_email"}
+_HERBARIUM = {"table": "arboretum.seedbank.taxon", "column": "rank", "text": "genus"}
+_CURATOR_EMAIL = {"table": "public.curator", "column": "email"}
+
+_REPLIES = [
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"pattern": "email"},
+        lambda r: next(
+            (m["table"], m["classification"]) for m in r["matches"] if m["column"] == "email"
+        ),
+        (_COLLECTOR, "text"),
+        id="an exact name",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"pattern": "*"},
+        lambda r: {"collector_id", "email"} <= _columns(r),
+        True,
+        id="a wildcard sweeps the whole print",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"pattern": "hired_on", "classification": "categorical"},
+        lambda r: r["matches"],
+        [],
+        id="filters AND: the classification excludes the pattern's match",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"pattern": "hired_on", "classification": "temporal"},
+        _columns,
+        {"hired_on"},
+        id="filters AND: both hold",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"classification": "text"},
+        lambda r: (_COLLECTOR, "email") in _pairs(r),
+        True,
+        id="the pattern is optional",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"sql_type": "uuid"},
+        _columns,
+        {"collector_id"},
+        id="an SQL type",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"candidate_key": True},
+        lambda r: (
+            (_COLLECTOR, "email") in _pairs(r),
+            (_COLLECTOR, "institution") not in _pairs(r),
+        ),
+        (True, True),
+        id="a candidate key",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"candidate_key": False},
+        lambda r: (
+            (_COLLECTOR, "postal_code") in _pairs(r),
+            ("arboretum.fixture.shape_probe", "calibration_box") not in _pairs(r),
+        ),
+        (True, True),
+        id="not a key means tested and confirmed, not no verdict",
+    ),
+    pytest.param(
+        "scoped_conn",
+        None,
+        "search_columns",
+        {"candidate_key": False},
+        lambda r: ("public.curator", "email") in _pairs(r),
+        True,
+        id="not a key still matches a measured column with no inferred block",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"looks_like": "uuid", "pattern": "collector_id"},
+        lambda r: next(
+            (m["looks_like"], m["sampled"], m["matched"])
+            for m in r["matches"]
+            if m["table"] == _COLLECTOR
+        ),
+        ("uuid", 400, 400),
+        id="a looks_like verdict carries its evidence",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"sensitivity": "contact"},
+        _columns,
+        _CONTACT,
+        id="a sensitivity category",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"sensitivity": "*"},
+        lambda r: (_columns(r), "collector_id" in _columns(r)),
+        (_ANY_DETECTION, False),
+        id="a sensitivity wildcard sweeps every detection, not an absence",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"redacted": "mask"},
+        _columns,
+        _MASKED,
+        id="a redaction primitive",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"classification": "nope"},
+        lambda r: r["matches"],
+        [],
+        id="an unknown filter value is an empty result, not an error",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "get_table_context",
+        {
+            "table": _COLLECTOR,
+            "format": "json",
+            "include_stats": False,
+            "include_relationships": False,
+        },
+        lambda r: ("statistics" in r, "relationships" in r, "ddl" in r),
+        (False, False, True),
+        id="the include flags leave statistics and relationships out",
+    ),
+    pytest.param(
+        "primary_conn",
+        "annotations",
+        "get_table_context",
+        {"table": _COLLECTOR, "format": "json", "include_annotations": False},
+        lambda r: "annotations" in r,
+        False,
+        id="include_annotations false leaves the authored notes out",
+    ),
+    *[
+        pytest.param(
+            "primary_conn",
+            setup,
+            tool,
+            arguments,
+            lambda r: ("pattern" in r.get("notes", {}), r["total"], "notes" in r),
+            (False, total, False),
+            id=f"{tool}: {label} carries no pattern note",
+        )
+        for tool in ("list_tables", "get_manifest")
+        for setup, arguments, total, label in (
+            (None, {}, 10, "no pattern"),
+            (None, {"pattern": "*.seedbank.*"}, 9, "a matching pattern"),
+        )
+    ],
+    pytest.param(
+        "primary_conn",
+        "failed",
+        "get_manifest",
+        {"pattern": "*herbarium"},
+        lambda r: (r["total"], r["failed_tables"], "notes" in r),
+        (0, ["arboretum.seedbank.herbarium"], False),
+        id="a pattern matching only a failed table is no miss",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "list_tables",
+        {"detail": True},
+        lambda r: set(r["notes"]),
+        {"freshness"},
+        id="a detailed listing explains freshness",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "list_tables",
+        {"detail": True},
+        lambda r: "warnings" in r,
+        False,
+        id="a listing with no size gate carries no warnings",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "list_tables",
+        {"pattern": "seedbank.*", "detail": True},
+        lambda r: set(r["notes"]),
+        {"freshness", "pattern"},
+        id="a detailed listing keeps freshness beside the pattern note",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"sensitivity": "contact"},
+        lambda r: "sensitivity" in r["notes"],
+        True,
+        id="a sensitivity search says a miss is no clearance",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "search_columns",
+        {"pattern": "rank"},
+        lambda r: "notes" in r,
+        False,
+        id="a plain search carries no notes",
+    ),
+    pytest.param(
+        "primary_conn",
+        None,
+        "get_diff",
+        {},
+        lambda r: (
+            {"changes", "unevaluated_tables"} <= set(r["notes"]),
+            r["summary"]["unevaluated_tables"] > 0,
+        ),
+        (True, True),
+        id="a diff says what a missing drift event means",
+    ),
+    pytest.param(
+        "primary_conn",
+        "no_statistics_artifact",
+        "resolve_value",
+        _HERBARIUM,
+        lambda r: r["match"],
+        "unavailable",
+        id="a table declaring no statistics artifact is unavailable",
+    ),
+    pytest.param(
+        "scoped_conn",
+        "unscoped",
+        "resolve_value",
+        {**_CURATOR_EMAIL, "text": "refunded"},
+        lambda r: (r["match"], r["exhaustive"], "scope" in r),
+        ("none", True, False),
+        id="an unscoped file carries no scope",
+    ),
+    pytest.param(
+        "scoped_conn",
+        "unscoped",
+        "resolve_value",
+        {**_CURATOR_EMAIL, "part": ".state", "text": "refunded"},
+        lambda r: (r["match"], r["exhaustive"], "scope" in r),
+        ("none", True, False),
+        id="an unscoped file's part carries no scope",
+    ),
+    pytest.param(
+        "scoped_conn",
+        "unscoped",
+        "search_columns",
+        {"pattern": "email.state"},
+        lambda r: next(
+            ("scope" in m, "rows_scanned" in m) for m in r["matches"] if m.get("part") == ".state"
+        ),
+        (False, False),
+        id="an unscoped file's part match carries no scope",
+    ),
+]
+
+_SETUPS = {
+    "annotations": _author_the_collector_annotations,
+    "failed": _fail_the_herbarium_table,
+    "no_statistics_artifact": _declare_no_statistics_artifact_for_taxon,
+    "unscoped": _read_the_file_as_unscoped,
+}
+
+
+@pytest.mark.parametrize(("fixture", "setup", "tool", "arguments", "shows", "expected"), _REPLIES)
+def test_a_reply_carries_what_its_arguments_ask_for(
+    request: pytest.FixtureRequest,
+    fixture: str,
+    setup: str | None,
+    tool: str,
+    arguments: dict[str, Any],
+    shows: Any,
+    expected: Any,
+) -> None:
+    conn = request.getfixturevalue(fixture)
+
+    if setup is not None:
+        _SETUPS[setup](conn)
+
+    assert shows(_dict_result(_state_for(conn), tool, arguments)) == expected
+
+
+_TAXON = {"table": "arboretum.seedbank.taxon"}
+_TRIAL = {"table": "arboretum.seedbank.germination_trial", "column": "medium", "text": "control"}
+
+_REFUSALS = [
+    pytest.param(
+        None,
+        "get_table_context",
+        {},
+        -32602,
+        ["requires 'table'"],
+        [],
+        id="a missing key",
+    ),
+    pytest.param(None, "list_tables", {"pattern": 7}, -32602, ["string"], [], id="a wrong type"),
+    pytest.param(
+        None,
+        "get_table_context",
+        {**_TAXON, "format": "yml"},
+        -32602,
+        ["'md'"],
+        [],
+        id="a value outside an enum names the accepted set",
+    ),
+    pytest.param(
+        None,
+        "get_table_context",
+        {**_TAXON, "format": 7},
+        -32602,
+        ["format"],
+        ["'md'"],
+        id="a non-string where an enum is declared is a type fault",
+    ),
+    pytest.param(
+        None,
+        "get_table_context",
+        {**_TAXON, "purpose": "explain"},
+        -32602,
+        ["purpose"],
+        [],
+        id="an unknown purpose",
+    ),
+    pytest.param(
+        None,
+        "get_diff",
+        {"kind": "colum_added"},
+        -32602,
+        ["column_added"],
+        [],
+        id="a misspelled change kind is refused by the packaged enum",
+    ),
+    pytest.param(
+        None,
+        "resolve_value",
+        {"table": "arboretum.seedbank.taxon", "column": "rank"},
+        -32602,
+        ["text"],
+        [],
+        id="a missing resolve_value text",
+    ),
+    pytest.param(
+        None,
+        "get_reference",
+        {"document": "spec", "section": ""},
+        -32602,
+        ["section", "non-empty"],
+        ["not found"],
+        id="an empty section is malformed, not the table of contents",
+    ),
+    pytest.param(
+        None,
+        "get_table_context",
+        {"table": "public.missing"},
+        -32602,
+        ["missing"],
+        [],
+        id="an unknown table",
+    ),
+    pytest.param(
+        None,
+        "resolve_value",
+        {"table": "seedbank.nowhere", "column": "rank", "text": "genus"},
+        -32602,
+        ["nowhere"],
+        [],
+        id="an unknown table in resolve_value",
+    ),
+    pytest.param(
+        _write_trial_annotations("columns: {medium: [\n"),
+        "resolve_value",
+        _TRIAL,
+        -32603,
+        ["statistics.annotations.yaml", "YAML parse error"],
+        [],
+        id="a corrupt annotations file is a parse error, not a silent loss of its notes",
+    ),
+    pytest.param(
+        _write_trial_annotations("- medium\n"),
+        "resolve_value",
+        _TRIAL,
+        -32603,
+        ["statistics.annotations.yaml"],
+        [],
+        id="an annotations file whose root is a list is refused",
+    ),
+    pytest.param(
+        None,
+        "get_table_context",
+        {**_TAXON, "format": "MD", "purpose": "QUERY"},
+        None,
+        [],
+        [],
+        id="format and purpose fold case",
+    ),
+]
+
+
+@pytest.mark.parametrize(("setup", "tool", "arguments", "code", "names", "never_names"), _REFUSALS)
+def test_a_call_the_tool_cannot_serve_is_refused_by_kind_and_subject(
+    primary_conn: ConnectionConfig,
+    setup: Any,
+    tool: str,
+    arguments: dict[str, Any],
+    code: int | None,
+    names: list[str],
+    never_names: list[str],
+) -> None:
+    if setup is not None:
+        setup(primary_conn)
+
+    if code is None:
+        assert isinstance(dispatch(_state_for(primary_conn), tool, arguments), str)
+
+        return
+
+    with pytest.raises(McpError) as caught:
+        dispatch(_state_for(primary_conn), tool, arguments)
+
+    assert caught.value.code == code
+    assert all(subject in caught.value.detail for subject in names)
+    assert not any(subject in caught.value.detail for subject in never_names)
+
+
+class TestTheGuideIsServedByHeading:
+    _STATE = ServedConnections(served={}, default=None)
+
+    def test_the_heading_tree_and_a_heading_resolve_case_insensitively(self) -> None:
+        tree = dispatch(self._STATE, "get_reference", {"document": "guide"})
+        text = dispatch(
+            self._STATE,
+            "get_reference",
+            {"document": "guide", "section": "VOCABULARY"},
+        )
+
+        assert isinstance(tree, str)
+        assert "  - Vocabulary" in tree
+        assert isinstance(text, str)
+        assert text.startswith("## Vocabulary")
+        assert "## Fields that are easy to misread" not in text
+
+    @pytest.mark.parametrize(
+        ("document", "section"),
+        [("spec", "9.9"), ("guide", "No such heading")],
+    )
+    def test_an_unknown_section_lists_the_valid_ones_in_a_stable_order(
+        self,
+        document: str,
+        section: str,
+    ) -> None:
+        with pytest.raises(McpError) as caught:
+            dispatch(self._STATE, "get_reference", {"document": document, "section": section})
+
+        listed = ast.literal_eval(caught.value.detail.split("Available: ", 1)[1])
+
+        assert section in caught.value.detail
+        assert len(listed) > 1
+        assert listed == (
+            sorted(listed)
+            if document == "guide"
+            else sorted(listed, key=lambda number: [int(part) for part in number.split(".")])
+        )

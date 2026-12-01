@@ -38,6 +38,7 @@ from dbprint.spec.edges import edge_detection
 from dbprint.spec.fqn import split as split_fqn
 from dbprint.spec.parts import display, enclosing_chain, is_canonical
 from dbprint.spec.profile import effective_profile
+from dbprint.spec.scope import scanned_nothing
 from dbprint.spec.statistics_matrix import forbids
 from . import diff as diff_module
 from .baseline import (
@@ -49,7 +50,7 @@ from .baseline import (
     unusable_manifest_message,
 )
 from .catalog_only import described_without_query
-from .freshness import age_days, is_stale, parse_profiled_at
+from .freshness import age_days, is_stale
 from .manifest_builder import (
     ManifestTableEntry,
     normalized_profile,
@@ -97,12 +98,11 @@ class CommittedColumn:
 class RecordedSettings:
     """What the committed print records about how a table was profiled.
 
-    `profile` is the effective one, None when the manifest predates it; a bare stamp is UTC.
+    `profile` is the effective one, None when the manifest predates it.
     """
 
     dbprint_version: str | None = None
     profiled_at: Any = None
-    profiled_instant: datetime | None = None
     max_age_days: int | None = None
     profile: Mapping[str, Any] | None = None
     max_rows_scanned: int | None = None
@@ -592,7 +592,6 @@ def _load_table(
     recorded = RecordedSettings(
         dbprint_version=dbprint_version,
         profiled_at=entry.get("profiled_at"),
-        profiled_instant=parse_profiled_at(entry.get("profiled_at")),
         max_age_days=entry.get("max_age_days"),
         profile=(
             effective_profile(connection_profile, entry.get("profile"))
@@ -838,6 +837,10 @@ def _hydrate_statistics(state: diff_module.TableState, data: Mapping[str, Any]) 
         state.merging = diff_module.merging_from_block(block_value(data, "merging"))
     depends_on = data.get("depends_on")
     state.depends_on = tuple(depends_on) if isinstance(depends_on, list) else None
+
+    # An empty `columns` here means nothing was read, not that the table has none (SPEC 2.6.10).
+    if scanned_nothing(data):
+        return
 
     cols = data.get("columns") or {}
 

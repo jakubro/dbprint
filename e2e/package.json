@@ -1,0 +1,12 @@
+{
+  "name": "dbprint-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser journeys and image goldens over the site dbprint docs builds.",
+  "devDependencies": {
+    "knip": "6.43.0",
+    "typescript": "7.0.2",
+    "@biomejs/biome": "2.6.3",
+    "@playwright/test": "1.64.1"
+  }
+}

@@ -36,6 +36,7 @@ from dbprint.spec.edges import edge_detection, edge_key, rejected_edges
 from dbprint.spec.parts import display, member, parent, parse
 from dbprint.spec.rejection import rejected_fields, without_rejected
 from dbprint.spec.scope import (
+    SCANNED_CLAUSE,
     ScanScope,
     coverage_statement,
     list_is_complete,
@@ -1147,7 +1148,14 @@ def _referencing_null_share(
     null_rows = population - occurrences + (key_nulls if isinstance(key_nulls, int) else 0)
     rate = compute_null_rate(null_rows, population)
 
-    return (spell_percent(rate) if null_rows else qualify("none", scope)), rate
+    if null_rows == 0:
+        share = qualify("none", scope)
+    elif null_rows >= population:
+        share = qualify(spell_percent(rate), scope)
+    else:
+        share = spell_percent(rate)
+
+    return share, rate
 
 
 def _single_column(entry: dict[str, Any]) -> str | None:
@@ -1175,7 +1183,7 @@ def _null_shares(a: TableArtifacts) -> dict[str, tuple[str, float]]:
 
 
 def _nulls_fact(share: str) -> Rendered:
-    keys = {"nulls", "over_the_rows_scanned"} if share.startswith("none ") else {"nulls"}
+    keys = {"nulls", "over_the_rows_scanned"} if share.endswith(SCANNED_CLAUSE) else {"nulls"}
 
     return Rendered(f"nulls: {share}", frozenset(keys))
 

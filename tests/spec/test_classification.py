@@ -4,6 +4,8 @@ prints, and an unnamed type still classifies by what the adapter measured (SPEC 
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -24,6 +26,7 @@ from dbprint.spec.classification import (
     is_recognised_type,
     is_string_like_type,
     is_temporal_type,
+    is_time_of_day_type,
     map_types,
     record_members,
 )
@@ -32,94 +35,10 @@ from dbprint.spec.classification import (
 _THRESHOLD = 50
 
 
-def test_datetime_mid_cardinality_is_temporal() -> None:
-    result = classify(
-        "datetime",
-        cardinality=60,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "temporal"
-
-
-def test_year_mid_cardinality_is_temporal() -> None:
-    result = classify(
-        "year",
-        cardinality=60,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "temporal"
-
-
-def test_datetime_full_cardinality_is_temporal() -> None:
-    """Uniqueness is not a classification (SPEC 4.2) - a unique datetime stays temporal."""
-
-    result = classify(
-        "datetime",
-        cardinality=1000,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "temporal"
-
-
-def test_datetime_low_cardinality_is_categorical() -> None:
-    result = classify(
-        "datetime",
-        cardinality=5,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "categorical"
-
-
-def test_postgres_timestamp_unaffected() -> None:
-    result = classify(
-        "timestamp without time zone",
-        cardinality=60,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "temporal"
-
-
-def test_mysql_unsigned_integer_is_numeric() -> None:
-    """MySQL 8.0.19+ reports `column_type` with no display width: `bigint unsigned`."""
-
-    result = classify(
-        "bigint unsigned",
-        cardinality=1000,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "numeric"
-
-
-def test_mysql_unsigned_zerofill_integer_is_numeric() -> None:
-    result = classify(
-        "int unsigned zerofill",
-        cardinality=1000,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "numeric"
-
-
 def test_duckdbs_unsigned_and_hugeint_family_is_numeric() -> None:
     for sql_type in ("hugeint", "ubigint", "uinteger", "usmallint", "utinyint"):
         result = classify(sql_type, 1000, False, _THRESHOLD)
         assert result == "numeric", (sql_type, result)
-
-
-def test_bigquerys_bignumeric_is_numeric() -> None:
-    result = classify("BIGNUMERIC", 1000, False, _THRESHOLD)
-    assert result == "numeric"
-
-
-def test_redshifts_super_is_json() -> None:
-    result = classify("super", 1000, False, _THRESHOLD)
-    assert result == "json"
 
 
 def test_mysqls_dec_and_fixed_synonyms_are_numeric() -> None:
@@ -130,81 +49,6 @@ def test_mysqls_dec_and_fixed_synonyms_are_numeric() -> None:
     for sql_type in ("dec", "fixed"):
         result = classify(sql_type, 1000, False, _THRESHOLD)
         assert result == "numeric", (sql_type, result)
-
-
-def test_a_measured_column_of_an_unnamed_type_is_text() -> None:
-    """A Postgres `inet` column: no rule names it, but the adapter measured it."""
-
-    result = classify(
-        "inet",
-        cardinality=1000,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "text"
-
-
-def test_an_unmeasured_column_of_an_unnamed_type_is_unsupported() -> None:
-    """The same type name, with no cardinality: the adapter declined to profile it."""
-
-    result = classify(
-        "inet",
-        cardinality=None,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "unsupported"
-
-
-def test_a_genuinely_unsupported_type_stays_unsupported_even_if_measured() -> None:
-    """`map` is on the format's own list; a stray cardinality does not rescue it."""
-
-    result = classify(
-        "map(varchar, integer)",
-        cardinality=1000,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-    )
-    assert result == "unsupported"
-
-
-def test_an_unqueried_column_of_an_unnamed_type_is_text() -> None:
-    """SPEC 3.3: under `catalog_only`, an ordinary type never falls to `unsupported`."""
-
-    result = classify(
-        "inet",
-        cardinality=None,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-        catalog_only=True,
-    )
-    assert result == "text"
-
-
-def test_an_unqueried_composite_column_still_reaches_unsupported() -> None:
-    """The genuinely unsupported set - array, composite - is matched first either way."""
-
-    result = classify(
-        "struct(a integer)",
-        cardinality=None,
-        has_declared_fk=False,
-        enumeration_threshold=_THRESHOLD,
-        catalog_only=True,
-    )
-    assert result == "unsupported"
-
-
-def test_an_unqueried_declared_fk_column_is_foreign_key_candidate() -> None:
-    """A declared or naming-inferred FK is a catalog-derived fact, unaffected by the marker."""
-
-    result = classify(
-        "bigint",
-        cardinality=None,
-        has_declared_fk=True,
-        enumeration_threshold=_THRESHOLD,
-        catalog_only=True,
-    )
-    assert result == "foreign_key_candidate"
 
 
 def test_an_unqueried_column_never_classifies_categorical() -> None:
@@ -218,50 +62,6 @@ def test_an_unqueried_column_never_classifies_categorical() -> None:
         catalog_only=True,
     )
     assert result != "categorical"
-
-
-def test_base_type_strips_mysql_unsigned() -> None:
-    assert base_type("bigint unsigned") == "bigint"
-
-
-def test_base_type_strips_mysql_unsigned_zerofill() -> None:
-    assert base_type("int(10) unsigned zerofill") == "int"
-
-
-def test_base_type_strips_precision_wherever_it_falls() -> None:
-    """`timestamp(3) with time zone`: the qualifier follows the precision group."""
-
-    assert base_type("timestamp(3) with time zone") == "timestamp with time zone"
-
-
-def test_base_type_strips_trailing_precision() -> None:
-    assert base_type("numeric(10,2)") == "numeric"
-
-
-def test_is_nullable_type_matches_a_bare_wrapper() -> None:
-    assert is_nullable_type("Nullable(Int32)") is True
-
-
-def test_is_nullable_type_matches_nullable_nested_under_another_wrapper() -> None:
-    r"""ClickHouse's canonical nullable-low-cardinality spelling nests `Nullable` inside
-    `LowCardinality`, which an anchored `^Nullable\(...\)$` test never reaches.
-    """
-
-    assert is_nullable_type("LowCardinality(Nullable(String))") is True
-
-
-def test_is_nullable_type_is_false_for_a_non_nullable_wrapped_type() -> None:
-    assert is_nullable_type("LowCardinality(String)") is False
-
-
-def test_is_nullable_type_is_false_for_an_unwrapped_type() -> None:
-    assert is_nullable_type("String") is False
-
-
-def test_base_type_does_not_confuse_precision_for_a_qualifier() -> None:
-    """`double precision` carries no MySQL qualifier substring collision."""
-
-    assert base_type("double precision") == "double precision"
 
 
 _COMPOSITE_SPELLINGS = (
@@ -321,19 +121,6 @@ def test_scalar_spellings_classify_as_before() -> None:
         assert classify(spelling, 500, False, _THRESHOLD) == expected, spelling
 
 
-def test_base_type_strips_every_nesting_level_and_keeps_the_qualifier() -> None:
-    assert base_type("STRUCT(a STRUCT(b INTEGER))") == "struct"
-    assert base_type("array<struct<a:int>>") == "array"
-    assert base_type("timestamp(3) with time zone") == "timestamp with time zone"
-
-
-def test_an_array_suffix_is_read_at_depth_zero_only() -> None:
-    assert is_array_type("INTEGER[2][2]") is True
-    assert is_array_type("character varying(20)[]") is True
-    assert is_array_type("STRUCT(a INTEGER[3])") is False
-    assert is_array_type("INTEGER") is False
-
-
 def test_mysqls_one_digit_tinyint_is_the_only_boolean_width() -> None:
     assert (is_boolean_type("tinyint(1)"), is_boolean_type("tinyint(4)")) == (True, False)
 
@@ -348,6 +135,22 @@ def test_nanosecond_clock_types_take_the_clock_path() -> None:
     assert not has_day_resolution("Time64(3)")
 
 
+@pytest.mark.parametrize(
+    ("sql_type", "expected"),
+    [
+        ("TIME", True),
+        ("time(3)", True),
+        ("TIME WITH TIME ZONE", True),
+        ("Time64(3)", True),
+        ("YEAR", False),
+        ("DATE", False),
+        ("TIMESTAMP", False),
+    ],
+)
+def test_a_time_of_day_is_the_date_less_type(sql_type: str, expected: bool) -> None:
+    assert is_time_of_day_type(sql_type) is expected
+
+
 class TestCandidateKeyEdges:
     def test_no_rows_scanned_is_a_zero_ratio(self) -> None:
         assert compute_cardinality_ratio(0, 0) == 0.0  # noqa: RUF069 - the expected value is an exact literal
@@ -357,50 +160,37 @@ class TestCandidateKeyEdges:
         assert is_candidate_key(0, 1.0) is False
 
     @pytest.mark.parametrize(
-        ("cardinality", "ratio", "method", "rows_scanned", "null_count", "expected"),
+        ("cardinality", "method", "rows_scanned", "null_count", "expected"),
         [
-            (9, 1.0, "exact", 10, 0, None),
-            (5, 1.0, "estimated", 5, 0, None),
-            (9, 0.99995, "exact", 10, 1, None),
-            (9, 0.99995, "exact", 10, 0, "measured_duplicates"),
-            (9, 0.99995, "estimated", 10, 1, "estimated"),
+            (10, "exact", 10, 0, None),
+            (9, "exact", 10, 1, None),
+            (9, "exact", 10, 0, "measured_duplicates"),
+            (1_999_999, "exact", 2_000_000, 0, "measured_duplicates"),
+            (5, "approximate", 5, 0, "estimated"),
+            (9, "approximate", 10, 1, "estimated"),
         ],
     )
     def test_the_exception_marker(
         self,
         cardinality: int,
-        ratio: float,
         method: str,
         rows_scanned: int,
         null_count: int,
         expected: str | None,
     ) -> None:
-        got = compute_candidate_key_exception(cardinality, ratio, method, rows_scanned, null_count)
+        got = compute_candidate_key_exception(cardinality, method, rows_scanned, null_count)
 
         assert got == expected
 
+    def test_a_duplicate_hidden_by_rounding_still_earns_the_exception(self) -> None:
+        assert compute_cardinality_ratio(2_999_999, 3_000_000) == 0.999999  # noqa: RUF069 - the expected value is an exact literal
+        assert (
+            compute_candidate_key_exception(2_999_999, "exact", 3_000_000, 0)
+            == "measured_duplicates"
+        )
+
 
 class TestTypeFamilies:
-    @pytest.mark.parametrize(
-        ("sql_type", "cardinality", "catalog_only", "expected"),
-        [
-            ("BOOLEAN", 2, False, "boolean"),
-            ("VARCHAR", 50, False, "categorical"),
-            ("VARCHAR", 51, False, "text"),
-            ("VARCHAR", None, False, "text"),
-            ("mystery_type", None, True, "text"),
-            ("mystery_type", None, False, "unsupported"),
-        ],
-    )
-    def test_classify_at_its_boundaries(
-        self,
-        sql_type: str,
-        cardinality: int | None,
-        catalog_only: bool,
-        expected: str,
-    ) -> None:
-        assert classify(sql_type, cardinality, False, 50, catalog_only=catalog_only) == expected
-
     @pytest.mark.parametrize(
         ("sql_type", "day", "calendar"),
         [
@@ -438,81 +228,9 @@ class TestTypeFamilies:
         assert is_recognised_type(sql_type) is recognised
         assert is_boolean_type("BOOLEAN") is True
 
-    @pytest.mark.parametrize(
-        ("sql_type", "array"),
-        [
-            ("TEXT[]", True),
-            ("integer[] ", True),
-            ('ROW("a(b" INT)[]', True),
-            ("STRUCT<x INT[]>", False),
-        ],
-    )
-    def test_an_array_suffix_is_read_at_depth_zero(self, sql_type: str, array: bool) -> None:
-        assert is_array_type(sql_type) is array
-
-
-@pytest.mark.parametrize(
-    ("sql_type", "cardinality", "has_declared_fk", "expected"),
-    [
-        ("bytea", 1000, False, "binary"),
-        ("BINARY(16)", 1000, True, "foreign_key_candidate"),
-        ("longblob", 3, False, "categorical"),
-        ("VARBYTE(64)", None, False, "binary"),
-    ],
-)
-def test_a_binary_type_is_measured_and_lands_on_its_own_branch(
-    sql_type: str,
-    cardinality: int | None,
-    has_declared_fk: bool,
-    expected: str,
-) -> None:
-    result = classify(
-        sql_type,
-        cardinality=cardinality,
-        has_declared_fk=has_declared_fk,
-        enumeration_threshold=_THRESHOLD,
-        catalog_only=cardinality is None,
-    )
-
-    assert result == expected
-
 
 def test_a_binary_type_is_not_string_like() -> None:
     assert not is_string_like_type("bytea")
-
-
-@pytest.mark.parametrize(
-    ("sql_type", "expected"),
-    [
-        ("SimpleAggregateFunction(sum, UInt64)", "uint64"),
-        ("SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String)))", "string"),
-        ("SimpleAggregateFunction(max, DateTime64(3, 'UTC'))", "datetime64"),
-        ("SimpleAggregateFunction(sumMap, Array(UInt8), Array(UInt64))", "array"),
-        ("SimpleAggregateFunction(sum)", "simpleaggregatefunction"),
-        ("AggregateFunction(uniq, UInt64)", "aggregatefunction"),
-    ],
-)
-def test_a_simple_aggregate_function_reads_as_the_type_it_stores(
-    sql_type: str,
-    expected: str,
-) -> None:
-    assert base_type(sql_type) == expected
-
-
-@pytest.mark.parametrize(
-    ("sql_type", "nullable"),
-    [
-        ("SimpleAggregateFunction(anyLast, Nullable(String))", True),
-        ("SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String)))", True),
-        ("SimpleAggregateFunction(anyLast, String)", False),
-        ("AggregateFunction(anyLast, Nullable(String))", False),
-    ],
-)
-def test_nullability_follows_the_stored_type_not_an_aggregate_state(
-    sql_type: str,
-    nullable: bool,
-) -> None:
-    assert is_nullable_type(sql_type) is nullable
 
 
 @pytest.mark.parametrize(
@@ -566,15 +284,6 @@ def test_a_declared_map_names_its_key_and_value_types(
 
 class TestComputeFanoutAvg:
     """Rows per distinct key among the referencing rows that carry one (SPEC 2.3.10)."""
-
-    def test_null_referencing_rows_are_not_counted(self) -> None:
-        assert compute_fanout_avg(1000, 990, 2) == 5.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_it_rounds_to_six_places(self) -> None:
-        assert compute_fanout_avg(300, 4, 12) == 24.666667  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_an_estimated_row_count_below_the_keys_floors_at_one(self) -> None:
-        assert compute_fanout_avg(10, 4, 8) == 1.0  # noqa: RUF069 - the expected value is an exact literal
 
     @given(st.integers(1, 10**9), st.integers(0, 10**9), st.integers(1, 10**6))
     def test_it_never_falls_below_one_row_per_key(
@@ -633,3 +342,400 @@ class TestIsIntegerType:
     )
     def test_a_type_that_can_hold_a_fraction(self, sql_type: str) -> None:
         assert not is_integer_type(sql_type)
+
+
+_EQUALS = [
+    pytest.param(
+        lambda: compute_fanout_avg(1000, 990, 2),
+        5.0,
+        id="TestComputeFanoutAvg.test_null_referencing_rows_are_not_counted",
+    ),
+    pytest.param(
+        lambda: compute_fanout_avg(300, 4, 12),
+        24.666667,
+        id="TestComputeFanoutAvg.test_it_rounds_to_six_places",
+    ),
+    pytest.param(
+        lambda: compute_fanout_avg(10, 4, 8),
+        1.0,
+        id="TestComputeFanoutAvg.test_an_estimated_row_count_below_the_keys_floors_at_one",
+    ),
+    pytest.param(
+        lambda: base_type("bigint unsigned"),
+        "bigint",
+        id="test_base_type_strips_mysql_unsigned",
+    ),
+    pytest.param(
+        lambda: base_type("int(10) unsigned zerofill"),
+        "int",
+        id="test_base_type_strips_mysql_unsigned_zerofill",
+    ),
+    pytest.param(
+        lambda: base_type("timestamp(3) with time zone"),
+        "timestamp with time zone",
+        id="test_base_type_strips_precision_wherever_it_falls",
+    ),
+    pytest.param(
+        lambda: base_type("numeric(10,2)"),
+        "numeric",
+        id="test_base_type_strips_trailing_precision",
+    ),
+    pytest.param(
+        lambda: base_type("double precision"),
+        "double precision",
+        id="test_base_type_does_not_confuse_precision_for_a_qualifier",
+    ),
+    pytest.param(
+        lambda: base_type("STRUCT(a STRUCT(b INTEGER))"),
+        "struct",
+        id="test_base_type_strips_every_nesting_level_and_keeps_the_qualifier",
+    ),
+    pytest.param(
+        lambda: base_type("array<struct<a:int>>"),
+        "array",
+        id="test_base_type_strips_every_nesting_level_and_keeps_the_qualifier",
+    ),
+    pytest.param(
+        lambda: base_type("SimpleAggregateFunction(sum, UInt64)"),
+        "uint64",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: base_type("SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String)))"),
+        "string",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: base_type("SimpleAggregateFunction(max, DateTime64(3, 'UTC'))"),
+        "datetime64",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: base_type("SimpleAggregateFunction(sumMap, Array(UInt8), Array(UInt64))"),
+        "array",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: base_type("SimpleAggregateFunction(sum)"),
+        "simpleaggregatefunction",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: base_type("AggregateFunction(uniq, UInt64)"),
+        "aggregatefunction",
+        id="test_a_simple_aggregate_function_reads_as_the_type_it_stores",
+    ),
+    pytest.param(
+        lambda: classify(
+            "datetime",
+            cardinality=60,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "temporal",
+        id="test_datetime_mid_cardinality_is_temporal",
+    ),
+    pytest.param(
+        lambda: classify(
+            "year",
+            cardinality=60,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "temporal",
+        id="test_year_mid_cardinality_is_temporal",
+    ),
+    pytest.param(
+        lambda: classify(
+            "datetime",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "temporal",
+        id="test_datetime_full_cardinality_is_temporal",
+    ),
+    pytest.param(
+        lambda: classify(
+            "datetime",
+            cardinality=5,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "categorical",
+        id="test_datetime_low_cardinality_is_categorical",
+    ),
+    pytest.param(
+        lambda: classify(
+            "timestamp without time zone",
+            cardinality=60,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "temporal",
+        id="test_postgres_timestamp_unaffected",
+    ),
+    pytest.param(
+        lambda: classify(
+            "bigint unsigned",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "numeric",
+        id="test_mysql_unsigned_integer_is_numeric",
+    ),
+    pytest.param(
+        lambda: classify(
+            "int unsigned zerofill",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "numeric",
+        id="test_mysql_unsigned_zerofill_integer_is_numeric",
+    ),
+    pytest.param(
+        lambda: classify("BIGNUMERIC", 1000, False, _THRESHOLD),
+        "numeric",
+        id="test_bigquerys_bignumeric_is_numeric",
+    ),
+    pytest.param(
+        lambda: classify("super", 1000, False, _THRESHOLD),
+        "json",
+        id="test_redshifts_super_is_json",
+    ),
+    pytest.param(
+        lambda: classify(
+            "inet",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "text",
+        id="test_a_measured_column_of_an_unnamed_type_is_text",
+    ),
+    pytest.param(
+        lambda: classify(
+            "inet",
+            cardinality=None,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "unsupported",
+        id="test_an_unmeasured_column_of_an_unnamed_type_is_unsupported",
+    ),
+    pytest.param(
+        lambda: classify(
+            "map(varchar, integer)",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+        ),
+        "unsupported",
+        id="test_a_genuinely_unsupported_type_stays_unsupported_even_if_measured",
+    ),
+    pytest.param(
+        lambda: classify(
+            "inet",
+            cardinality=None,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=True,
+        ),
+        "text",
+        id="test_an_unqueried_column_of_an_unnamed_type_is_text",
+    ),
+    pytest.param(
+        lambda: classify(
+            "struct(a integer)",
+            cardinality=None,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=True,
+        ),
+        "unsupported",
+        id="test_an_unqueried_composite_column_still_reaches_unsupported",
+    ),
+    pytest.param(
+        lambda: classify(
+            "bigint",
+            cardinality=None,
+            has_declared_fk=True,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=True,
+        ),
+        "foreign_key_candidate",
+        id="test_an_unqueried_declared_fk_column_is_foreign_key_candidate",
+    ),
+    pytest.param(
+        lambda: classify("BOOLEAN", 2, False, 50, catalog_only=False),
+        "boolean",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify("VARCHAR", 50, False, 50, catalog_only=False),
+        "categorical",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify("VARCHAR", 51, False, 50, catalog_only=False),
+        "text",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify("VARCHAR", None, False, 50, catalog_only=False),
+        "text",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify("mystery_type", None, False, 50, catalog_only=True),
+        "text",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify("mystery_type", None, False, 50, catalog_only=False),
+        "unsupported",
+        id="TestTypeFamilies.test_classify_at_its_boundaries",
+    ),
+    pytest.param(
+        lambda: classify(
+            "bytea",
+            cardinality=1000,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=False,
+        ),
+        "binary",
+        id="test_a_binary_type_is_measured_and_lands_on_its_own_branch",
+    ),
+    pytest.param(
+        lambda: classify(
+            "BINARY(16)",
+            cardinality=1000,
+            has_declared_fk=True,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=False,
+        ),
+        "foreign_key_candidate",
+        id="test_a_binary_type_is_measured_and_lands_on_its_own_branch",
+    ),
+    pytest.param(
+        lambda: classify(
+            "longblob",
+            cardinality=3,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=False,
+        ),
+        "categorical",
+        id="test_a_binary_type_is_measured_and_lands_on_its_own_branch",
+    ),
+    pytest.param(
+        lambda: classify(
+            "VARBYTE(64)",
+            cardinality=None,
+            has_declared_fk=False,
+            enumeration_threshold=_THRESHOLD,
+            catalog_only=True,
+        ),
+        "binary",
+        id="test_a_binary_type_is_measured_and_lands_on_its_own_branch",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_classify_reads_each_value_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected
+
+
+_IS = [
+    pytest.param(
+        lambda: is_array_type("INTEGER[2][2]"),
+        True,
+        id="test_an_array_suffix_is_read_at_depth_zero_only",
+    ),
+    pytest.param(
+        lambda: is_array_type("character varying(20)[]"),
+        True,
+        id="test_an_array_suffix_is_read_at_depth_zero_only",
+    ),
+    pytest.param(
+        lambda: is_array_type("STRUCT(a INTEGER[3])"),
+        False,
+        id="test_an_array_suffix_is_read_at_depth_zero_only",
+    ),
+    pytest.param(
+        lambda: is_array_type("INTEGER"),
+        False,
+        id="test_an_array_suffix_is_read_at_depth_zero_only",
+    ),
+    pytest.param(
+        lambda: is_array_type("TEXT[]"),
+        True,
+        id="TestTypeFamilies.test_an_array_suffix_is_read_at_depth_zero",
+    ),
+    pytest.param(
+        lambda: is_array_type("integer[] "),
+        True,
+        id="TestTypeFamilies.test_an_array_suffix_is_read_at_depth_zero",
+    ),
+    pytest.param(
+        lambda: is_array_type('ROW("a(b" INT)[]'),
+        True,
+        id="TestTypeFamilies.test_an_array_suffix_is_read_at_depth_zero",
+    ),
+    pytest.param(
+        lambda: is_array_type("STRUCT<x INT[]>"),
+        False,
+        id="TestTypeFamilies.test_an_array_suffix_is_read_at_depth_zero",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("Nullable(Int32)"),
+        True,
+        id="test_is_nullable_type_matches_a_bare_wrapper",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("LowCardinality(Nullable(String))"),
+        True,
+        id="test_is_nullable_type_matches_nullable_nested_under_another_wrapper",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("LowCardinality(String)"),
+        False,
+        id="test_is_nullable_type_is_false_for_a_non_nullable_wrapped_type",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("String"),
+        False,
+        id="test_is_nullable_type_is_false_for_an_unwrapped_type",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("SimpleAggregateFunction(anyLast, Nullable(String))"),
+        True,
+        id="test_nullability_follows_the_stored_type_not_an_aggregate_state",
+    ),
+    pytest.param(
+        lambda: is_nullable_type(
+            "SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String)))",
+        ),
+        True,
+        id="test_nullability_follows_the_stored_type_not_an_aggregate_state",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("SimpleAggregateFunction(anyLast, String)"),
+        False,
+        id="test_nullability_follows_the_stored_type_not_an_aggregate_state",
+    ),
+    pytest.param(
+        lambda: is_nullable_type("AggregateFunction(anyLast, Nullable(String))"),
+        False,
+        id="test_nullability_follows_the_stored_type_not_an_aggregate_state",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _IS)
+def test_each_value_reads_as_a_flag(call: Any, expected: Any) -> None:
+    assert call() is expected

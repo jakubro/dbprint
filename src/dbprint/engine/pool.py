@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextvars
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
-from typing import cast
 
 
 class SessionPool[W]:
@@ -125,4 +124,4 @@ class SessionPool[W]:
 
         future = self._executors[worker].submit(context.run, run, self.workers[worker], unit)
 
-        return cast(Future[R], future)
+        return future

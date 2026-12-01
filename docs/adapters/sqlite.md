@@ -20,11 +20,15 @@ The file is always opened read-only, so there is no `read_only` key. There is no
 
 | | |
 |---|---|
-| Construct | `DBPRINT_DRAW(seed, row) < p`, a hash of the table's seed and the row's values |
+| Construct | `DBPRINT_DRAW(seed, rowid) < p`, a hash of the table's seed and the row's rowid |
 | Seeded | yes, from the table's own name |
-| `looks_like` sub-draw | `ORDER BY DBPRINT_DRAW(seed, row) LIMIT n`, seeded |
+| `looks_like` sub-draw | `ORDER BY DBPRINT_DRAW(seed, rowid) LIMIT n`, seeded |
 
 SQLite has no sampling clause, so dbprint registers a draw function of its own. A sampled print is coherent **row for row**, the same guarantee PostgreSQL and duckdb give: every statement for a sampled table reads the same rows, including the extra distinct-value draw `inferred.looks_like` takes on top of them, and an unchanged file draws the same rows on the next run.
+
+Each row is drawn on its own rowid, so rows holding the same values are kept or left out independently. A `VACUUM` may renumber the rowids of a table with no `INTEGER PRIMARY KEY`, after which the next run draws other rows.
+
+A `WITHOUT ROWID` table hashes the row's values instead, which its primary key keeps distinct. So does a table whose columns take all of `rowid`, `_rowid_` and `oid`, leaving no route to the rowid; there identical rows are kept or left out together.
 
 ## Distinct and row counts
 
@@ -57,7 +61,7 @@ A SQLite declared type is free text, and every value carries its own storage cla
 | Declared | Profiled as | What to know |
 |---|---|---|
 | `INTEGER` holding text | `text` | The value list holds the numbers and the text alike; no `range`, `mean` or `sum` |
-| `DATE`, `DATETIME`, `TIMESTAMP` | `temporal` | Only while every value is text beginning `YYYY-MM-DD`. Bounds, percentiles and listed values are the stored text as written, the spelling a predicate against the column matches |
+| `DATE`, `DATETIME`, `TIMESTAMP` | `temporal` | Only while every value is text beginning `YYYY-MM-DD` that names a real date and time: a day its month has, a time of day before `24:00`, a year from `0001` to `9999` — one `2026-02-30` makes the column `text`. Bounds, percentiles and listed values are the stored text as written, the spelling a predicate against the column matches |
 | `BOOLEAN` | `boolean` | Only while every value is `0` or `1` |
 | `JSON` | `json` | Only while every value is valid JSON; `types` keys are what `json_type` returns |
 | No declared type, `BLOB` | by the values held | All numbers read as a number, all blobs as `binary`, anything else as `text` |

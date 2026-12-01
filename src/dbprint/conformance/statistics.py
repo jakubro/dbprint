@@ -6,7 +6,7 @@ import itertools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, get_args
 
 from dbprint.spec import parts as part_paths
 from dbprint.spec.absence import disabled_of, emits, sample_verdicts
@@ -20,6 +20,7 @@ from dbprint.spec.classification import (
     is_string_like_type,
 )
 from dbprint.spec.coverage import coverage_share, is_incoherent
+from dbprint.spec.distribution import PROSE
 from dbprint.spec.looks_like import MATCH_THRESHOLD
 from dbprint.spec.normalization import fold
 from dbprint.spec.percentiles import beyond_float64_precision
@@ -29,10 +30,13 @@ from dbprint.spec.redaction import (
     MASK_PLACEHOLDER,
     REDACTED_DAY_COUNT_GRANULARITY,
     WITHHELD_UNDER_REDACTION,
+    governed_literals,
     is_digest,
     is_redacted,
 )
-from dbprint.spec.rounding import DECIMAL_PLACES, round_statistic
+from dbprint.spec.rounding import BoundEdge, bounded_ratio, round_bound, round_statistic
+from dbprint.spec.scope import scanned_nothing
+from dbprint.spec.secret_formats import holds_secret
 from dbprint.spec.sketch import METHOD as SKETCH_METHOD
 from dbprint.spec.sketch import K as SKETCH_K
 from dbprint.spec.sketch import decode_sketch
@@ -43,7 +47,13 @@ from dbprint.spec.statistics_matrix import (
     part_required_fields,
     redactable_classifications,
 )
-from dbprint.spec.temporal_age import elapsed_days, parse_instant
+from dbprint.spec.temporal_age import (
+    age_days,
+    day_span,
+    later_than_every_instant,
+    names_no_instant,
+    parse_instant,
+)
 from dbprint.spec.temporal_range import LeadingYear, leading_year
 from dbprint.spec.value_text import scalar_text, value_order_key
 from .issue import Issue
@@ -243,7 +253,7 @@ _CONDITIONAL_CELLS: tuple[_ConditionalCell, ...] = (
         fields=frozenset({"values", "values_coverage", "distribution"}),
         reason="the column is inferred prose, which publishes no value list",
         spec_ref="§2.2.3",
-        holds=lambda col, rows_scanned: _inferred_of(col).get("looks_like") == "prose",
+        holds=lambda col, rows_scanned: _inferred_of(col).get("looks_like") == PROSE,
     ),
     # `sketch` keeps its own code, `stats.sketch-on-redacted-column`.
     _ConditionalCell(
@@ -340,9 +350,12 @@ def check(data: Any, path: str, tbl_fqn: str) -> list[Issue]:
         return issues
 
     issues.extend(_check_null_patterns(data, path, columns, rows_scanned))
-    issues.extend(_check_physical_layout(data, path, columns))
-    issues.extend(_check_merging(data, path, columns))
-    issues.extend(_check_grain(data, path, columns, row_count, scoped))
+    lists_columns = not scanned_nothing(data)
+    issues.extend(_check_physical_layout(data, path, columns, lists_columns=lists_columns))
+    issues.extend(_check_merging(data, path, columns, lists_columns=lists_columns))
+    issues.extend(
+        _check_grain(data, path, columns, row_count, scoped, lists_columns=lists_columns),
+    )
     issues.extend(_check_dependencies(data, path, columns, row_count, scoped))
     issues.extend(_check_timeline(data, path, columns, row_count, scoped, rows_scanned))
     issues.extend(_check_populated(data, path, columns))
@@ -418,6 +431,7 @@ def _check_column(
         )
 
     issues.extend(_check_value_order(col, col_path))
+    issues.extend(_check_distinct_values(col, col_path))
     issues.extend(_check_spelling_groups(col, col_path))
     issues.extend(_check_redaction_marker(col, col_path))
     issues.extend(_check_redacted_literals(col, col_path))
@@ -425,6 +439,7 @@ def _check_column(
     issues.extend(_check_vector_bounds(col, col_path))
     issues.extend(_check_types_sum(col, col_path, rows_scanned))
     issues.extend(_check_unredacted_sensitive(col, col_path, enclosing_sensitivity))
+    issues.extend(_check_unflagged_secret(col, col_path, enclosing_sensitivity))
     issues.extend(_check_distribution(col, col_path))
     issues.extend(_check_frequencies_distribution(col, col_path, rows_scanned))
     issues.extend(_check_precision(col, col_path))
@@ -433,6 +448,7 @@ def _check_column(
     issues.extend(_check_percentiles_order(col, col_path))
     issues.extend(_check_percentiles_containment(col, col_path))
     issues.extend(_check_mean_containment(col, col_path))
+    issues.extend(_check_values_containment(col, col_path))
     issues.extend(_check_non_finite_statistic(col, col_path))
     issues.extend(_check_length_order(col, col_path))
     issues.extend(_check_normalized_cardinality_order(col, col_path))
@@ -514,6 +530,8 @@ def _check_parts(col: dict, col_path: str, profiled_at: Any) -> list[Issue]:
                     enclosing_sensitivity=_enclosing_sensitivity(col, parts, part_path),
                 ),
             )
+
+    issues.extend(_check_keyed_member_paths(col, col_path, parts))
 
     return issues
 
@@ -617,12 +635,18 @@ def _check_depends_on(data: dict, path: str) -> list[Issue]:
     ]
 
 
-def _check_merging(data: dict, path: str, columns: dict) -> list[Issue]:
+def _check_merging(
+    data: dict,
+    path: str,
+    columns: dict,
+    *,
+    lists_columns: bool = True,
+) -> list[Issue]:
     """SPEC 2.2.19: a sorting-key entry's `column` names a column in `columns`."""
 
     block = data.get("merging")
 
-    if not isinstance(block, dict):
+    if not isinstance(block, dict) or not lists_columns:
         return []
 
     named = {k["column"] for k in block.get("key") or [] if isinstance(k, dict) and "column" in k}
@@ -641,14 +665,20 @@ def _check_merging(data: dict, path: str, columns: dict) -> list[Issue]:
     ]
 
 
-def _check_physical_layout(data: dict, path: str, columns: dict) -> list[Issue]:
+def _check_physical_layout(
+    data: dict,
+    path: str,
+    columns: dict,
+    *,
+    lists_columns: bool = True,
+) -> list[Issue]:
     """SPEC 2.2.11: a named `column` must exist, and the two surfaces must agree - they are two
     views of one fact, so emitting one without the other writes a self-contradicting file.
     """
 
     block = data.get("physical_layout")
 
-    if not isinstance(block, dict):
+    if not isinstance(block, dict) or not lists_columns:
         return []
 
     keys = [k for k in block.get("keys") or [] if isinstance(k, dict)]
@@ -708,6 +738,8 @@ def _check_grain(
     columns: dict,
     row_count: int,
     scoped: bool,
+    *,
+    lists_columns: bool = True,
 ) -> list[Issue]:
     """SPEC 2.2.12: every named column exists, no entry repeats, and a measured key never
     lands where a sample or an empty table would overclaim uniqueness.
@@ -748,7 +780,7 @@ def _check_grain(
 
     issues: list[Issue] = []
 
-    if unknown:
+    if unknown and lists_columns:
         issues.append(
             Issue(
                 path,
@@ -835,6 +867,10 @@ def _check_dependencies(
 
         if not isinstance(strength, (int, float)) or not 0 < strength <= 1:
             out_of_range += 1
+        else:
+            issues.extend(
+                _precision_issue(strength, path, "dependencies[].strength", ratio=True),
+            )
 
         # SPEC 2.2.13: cardinality(determinant) >= cardinality(dependent) is necessary for
         # the direction to be possible - a function's image has no more distinct values than
@@ -1040,7 +1076,7 @@ def _check_timeline(
         # `exhaustive` comes from the operands: read off the field, a false `1.0` would pass.
         expected = coverage_share(covered, rows_scanned, exhaustive=covered == rows_scanned)
 
-        if abs(coverage - expected) > 1e-6:
+        if _ratio_disagrees(coverage, expected):
             issues.append(
                 Issue(
                     path,
@@ -1234,7 +1270,7 @@ def _check_null_pattern_totals(
     # clamp hides nothing: an incoherent read is checked above, against the operands.
     expected = coverage_share(listed, rows_scanned, exhaustive=_is_exhaustive(coverage))
 
-    if abs(coverage - expected) > 1e-06:
+    if _ratio_disagrees(coverage, expected):
         issues.append(
             Issue(
                 path,
@@ -1633,7 +1669,7 @@ def _check_inferred_matrix(
 
 
 def _check_candidate_key(col: dict, col_path: str, rows_scanned: int) -> list[Issue]:
-    """SPEC 4.2: `candidate_key` and `candidate_key_exception` must agree with the ratio.
+    """SPEC 4.2: `candidate_key` agrees with the ratio and `candidate_key_exception` with the counts.
 
     Independent of classification: it applies to every column carrying a cardinality.
     """
@@ -1672,7 +1708,6 @@ def _check_candidate_key(col: dict, col_path: str, rows_scanned: int) -> list[Is
     expected_exception = (
         compute_candidate_key_exception(
             cardinality,
-            float(cardinality_ratio),
             cardinality_method,
             rows_scanned,
             null_count,
@@ -1796,7 +1831,7 @@ def _check_count_invariants(col: dict, col_path: str, rows_scanned: int) -> list
         if isinstance(null_rate, (int, float)) and not isinstance(null_rate, bool):
             expected_rate = compute_null_rate(null_count, rows_scanned)
 
-            if abs(expected_rate - float(null_rate)) > 1e-06:
+            if _ratio_disagrees(float(null_rate), expected_rate):
                 issues.append(
                     Issue(
                         col_path,
@@ -1814,7 +1849,7 @@ def _check_count_invariants(col: dict, col_path: str, rows_scanned: int) -> list
         if isinstance(cardinality_ratio, (int, float)) and not isinstance(cardinality_ratio, bool):
             expected_ratio = compute_cardinality_ratio(cardinality, rows_scanned)
 
-            if abs(expected_ratio - float(cardinality_ratio)) > 1e-06:
+            if _ratio_disagrees(float(cardinality_ratio), expected_ratio):
                 issues.append(
                     Issue(
                         col_path,
@@ -1846,7 +1881,7 @@ def _check_count_invariants(col: dict, col_path: str, rows_scanned: int) -> list
                 ),
             )
         elif is_incoherent(listed, non_null):
-            # `coverage_share` clamps this case to TRUNCATED_CLAMP, so the comparison below
+            # `coverage_share` clamps this case to its ceiling, so the comparison below
             # never sees it; the operands are checked directly instead of the clamped output.
             issues.append(
                 Issue(
@@ -1863,7 +1898,7 @@ def _check_count_invariants(col: dict, col_path: str, rows_scanned: int) -> list
             # Recomputed via coverage_share, so the compare uses the producer's own clamped rule.
             expected = coverage_share(listed, non_null, exhaustive=exhaustive)
 
-            if abs(expected - float(coverage)) > 1e-06:
+            if _ratio_disagrees(float(coverage), expected):
                 issues.append(
                     Issue(
                         col_path,
@@ -1954,6 +1989,49 @@ def _check_value_order(col: dict, col_path: str) -> list[Issue]:
             "values is not ordered by count descending with ties by the published text of value.",
             "§2.2.4",
         ),
+    ]
+
+
+def _check_distinct_values(col: dict, col_path: str) -> list[Issue]:
+    """No value repeats in one list: same kind and published text; `mask` and `drop` are exempt."""
+
+    values = col.get("values")
+
+    if not isinstance(values, list) or (is_redacted(col) and col.get("redacted") != "hash"):
+        return []
+
+    seen: set[tuple[str, str]] = set()
+    repeated: dict[tuple[str, str], Any] = {}
+
+    for entry in values:
+        if not isinstance(entry, dict) or "value" not in entry:
+            continue
+
+        value = entry["value"]
+        kind = (
+            "boolean"
+            if isinstance(value, bool)
+            else "number"
+            if isinstance(value, (int, float))
+            else "string"
+        )
+        key = (kind, _published_text(value))
+
+        if key in seen:
+            repeated.setdefault(key, value)
+
+        seen.add(key)
+
+    return [
+        Issue(
+            col_path,
+            "stats.values-duplicate-value",
+            "error",
+            f"values lists {value!r} more than once; each entry is one distinct value of the "
+            "column, so a repeated value is another value published under its literal.",
+            "§2.2.4",
+        )
+        for value in repeated.values()
     ]
 
 
@@ -2469,6 +2547,73 @@ def _check_types_sum(col: dict, col_path: str, rows_scanned: int) -> list[Issue]
     ]
 
 
+def _check_unflagged_secret(
+    col: dict,
+    col_path: str,
+    enclosing_sensitivity: str | None = None,
+) -> list[Issue]:
+    """SPEC 4.4.3: the detail counts the literals and never quotes one - check output lands in logs."""
+
+    inferred = col.get("inferred")
+    own = inferred.get("sensitivity") if isinstance(inferred, dict) else None
+
+    if isinstance(own, str) or isinstance(enclosing_sensitivity, str):
+        return []
+
+    return [
+        Issue(
+            col_path,
+            "privacy.unflagged-secret",
+            "error",
+            f"{field} carries {n} literal(s) holding a recognised secret format, and neither this "
+            "block nor one it sits inside declares inferred.sensitivity.",
+            "§4.4.3",
+        )
+        for field, literals in governed_literals(col).items()
+        if (n := sum(isinstance(item, str) and holds_secret(item) for item in literals))
+    ]
+
+
+def _check_keyed_member_paths(col: dict, col_path: str, parts: dict) -> list[Issue]:
+    """SPEC 2.2.18: only a member beside a listed `[keys]` spells a cell value; a record field is catalog text."""
+
+    spelled: dict[str, int] = {}
+
+    for path in parts:
+        if not isinstance(path, str) or not part_paths.is_canonical(path):
+            continue
+
+        step = part_paths.parse(path)[-1]
+        key_set = (part_paths.parent(path) or "") + part_paths.KEYS
+
+        if step.kind == "member" and key_set in parts and holds_secret(step.name or ""):
+            spelled[key_set] = spelled.get(key_set, 0) + 1
+
+    issues: list[Issue] = []
+
+    for key_set, n in spelled.items():
+        block = parts[key_set]
+        inferred = block.get("inferred") if isinstance(block, dict) else None
+        own = inferred.get("sensitivity") if isinstance(inferred, dict) else None
+
+        if isinstance(own, str) or _enclosing_sensitivity(col, parts, key_set) is not None:
+            continue
+
+        issues.append(
+            Issue(
+                f"{col_path}.parts[{key_set}]",
+                "privacy.unflagged-secret",
+                "error",
+                f"{n} member path(s) beside this key set spell a key holding a recognised secret "
+                "format, and neither this key set nor a block it sits inside declares "
+                "inferred.sensitivity.",
+                "§4.4.3",
+            ),
+        )
+
+    return issues
+
+
 def _check_unredacted_sensitive(
     col: dict,
     col_path: str,
@@ -2526,8 +2671,8 @@ def _check_precision(col: dict, col_path: str) -> list[Issue]:
     bounds = col.get("range")
 
     if isinstance(bounds, dict):
-        for edge in ("min", "max"):
-            issues.extend(_precision_issue(bounds.get(edge), col_path, f"range.{edge}"))
+        for edge in get_args(BoundEdge):
+            issues.extend(_precision_issue(bounds.get(edge), col_path, f"range.{edge}", edge=edge))
 
     percentiles = col.get("percentiles")
 
@@ -2544,6 +2689,7 @@ def _precision_issue(
     field: str,
     *,
     ratio: bool = False,
+    edge: BoundEdge | None = None,
 ) -> list[Issue]:
     if not isinstance(value, float):
         return []
@@ -2554,7 +2700,12 @@ def _precision_issue(
 
     # A ratio floors at six decimals, never at six significant figures (SPEC 2.2.6), so a value
     # below half of one is a producer that skipped its floor rather than a small measurement.
-    emitted = round(value, DECIMAL_PLACES) if ratio else round_statistic(value)
+    if ratio:
+        emitted = bounded_ratio(value, 1.0)
+    elif edge is not None:
+        emitted = round_bound(value, edge)
+    else:
+        emitted = round_statistic(value)
 
     if emitted == value:
         return []
@@ -2568,6 +2719,17 @@ def _precision_issue(
             "§2.2.6",
         ),
     ]
+
+
+def _ratio_disagrees(published: float, expected: float) -> bool:
+    """Whether a share differs from its recomputation: a bound is exact, anything else within 1e-06."""
+
+    if published == expected:
+        return False
+
+    on_bound = 0.0 in (published, expected) or 1.0 in (published, expected)
+
+    return on_bound or abs(published - expected) > _ABSOLUTE_TOLERANCE
 
 
 def _degenerate_count_issue(col_path: str, field: str, value: object, bound: int) -> list[Issue]:
@@ -2646,8 +2808,8 @@ def _check_span_days(col: dict, col_path: str) -> list[Issue]:
     """SPEC 2.2.4: `span_days` must equal `day_count(range.min, range.max)`.
 
     Skipped wherever the bounds cannot be read back: `redacted: mask`/`hash` coarsens
-    `span_days` instead (SPEC 2.2.9), `drop` emits neither field, a bound named in
-    `unrepresentable` opts out, and an unparseable ISO value is that rule's business.
+    `span_days` instead (SPEC 2.2.9), `drop` emits neither field, and an unparseable value is
+    that rule's business.
     """
 
     if col.get("redacted") in ("mask", "hash"):
@@ -2663,12 +2825,23 @@ def _check_span_days(col: dict, col_path: str) -> list[Issue]:
     if not isinstance(span_days, int):
         return []
 
-    unrepresentable = col.get("unrepresentable")
+    low, high = rng.get("min"), rng.get("max")
 
-    if isinstance(unrepresentable, list) and {"min", "max"} & set(unrepresentable):
-        return []
+    if names_no_instant(low) or names_no_instant(high):
+        bound = "min" if names_no_instant(low) else "max"
 
-    expected = elapsed_days(rng.get("min"), rng.get("max"))
+        return [
+            Issue(
+                col_path,
+                "stats.span-days-mismatch",
+                "error",
+                f"span_days={span_days} but range.{bound}={rng.get(bound)!r} names no instant, "
+                f"so no day count reaches it.",
+                "§2.2.4",
+            ),
+        ]
+
+    expected = day_span(low, high, str(col.get("sql_type") or ""))
 
     if expected is None:
         return []
@@ -2865,6 +3038,42 @@ def _check_mean_containment(col: dict, col_path: str) -> list[Issue]:
     ]
 
 
+def _check_values_containment(col: dict, col_path: str) -> list[Issue]:
+    """SPEC 2.2.4: a listed number outside the range; exact below 2**53, with no 1e-06 slack."""
+
+    if col.get("classification") != "numeric" or is_redacted(col):
+        return []
+
+    rng = col.get("range")
+    values = col.get("values")
+
+    if not isinstance(rng, dict) or not isinstance(values, list):
+        return []
+
+    lo, hi = rng.get("min"), rng.get("max")
+
+    if not (_is_real_number(lo) and _is_real_number(hi)):
+        return []
+
+    return [
+        Issue(
+            col_path,
+            "stats.value-outside-range",
+            "warning",
+            f"values lists {value!r}, outside range [{lo!r}, {hi!r}].",
+            "§2.2.4",
+        )
+        for entry in values
+        if isinstance(entry, dict)
+        and _is_real_number(value := entry.get("value"))
+        and (value < lo - _bound_slack(value, lo) or value > hi + _bound_slack(value, hi))
+    ]
+
+
+def _bound_slack(value: float, bound: float) -> float:
+    return percentile_tolerance(value, bound) if beyond_float64_precision(bound) else 0
+
+
 def _is_real_number(value: Any) -> TypeGuard[float]:
     return (
         isinstance(value, int)
@@ -3033,17 +3242,24 @@ def _check_max_age_days_mismatch(col: dict, col_path: str, profiled_at: Any) -> 
     if not isinstance(rng, dict):
         return []
 
-    unrepresentable = col.get("unrepresentable")
+    high = rng.get("max")
 
-    if isinstance(unrepresentable, list) and "max" in unrepresentable:
+    if names_no_instant(high) and not later_than_every_instant(high):
+        return [
+            Issue(
+                col_path,
+                "stats.max-age-days-mismatch",
+                "error",
+                f"freshness.max_age_days={observed} but range.max={high!r} names no instant, so "
+                f"the newest value has no age.",
+                "§2.2.4",
+            ),
+        ]
+
+    expected = age_days(high, profiled_at, str(col.get("sql_type") or ""))
+
+    if expected is None:
         return []
-
-    days = elapsed_days(rng.get("max"), profiled_at)
-
-    if days is None:
-        return []
-
-    expected = max(0, days)
 
     if observed != expected:
         return [
@@ -3219,9 +3435,7 @@ def _distribution_for_frequencies(
     *,
     exhaustive: bool,
 ) -> str:
-    """SPEC 2.2.5's priority order recomputed from a top-N summary rather than the ordered
-    counts, pinned against the producer's own rule by `test_frequencies_rule_agreement.py`.
-    """
+    """SPEC 2.2.5's priority order recomputed from a top-N summary rather than the ordered counts."""
 
     if listed <= 0 or non_null <= 0:
         return "uniform"

@@ -185,6 +185,22 @@ class TestSkipConditions:
         assert payload["grain"]["keys"] == [{"columns": ["a", "b"], "detection": "measured"}]
         assert payload["grain"]["search"] == {"exhausted": True}
 
+    def test_an_approximate_candidate_key_is_an_estimate_and_suppresses_no_search(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        payload = _generate(
+            tmp_path,
+            unique_keys=[],
+            measured_pairs={("a", "b")},
+            approximate_column="id",
+            row_count=100_000,
+        )
+
+        assert payload["columns"]["id"]["inferred"]["candidate_key_exception"] == "estimated"
+        assert payload["grain"]["keys"] == [{"columns": ["a", "b"], "detection": "measured"}]
+        assert payload["grain"]["search"] == {"exhausted": True}
+
 
 class TestContextRendering:
     def test_a_human_authored_grain_key_reaches_the_structured_formats(
@@ -249,6 +265,7 @@ def _generate(
     measured_pairs: set[tuple[str, str]] | None = None,
     candidate_key_column: str | None = None,
     near_unique_column: str | None = None,
+    approximate_column: str | None = None,
     sample: float | None = None,
     row_count: int = 1000,
     mode: str = "base",
@@ -272,6 +289,7 @@ def _generate(
         row_count,
         mode,
         near_unique_column,
+        approximate_column,
     )
     Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
@@ -294,10 +312,11 @@ def _fixture(
     row_count: int,
     mode: str,
     near_unique_column: str | None = None,
+    approximate_column: str | None = None,
 ) -> dict[str, MockTable]:
     # The engine recomputes `candidate_key` from `cardinality`/`rows_scanned` (SPEC 4.2), never
     # from `ColumnStats.inferred`, so `candidate_key_column` works only through cardinality.
-    def _column(cardinality: int, *, null_count: int = 0) -> ColumnStats:
+    def _column(cardinality: int, *, null_count: int = 0, approximate: bool = False) -> ColumnStats:
         return ColumnStats(
             sql_type="text",
             nullable=null_count > 0,
@@ -305,7 +324,7 @@ def _fixture(
             null_rate=null_count / row_count if row_count else 0.0,
             cardinality=cardinality,
             cardinality_ratio=cardinality / row_count if row_count else 0.0,
-            cardinality_method="exact",
+            cardinality_method="approximate" if approximate else "exact",
             values=(),
             values_coverage=1.0,
             distribution="uniform",
@@ -326,8 +345,16 @@ def _fixture(
     if near_unique_column is not None:
         cardinalities[near_unique_column] = row_count - 1
 
+    if approximate_column is not None:
+        cardinalities[approximate_column] = row_count
+
     stats = {
-        name: _column(cardinalities[name], null_count=(1 if name == "e" else 0)) for name in names
+        name: _column(
+            cardinalities[name],
+            null_count=(1 if name == "e" else 0),
+            approximate=name == approximate_column,
+        )
+        for name in names
     }
 
     return {

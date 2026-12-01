@@ -9,7 +9,7 @@ from typing import Any
 
 from . import introspect, stats
 from .connection import DIALECT, Cursor, exec_query
-from .rendering import render_operand, render_text
+from .rendering import render_operand, render_temporal, render_text
 from .. import statements
 from ..base import TableScope
 from ..identifiers import SOURCE_ALIAS, Identity
@@ -74,5 +74,6 @@ _distinct = partial(
     dialect=DIALECT,
     render_text=render_text,
     render_operand=render_operand,
+    render_temporal=render_temporal,
     unsupported=stats._is_unsupported,
 )

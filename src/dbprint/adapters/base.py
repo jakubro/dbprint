@@ -43,7 +43,12 @@ from dbprint.spec.distribution import summarize as summarize_frequencies
 from dbprint.spec.parts import ELEMENT, KEYS, depth, parent, select_parts
 from dbprint.spec.parts import member as member_step
 from dbprint.spec.percentiles import coherent_percentiles
-from dbprint.spec.rounding import UnrepresentableValue, measured_value, round_statistic
+from dbprint.spec.rounding import (
+    UnrepresentableValue,
+    measured_value,
+    round_bound,
+    round_statistic,
+)
 from dbprint.spec.sketch import SketchKind
 from dbprint.spec.spatial import Extent, Geometry
 from dbprint.spec.temporal_age import FreshnessClassification
@@ -488,7 +493,7 @@ class CommentsMeta:
 
 @dataclass(frozen=True)
 class Range:
-    """Numeric/temporal min and max; `span_days` is temporal-only."""
+    """Numeric/temporal min and max; `span_days` is temporal-only, None where none was computed."""
 
     min: Any
     max: Any
@@ -960,7 +965,8 @@ class PartStats:
 
     `stats.sql_type` is the part's own type and `stats.nullable` is ignored; `samples` are up to
     `looks_like_sample_size` distinct non-null values, for the detections a column also gets.
-    A `keyed` part is one map key's values, its path spelling the key.
+    A `keyed` part is one map key's values, its path spelling the key; a key set's `spells` are
+    the keys its member steps would spell, which its detection reads as published literals.
     """
 
     path: str
@@ -969,6 +975,7 @@ class PartStats:
     samples: tuple[Any, ...] = ()
     size: Length | None = None
     keyed: bool = False
+    spells: tuple[Any, ...] = ()
 
 
 # A key set's profile and those of the parts it sits inside, outermost first -> withheld.
@@ -994,8 +1001,9 @@ class PartSource:
 
     The column itself is the root, with path `""` and the table's own scoped source. A `held`
     node exists only where some instance holds it (a record field, a union member, a document's
-    values), so none is found at zero occurrences; a `keyed` node is one map key's values. `unlisted` counts the siblings found but never handed over as nodes, the
-    keys past a map's pre-cut.
+    values), so none is found at zero occurrences; a `keyed` node is one map key's values.
+    `unlisted` counts the siblings found but never handed over as nodes, the keys past a map's
+    pre-cut; a key set's `spells` are those pre-cut keys.
     """
 
     path: str
@@ -1005,6 +1013,7 @@ class PartSource:
     held: bool = False
     keyed: bool = False
     unlisted: int = 0
+    spells: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1108,7 +1117,6 @@ class DocumentReads:
     type_of: Callable[[str], str]
     null_name: str
     general: str
-    object_name: str
     array_name: str
     key_sql_type: str
     names: frozenset[str]
@@ -1285,7 +1293,10 @@ def descend(
 
     def profiled_once(node: PartSource) -> PartStats:
         if node.path not in profile_memo:
-            profile_memo[node.path] = profile(node, counted_once(node))
+            profile_memo[node.path] = replace(
+                profile(node, counted_once(node)),
+                spells=node.spells,
+            )
 
         return profile_memo[node.path]
 
@@ -1869,8 +1880,8 @@ def numeric_block_from_row(
         unmeasured.append("percentiles")
 
     rng = Range(
-        min=round_statistic(exact(row[0]), exact_int=True),
-        max=round_statistic(exact(row[1]), exact_int=True),
+        min=round_bound(exact(row[0]), "min"),
+        max=round_bound(exact(row[1]), "max"),
     )
     percentiles = (
         None
@@ -2349,7 +2360,6 @@ class SqlAdapter(Adapter):
     _stats: ClassVar[ModuleType]
     _looks_like: ClassVar[ModuleType]
     _sketch: ClassVar[ModuleType]
-    _normalization: ClassVar[ModuleType]
     _not_connected: ClassVar[type[Exception]]
 
     _connection: Any
@@ -2681,6 +2691,7 @@ class SqlAdapter(Adapter):
             derived(select_from([f"ent.k AS {named}"], entries.source), SOURCE_ALIAS),
             value,
             unlisted=distinct - len(keys),
+            spells=tuple(key for key, _ in keys),
         )
 
         if keys and withheld(key_set):
@@ -2726,6 +2737,7 @@ class SqlAdapter(Adapter):
             derived(select_from([f"ent.k AS {named}"], entries), SOURCE_ALIAS),
             value,
             unlisted=distinct - len(keys),
+            spells=tuple(key for key, _ in keys),
         )
         elements = partial(
             self._document_value,
@@ -3020,12 +3032,17 @@ class SqlAdapter(Adapter):
         sql_type: str,
         scope: TableScope | None = None,
     ) -> int:
-        return self._normalization.compute_normalized_cardinality(
-            self._handle(fqn),
-            self._read_identity(fqn),
-            column,
-            sql_type,
-            scope,
+        from . import statements
+
+        identity = self._read_identity(fqn)
+        operand = identity.source_column(column)
+
+        return statements.normalized_cardinality(
+            partial(self._driver.exec_query, self._handle(fqn)),
+            self.DIALECT,
+            self._stats.table_source(identity, scope),
+            operand,
+            self._stats.render_text(operand, sql_type),
         )
 
     def execute_query(self, sql: str) -> list[tuple[Any, ...]]:

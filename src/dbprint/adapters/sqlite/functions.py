@@ -57,6 +57,7 @@ def iso_instant(value: Any) -> str | None:
         return None
 
     text = value.strip()
+    text = text[:-1] + "Z" if text.endswith("z") else text
     fraction = _FRACTION_RE.search(text)
     digits = (fraction.group(1) + "0" * 9)[:9] if fraction else "0" * 9
     whole = _FRACTION_RE.sub("", text)

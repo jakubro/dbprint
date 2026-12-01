@@ -4260,6 +4260,206 @@ class TestMeasuredOverlap:
         assert edge["answerable_count"] == 4
 
 
+def _truncated_child_fixture(
+    child_values: dict[str, list[int]],
+    *,
+    declared: bool = True,
+) -> dict[str, MockTable]:
+    parent = mock_table(
+        "public.big_parent",
+        columns(("id", "integer")),
+        {"id": _candidate_key_column(3000)},
+        ddl="CREATE TABLE public.big_parent (id int PRIMARY KEY);\n",
+        row_count=3000,
+    )
+    tables = {"public.big_parent": parent}
+
+    for name, values in child_values.items():
+        tables[f"public.{name}"] = mock_table(
+            f"public.{name}",
+            columns(("id", "integer"), ("parent_id", "integer", True)),
+            {
+                "id": _candidate_key_column(len(values)),
+                "parent_id": ColumnStats(
+                    sql_type="integer",
+                    nullable=True,
+                    null_count=0,
+                    null_rate=0.0,
+                    cardinality=len(values),
+                    cardinality_ratio=1.0,
+                    cardinality_method="exact",
+                    values=tuple(ValueCount(value=v, count=1) for v in sorted(values, key=str)),
+                    values_coverage=1.0,
+                    distribution="uniform",
+                ),
+            },
+            ddl=f"CREATE TABLE public.{name} (id int PRIMARY KEY, parent_id int);\n",
+            relationships=[
+                ForeignKeyMeta(
+                    column=("parent_id",),
+                    target_table="public.big_parent",
+                    target_column=("id",),
+                    on_delete="CASCADE",
+                    on_update="NO ACTION",
+                    constraint_name=f"{name}_parent_fk",
+                ),
+            ]
+            if declared
+            else [],
+            row_count=len(values),
+        )
+
+    return tables
+
+
+def _hash_ranked_keys() -> tuple[list[int], list[int], list[int]]:
+    ranked = sorted(range(3000), key=lambda v: low64_md5(canonical_form(v, "integer")))
+    retained, dropped = ranked[:1024], ranked[1024:]
+    threshold = low64_md5(canonical_form(retained[-1], "integer"))
+    orphans = [
+        v for v in range(10_000, 11_000) if low64_md5(canonical_form(v, "integer")) < threshold
+    ][:100]
+
+    return retained, dropped, orphans
+
+
+class TestATruncatedChildsOverlap:
+    """SPEC 2.3.10: a child of 1,024 or more distinct values is measured as matched over compared."""
+
+    RETAINED, DROPPED, ORPHANS = _hash_ranked_keys()
+
+    @staticmethod
+    def _edge(tmp_path: Path, table: str) -> dict[str, Any]:
+        data = artifact(tmp_path / "primary", f"public.{table}", "relationships")
+
+        return data["refers_to"][0]["observed"]
+
+    @pytest.mark.parametrize(
+        ("child_values", "expected"),
+        [
+            pytest.param(
+                RETAINED[:800] + DROPPED[:300],
+                {"containment": 1.0, "answerable_count": 800, "target_coverage": 0.366667},
+                id="fully_contained",
+            ),
+            pytest.param(
+                RETAINED[:700] + ORPHANS + DROPPED[:300],
+                {"containment": 0.875, "answerable_count": 800, "target_coverage": 0.320667},
+                id="orphans_never_read_as_one",
+            ),
+            pytest.param(
+                DROPPED[:1100],
+                {"target_coverage": 0.366667},
+                id="nothing_compared_publishes_no_containment",
+            ),
+        ],
+    )
+    def test_the_overlap_is_matched_over_compared(
+        self,
+        tmp_path: Path,
+        child_values: list[int],
+        expected: dict[str, float],
+    ) -> None:
+        Engine(
+            MockAdapter(_truncated_child_fixture({"child": child_values})),
+            conn_config(tmp_path, enumeration_threshold=4000),
+            tmp_path,
+        ).generate()
+
+        observed = self._edge(tmp_path, "child")
+
+        assert {
+            k: v for k, v in observed.items() if k in expected or k == "containment"
+        } == expected
+        assert validate_print(tmp_path / "primary") == []
+
+    def test_a_measured_edge_is_proposed_only_where_its_own_observed_clears_the_floor(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        fixture = _truncated_child_fixture(
+            {
+                "clean": self.RETAINED[:800] + self.DROPPED[:300],
+                "orphaned": self.RETAINED[:700] + self.ORPHANS + self.DROPPED[:300],
+            },
+            declared=False,
+        )
+        Engine(MockAdapter(fixture), conn_config(tmp_path), tmp_path).generate()
+
+        clean = artifact(tmp_path / "primary", "public.clean", "relationships")["refers_to"]
+        orphaned = artifact(tmp_path / "primary", "public.orphaned", "relationships")
+
+        assert [(e["detection"], e["observed"]["containment"]) for e in clean] == [
+            ("measured", 1.0),
+        ]
+        assert orphaned.get("refers_to", []) == []
+
+    def test_a_cardinality_derived_coverage_never_exceeds_one(self, tmp_path: Path) -> None:
+        conn = conn_config(tmp_path, enumeration_threshold=4000)
+        conn = replace(conn, profile=replace(conn.profile, sketches=SketchesProfile(enabled=False)))
+        fixture = _truncated_child_fixture({"child": list(range(3500))})
+        Engine(MockAdapter(fixture), conn, tmp_path).generate()
+
+        observed = self._edge(tmp_path, "child")
+
+        assert observed["target_coverage"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
+        assert observed["coherent"] is False
+        assert validate_print(tmp_path / "primary") == []
+
+    def test_a_sketched_edge_one_target_value_short_never_reads_as_covering_every_one(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        hashes = sorted(low64_md5(canonical_form(v, "text")) for v in range(1100))[:SPEC_SKETCH_K]
+
+        class _SameSketch(MockAdapter):
+            def compute_key_sketch(self, fqn, column, sql_type, kind, k):
+                return tuple(hashes)
+
+        def table(name: str, cardinality: int, relationships: list[ForeignKeyMeta]) -> MockTable:
+            stats = ColumnStats(
+                sql_type="text",
+                nullable=False,
+                null_count=0,
+                null_rate=0.0,
+                cardinality=cardinality,
+                cardinality_ratio=1.0 if cardinality == 3_000_000 else 0.999999,
+                cardinality_method="exact",
+                values=(),
+                values_coverage=1.0,
+                distribution="uniform",
+            )
+
+            return mock_table(
+                f"public.{name}",
+                columns(("ref", "text")),
+                {"ref": stats},
+                ddl=f"CREATE TABLE public.{name} (ref text);\n",
+                relationships=relationships,
+                row_count=3_000_000,
+            )
+
+        fk = ForeignKeyMeta(
+            column=("ref",),
+            target_table="public.big_parent",
+            target_column=("ref",),
+            on_delete="CASCADE",
+            on_update="NO ACTION",
+            constraint_name="big_child_ref_fk",
+        )
+        fixture = {
+            "public.big_parent": table("big_parent", 3_000_000, []),
+            "public.big_child": table("big_child", 2_999_999, [fk]),
+        }
+        Engine(_SameSketch(fixture), conn_config(tmp_path), tmp_path).generate()
+
+        edge = artifact(tmp_path / "primary", "public.big_child", "relationships")["refers_to"][0]
+        observed = edge["observed"]
+
+        assert observed["containment"] == 1.0  # noqa: RUF069 - the expected value is an exact literal
+        assert observed["target_coverage"] == 0.999999  # noqa: RUF069 - the expected value is an exact literal
+
+
 class TestObservedBlock:
     """SPEC 2.3.10: what joining across an edge costs, from statistics already on hand."""
 

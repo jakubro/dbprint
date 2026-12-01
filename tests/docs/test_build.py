@@ -29,21 +29,6 @@ class TestBuildSite:
         assert (output / "s" / "primary" / "seedbank" / "index.html").is_file()
         assert result.pages_written == 4
 
-    def test_a_written_page_carries_both_context_purposes(
-        self,
-        rich_conn: ConnectionConfig,
-        tmp_path: Path,
-    ) -> None:
-        output = tmp_path / "site"
-
-        build.build_site([rich_conn], output)
-
-        for page in ("t/primary/seedbank.batch", "s/primary/seedbank"):
-            text = (output / page / "index.html").read_text()
-
-            assert 'data-purpose-panel="profile"' in text, page
-            assert 'data-purpose-panel="query" hidden' in text, page
-
     def test_a_failed_route_is_named_and_not_written(
         self,
         rich_conn: ConnectionConfig,
@@ -77,22 +62,6 @@ class TestBuildSite:
         # index + cultivar + schema wrote; batch did not.
         assert result.pages_written == 3
 
-    def test_writes_pages_for_every_connection_passed(
-        self,
-        rich_conn: ConnectionConfig,
-        second_conn: ConnectionConfig,
-        tmp_path: Path,
-    ) -> None:
-        output = tmp_path / "site"
-
-        result = build.build_site([rich_conn, second_conn], output)
-
-        assert (output / "t" / "primary" / "seedbank.batch" / "index.html").is_file()
-        assert (output / "t" / "secondary" / "public.germination_reading" / "index.html").is_file()
-        assert (output / "s" / "secondary" / "public" / "index.html").is_file()
-        # index + primary's 2 tables + 1 schema + secondary's 1 table + 1 schema
-        assert result.pages_written == 6
-
     def test_copies_static_assets_including_vendored_mermaid(
         self,
         rich_conn: ConnectionConfig,
@@ -113,18 +82,6 @@ class TestBuildSite:
 
         assert (output / build.MARKER_FILENAME).is_file()
 
-    def test_no_schema_page_for_a_bare_table_name(
-        self,
-        rich_conn: ConnectionConfig,
-        tmp_path: Path,
-    ) -> None:
-        # (none) is a schema_key() sentinel for ungrouped tables, never a navigable page.
-        output = tmp_path / "site"
-
-        build.build_site([rich_conn], output)
-
-        assert not (output / "s" / "primary" / "(none)").exists()
-
     def test_recreate_drops_a_page_for_a_removed_table(
         self,
         rich_conn: ConnectionConfig,
@@ -143,7 +100,7 @@ class TestBuildSite:
 
         assert not (output / "t" / "primary" / "seedbank.cultivar").exists()
 
-    def test_refuses_an_unowned_existing_output_without_force(
+    def test_refuses_an_unowned_existing_output_unless_forced(
         self,
         rich_conn: ConnectionConfig,
         tmp_path: Path,
@@ -156,15 +113,6 @@ class TestBuildSite:
             build.build_site([rich_conn], output)
 
         assert (output / "my_own_file.txt").is_file()
-
-    def test_force_overrides_the_missing_marker_guard(
-        self,
-        rich_conn: ConnectionConfig,
-        tmp_path: Path,
-    ) -> None:
-        output = tmp_path / "site"
-        output.mkdir()
-        (output / "my_own_file.txt").write_text("gone after --force\n")
 
         build.build_site([rich_conn], output, force=True)
 

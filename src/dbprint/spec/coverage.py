@@ -5,9 +5,7 @@ One definition for both adapters and the conformance validator, so they cannot r
 
 from __future__ import annotations
 
-
-# Clamps a truncated list below 1.0 so a validator's tolerance can never read it as exhaustive.
-TRUNCATED_CLAMP = 0.999999
+from .rounding import RATIO_CEILING, bounded_ratio
 
 
 def enumeration_limit(enumeration_threshold: int, top_n_values: int) -> int:
@@ -30,10 +28,10 @@ def coverage_share(listed: int, non_null: int, *, exhaustive: bool) -> float:
     if not non_null or exhaustive:
         return 1.0
 
-    rounded = round(listed / non_null, 6)
+    rounded = bounded_ratio(listed, non_null)
 
     if rounded >= 1.0:
-        return TRUNCATED_CLAMP
+        return RATIO_CEILING
 
     return rounded
 

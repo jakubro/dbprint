@@ -156,8 +156,6 @@ def test_serve_starts_no_refresh_watcher_for_a_local_project(tmp_path: Path) -> 
 
 
 def test_docs_serve_starts_a_refresh_watcher_for_a_remote_project(bare_repo: Path) -> None:
-    pytest.importorskip("dbprint.docs")
-
     with (
         patch("dbprint.docs.serve"),
         patch("dbprint.cli.options.watch_for_refresh") as fake_watch,

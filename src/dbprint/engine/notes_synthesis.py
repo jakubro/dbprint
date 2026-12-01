@@ -15,14 +15,13 @@ from typing import Any
 from dbprint.spec.absence import Absence, column_value, read_column_field
 from dbprint.spec.classification import is_binary_type, is_integer_type
 from dbprint.spec.rejection import RejectableField
-from dbprint.spec.scope import ScanScope, list_is_complete, qualify, rows_scanned
+from dbprint.spec.scope import SCANNED_CLAUSE, ScanScope, list_is_complete, qualify, rows_scanned
 from dbprint.spec.value_text import spell_number, spell_percent
 from .context_terms import percentile_key
 from .value_list import count_of, grouped_values, value_key
 from .yaml_dumper import spell_literal
 
 
-FACT_SEPARATOR = "; "
 LIST_SEPARATOR = ", "
 NOTES_TOP_VALUES_LIMIT = 5  # entries a truncated list shows in the Notes; a spelling group is one
 UNIT_NORM_TOLERANCE = 0.001  # both norm bounds this close to 1 read as unit-normalized
@@ -147,9 +146,10 @@ def percentile_label(field: str) -> str:
 
 
 def null_share(stats: dict[str, Any], scope: ScanScope | None) -> str | None:
-    """`0.4%`, `none` or `none over the rows scanned`; None for a NOT NULL column with no nulls.
+    """`0.4%`, or `none` and `100%` - the last two `over the rows scanned` on a scoped table.
 
-    Decided on the count, since SPEC 2.2.6 lifts a non-zero rate off 0.
+    None for a NOT NULL column with no nulls. Decided on the count, since SPEC 2.2.6 lifts a
+    non-zero rate off 0.
     """
 
     null_count = column_value(stats, "null_count")
@@ -158,10 +158,14 @@ def null_share(stats: dict[str, Any], scope: ScanScope | None) -> str | None:
     if not _is_number(null_count) or not _is_number(null_rate):
         return None
 
-    if null_count == 0:
-        return qualify("none", scope) if column_value(stats, "nullable") is True else None
+    nullable = column_value(stats, "nullable") is True
 
-    return spell_percent(null_rate)
+    if null_count == 0:
+        return qualify("none", scope) if nullable else None
+
+    share = spell_percent(null_rate)
+
+    return qualify(share, scope) if nullable and null_rate >= 1 else share
 
 
 def non_null_rows(
@@ -204,6 +208,10 @@ def _qualified(fact: Rendered, scope: ScanScope | None) -> Rendered:
     return Rendered(qualify(fact.text, scope), fact.terms | {"over_the_rows_scanned"})
 
 
+def _qualified_if(fact: Rendered, every_row: bool, scope: ScanScope | None) -> Rendered:
+    return _qualified(fact, scope) if every_row else fact
+
+
 def _base_template(
     classification: str,
     stats: dict[str, Any],
@@ -223,7 +231,7 @@ def _base_template(
     """
 
     if classification == "boolean":
-        return _boolean_notes(stats, redaction)
+        return _boolean_notes(stats, redaction, scope)
 
     if classification == "categorical":
         return _categorical_notes(stats, redaction, params, scope, total)
@@ -242,7 +250,7 @@ def _base_template(
         return [
             *redacted,
             *values,
-            *_distribution_suffix(stats, total, redaction),
+            *_distribution_suffix(stats, total, redaction, scope),
             *_length_suffix(stats),
         ]
 
@@ -250,29 +258,33 @@ def _base_template(
         return _temporal_notes(stats, redaction, scope, total, rows)
 
     if classification == "numeric":
-        return _numeric_notes(stats, redaction, total, rows, key=key)
+        return _numeric_notes(stats, redaction, scope, total, rows, key=key)
 
     if classification == "text":
         return _text_notes(stats, redaction, params, scope, total, rows)
 
     if classification == "json":
-        return [_fact("json", "classification:json"), *_types_suffix(stats), *_parts_suffix(stats)]
+        return [
+            _fact("json", "classification:json"),
+            *_types_suffix(stats, scope),
+            *_parts_suffix(stats, scope),
+        ]
 
     if classification == "composite":
         return [
             _fact("composite", "classification:composite"),
-            *_parts_suffix(stats),
-            *_census(stats, rows, (("empty_count", "empty arrays", "empty_arrays"),)),
+            *_parts_suffix(stats, scope),
+            *_census(stats, rows, (("empty_count", "empty arrays", "empty_arrays"),), scope),
         ]
 
     if classification == "binary":
         return [_fact("binary", "classification:binary"), *_length_suffix(stats)]
 
     if classification == "spatial":
-        return _spatial_notes(stats)
+        return _spatial_notes(stats, scope)
 
     if classification == "vector":
-        return _vector_notes(stats)
+        return _vector_notes(stats, scope)
 
     # unsupported and any future fallback
     return [_fact(column_value(stats, "sql_type") or "unsupported")]
@@ -297,24 +309,44 @@ def _fk_note(classification: str, fk_targets: list[str] | None) -> list[Rendered
     return [_fact("FK: " + LIST_SEPARATOR.join(fk_targets), "fk", *keys)]
 
 
-def _boolean_notes(stats: dict[str, Any], redaction: str | None) -> list[Rendered]:
+def _boolean_notes(
+    stats: dict[str, Any],
+    redaction: str | None,
+    scope: ScanScope | None,
+) -> list[Rendered]:
     """True/false split, or the two group sizes when the labels were withheld.
 
     Every redaction primitive breaks the pair lookup while leaving counts intact, and
     SPEC 2.2.4 orders by count rather than value, so which size was `true` is unrecoverable.
+    A side the list does not carry reads `0` only from a complete list.
     """
 
+    complete = list_is_complete(stats)
+
     if redaction is not None:
-        return [_redacted_label(redaction), *_withheld_values(_value_entries(stats))]
+        entries = _value_entries(stats)
+        withheld = _withheld_values(entries)
+
+        return [
+            _redacted_label(redaction),
+            *(_qualified_if(fact, complete and len(entries) < 2, scope) for fact in withheld),
+        ]
 
     if read_column_field(stats, "values").state is not Absence.PRESENT:
         return [_fact("boolean", "classification:boolean")]
 
     counts = _value_counts(stats)
-    n_true = counts.get(True, counts.get("true", 0))
-    n_false = counts.get(False, counts.get("false", 0))
+    facts = []
 
-    return [_fact(f"true: {n_true}", "true"), _fact(f"false: {n_false}", "false")]
+    for side, spellings in (("true", (True, "true")), ("false", (False, "false"))):
+        listed = next((counts[key] for key in spellings if key in counts), None)
+
+        if listed is not None:
+            facts.append(_fact(f"{side}: {listed}", side))
+        elif complete:
+            facts.append(_qualified(_fact(f"{side}: 0", side), scope))
+
+    return facts or [_fact("boolean", "classification:boolean")]
 
 
 def _categorical_notes(
@@ -326,7 +358,7 @@ def _categorical_notes(
 ) -> list[Rendered]:
     entries = _value_entries(stats)
     complete = list_is_complete(stats)
-    distribution = _distribution_suffix(stats, total, redaction)
+    distribution = _distribution_suffix(stats, total, redaction, scope)
     redacted = [_redacted_label(redaction)] if redaction is not None else []
 
     if complete and (entries or read_column_field(stats, "values").state is Absence.PRESENT):
@@ -335,7 +367,7 @@ def _categorical_notes(
         return [*redacted, values, *distribution, *_length_suffix(stats)]
 
     if not entries:
-        return [*redacted, *_distinct(stats), *distribution, *_length_suffix(stats)]
+        return [*redacted, *_distinct(stats, scope), *distribution, *_length_suffix(stats)]
 
     values = _truncated_values(stats, entries, total, redaction)
 
@@ -378,8 +410,8 @@ def _temporal_notes(
             facts.append(_fact(f"P1-P99: {band}", "percentile_band"))
 
     facts += _sampled_values(stats, total, redaction)
-    facts += _census(stats, rows, (("quantized_count", "at midnight", "at_midnight"),))
-    facts += _distribution_suffix(stats, total, redaction)
+    facts += _census(stats, rows, (("quantized_count", "at midnight", "at_midnight"),), scope)
+    facts += _distribution_suffix(stats, total, redaction, scope)
 
     # No bucket means "not measured", so a column with no `freshness` block gets no verdict.
     if freshness_class:
@@ -396,6 +428,7 @@ def _temporal_notes(
 def _numeric_notes(
     stats: dict[str, Any],
     redaction: str | None = None,
+    scope: ScanScope | None = None,
     total: int | None = None,
     rows: int | None = None,
     *,
@@ -423,8 +456,9 @@ def _numeric_notes(
             ("non_finite_count", "non-finite", "non_finite"),
             *([] if whole else [("quantized_count", "whole numbers", "whole_numbers")]),
         ),
+        scope,
     )
-    distribution = _distribution_suffix(stats, total, redaction)
+    distribution = _distribution_suffix(stats, total, redaction, scope)
 
     if redaction is not None:
         facts = [_redacted_label(redaction)]
@@ -461,8 +495,8 @@ def _text_notes(
     """Top values and shape; `empty_count` needs no value list, so it reaches a prose column too."""
 
     entries = _value_entries(stats)
-    distribution = _distribution_suffix(stats, total, redaction)
-    census = _census(stats, rows, (("empty_count", "empty strings", "empty_strings"),))
+    distribution = _distribution_suffix(stats, total, redaction, scope)
+    census = _census(stats, rows, (("empty_count", "empty strings", "empty_strings"),), scope)
     length = _length_suffix(stats)
 
     if not entries:
@@ -480,10 +514,13 @@ def _text_notes(
     return [*redacted, *values, *distribution, *census, *length]
 
 
-def _distinct(stats: dict[str, Any]) -> list[Rendered]:
+def _distinct(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendered]:
     cardinality = column_value(stats, "cardinality")
 
-    return [] if cardinality is None else [_fact(f"distinct: {cardinality}", "distinct")]
+    if cardinality is None:
+        return []
+
+    return [_qualified_if(_fact(f"distinct: {cardinality}", "distinct"), cardinality == 0, scope)]
 
 
 def _sampled_values(
@@ -539,6 +576,7 @@ def _distribution_suffix(
     stats: dict[str, Any],
     total: int | None,
     redaction: str | None,
+    scope: ScanScope | None,
 ) -> list[Rendered]:
     """The shape verdict (SPEC 2.2.5), schema-required on every classification that has it.
 
@@ -557,14 +595,18 @@ def _distribution_suffix(
         return []
 
     text = f"distribution: {enum_word(distribution)}"
+    every_row = False
 
     if distribution == "dominant_value" and grouped:
         value, count, _ = grouped[0]
         shown = "withheld" if redaction is not None else spell_literal(value)
         share = f" ({spell_percent(count / total)})" if total else ""
         text += f" {shown}{share}"
+        every_row = bool(total) and count == total
 
-    return [_fact(text, "distribution", f"distribution:{distribution}")]
+    fact = _fact(text, "distribution", f"distribution:{distribution}")
+
+    return [_qualified_if(fact, every_row, scope)]
 
 
 def _complete_values(
@@ -594,6 +636,7 @@ def _census(
     stats: dict[str, Any],
     rows: int | None,
     members: tuple[tuple[str, str, str], ...],
+    scope: ScanScope | None,
 ) -> list[Rendered]:
     """Each census member present and non-zero, as its share of the non-null scanned rows.
 
@@ -607,21 +650,21 @@ def _census(
 
         if isinstance(count, int) and not isinstance(count, bool) and count:
             share = spell_percent(count / rows) if rows else spell_number(count)
-            facts.append(_fact(f"{label}: {share}", key))
+            facts.append(_qualified_if(_fact(f"{label}: {share}", key), count == rows, scope))
 
     return facts
 
 
-def _types_suffix(stats: dict[str, Any]) -> list[Rendered]:
+def _types_suffix(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendered]:
     types = column_value(stats, "types")
 
     if not isinstance(types, dict) or not types:
         return []
 
-    return [_fact(f"{name}: {spell_number(n)}") for name, n in types.items()]
+    return [_qualified(_fact(f"{name}: {spell_number(n)}"), scope) for name, n in types.items()]
 
 
-def _parts_suffix(stats: dict[str, Any]) -> list[Rendered]:
+def _parts_suffix(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendered]:
     found = column_value(stats, "parts_found")
     parts = column_value(stats, "parts")
 
@@ -631,12 +674,12 @@ def _parts_suffix(stats: dict[str, Any]) -> list[Rendered]:
     listed = len(parts) if isinstance(parts, dict) else 0
 
     if listed == found:
-        return [_fact(f"parts: {spell_number(found)}", "parts")]
+        return [_qualified_if(_fact(f"parts: {spell_number(found)}", "parts"), found == 0, scope)]
 
     return [_fact(f"parts: {spell_number(listed)} of {spell_number(found)} profiled", "parts")]
 
 
-def _vector_notes(stats: dict[str, Any]) -> list[Rendered]:
+def _vector_notes(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendered]:
     dimension = column_value(stats, "dimension")
     norm = column_value(stats, "norm")
     zero_count = column_value(stats, "zero_count")
@@ -645,7 +688,7 @@ def _vector_notes(stats: dict[str, Any]) -> list[Rendered]:
     if isinstance(dimension, dict):
         lo, hi = dimension["min"], dimension["max"]
         facts.append(
-            _fact(f"dimension: {lo}", "dimension")
+            _qualified(_fact(f"dimension: {lo}", "dimension"), scope)
             if lo == hi
             else _fact(f"mixed dimension: {lo} -> {hi}", "mixed_dimension"),
         )
@@ -653,7 +696,7 @@ def _vector_notes(stats: dict[str, Any]) -> list[Rendered]:
     if isinstance(norm, dict) and all(
         abs(norm[bound] - 1) <= UNIT_NORM_TOLERANCE for bound in ("min", "max")
     ):
-        facts.append(_fact("unit-normalized", "unit_normalized"))
+        facts.append(_qualified(_fact("unit-normalized", "unit_normalized"), scope))
 
     if isinstance(zero_count, int) and zero_count:
         facts.append(_fact(f"zero vectors: {spell_number(zero_count)}", "zero_vectors"))
@@ -661,16 +704,19 @@ def _vector_notes(stats: dict[str, Any]) -> list[Rendered]:
     return facts
 
 
-def _spatial_notes(stats: dict[str, Any]) -> list[Rendered]:
+def _spatial_notes(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendered]:
     geometry = column_value(stats, "geometry")
     facts = [_fact("spatial", "classification:spatial")]
 
     if isinstance(geometry, dict):
-        facts += [_fact(f"{k['kind']}: {spell_number(k['count'])}") for k in geometry["kinds"]]
+        facts += [
+            _qualified(_fact(f"{k['kind']}: {spell_number(k['count'])}"), scope)
+            for k in geometry["kinds"]
+        ]
 
         if srids := geometry.get("srids"):
             srid = LIST_SEPARATOR.join(str(s["srid"]) for s in srids)
-            facts.append(_fact(f"srid: {srid}", "srid"))
+            facts.append(_qualified(_fact(f"srid: {srid}", "srid"), scope))
 
     extent = column_value(stats, "extent")
 
@@ -733,7 +779,7 @@ def _withheld_values(entries: list[tuple[Any, int]]) -> list[Rendered]:
 def _candidate_key_suffix(stats: dict[str, Any], scope: ScanScope | None = None) -> list[Rendered]:
     """A suffix, not a branch: `inferred.candidate_key` (SPEC 4.2) rides every classification.
 
-    Names the exception when the ratio falls short of 1.0, so the cell does not overclaim.
+    Names the exception whenever the producer published one, so the cell does not overclaim.
     """
 
     if not column_value(stats, "inferred.candidate_key"):
@@ -893,7 +939,7 @@ def _null_suffix(stats: dict[str, Any], scope: ScanScope | None) -> list[Rendere
         _fact(
             f"nulls: {share}",
             "nulls",
-            *(["over_the_rows_scanned"] if scope and share.startswith("none") else []),
+            *(["over_the_rows_scanned"] if share.endswith(SCANNED_CLAUSE) else []),
         ),
     ]
 

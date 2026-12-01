@@ -269,6 +269,59 @@ def labels_keyed_by_email() -> MockParts:
     )
 
 
+def attrs_publishing_a_key(key: str) -> MockParts:
+    """A document key whose samples are ordinary while its value list leads with `key`."""
+
+    return MockParts(
+        candidates=(
+            PartStats(
+                path=".ref",
+                occurrences=90,
+                stats=_categorical(
+                    "VARCHAR",
+                    ((key, 60), ("acct-1", 30)),
+                    length=Length(min=6, max=40, avg=20.0, p95=40.0),
+                ),
+                samples=("acct-1", "acct-2"),
+            ),
+        ),
+        size=Length(min=1, max=1, avg=1.0, p95=1.0),
+    )
+
+
+def labels_spelling_a_key(key: str) -> MockParts:
+    """A map whose key set lists ordinary keys while a keyed sibling's path spells `key`."""
+
+    return MockParts(
+        candidates=(
+            PartStats(
+                path="[keys]",
+                occurrences=200,
+                stats=_categorical(
+                    "VARCHAR",
+                    (("unit", 100), ("origin", 100)),
+                    length=Length(min=4, max=6, avg=5.0, p95=6.0),
+                ),
+                samples=("unit", "origin"),
+            ),
+            PartStats(
+                path=member("unit"),
+                occurrences=100,
+                stats=_categorical("VARCHAR", (("kg", 100),), length=Length(2, 2, 2.0, 2.0)),
+                samples=("kg",),
+                keyed=True,
+            ),
+            PartStats(
+                path=member(key),
+                occurrences=10,
+                stats=_categorical("VARCHAR", (("kg", 10),), length=Length(2, 2, 2.0, 2.0)),
+                samples=("kg",),
+                keyed=True,
+            ),
+        ),
+    )
+
+
 def items_with_home_address() -> MockParts:
     """An array of records each holding a `home_address` record of two text fields."""
 

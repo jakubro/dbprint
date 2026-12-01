@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 
-Family = Literal["shape", "data"]
 Artifact = Literal[
     "manifest",
     "statistics",
@@ -231,17 +230,6 @@ SHAPE_CHANGE_KINDS = (
     frozenset(k for r in FIELD_RULES.values() if isinstance(r, Shape) for k in r.kinds)
     | LIVE_ONLY_SHAPE_KINDS
 )
-
-
-def family_of(kind: str) -> Family:
-    """The drift family of a diff change kind; KeyError for a kind no rule names."""
-
-    if kind in DATA_CHANGE_KINDS:
-        return "data"
-    elif kind in SHAPE_CHANGE_KINDS:
-        return "shape"
-    else:
-        raise KeyError(kind)
 
 
 def rule_for(artifact: Artifact, path: str) -> Rule:

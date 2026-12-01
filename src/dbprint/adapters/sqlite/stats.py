@@ -2,14 +2,14 @@
 steer Phase B, the engine re-applies SPEC 3.2 independently, and both MUST converge.
 
 SQLite has no percentile aggregate in every build and no seeded sample clause, so percentiles
-read a ranked derived table and a draw is a registered hash of the table's seed and the row.
+read a ranked derived table and a draw is a registered hash of the table's seed and the row's
+rowid, or of its column values where the object has no rowid to read.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal
 
@@ -23,6 +23,7 @@ from dbprint.spec.classification import (
 )
 from dbprint.spec.distribution import summarize as summarize_frequencies
 from dbprint.spec.rounding import measured_value, round_statistic
+from dbprint.spec.temporal_age import elapsed_days
 from . import introspect
 from .connection import DIALECT, Cursor, exec_query
 from .rendering import finite_value, instant, render_text, render_value
@@ -62,7 +63,7 @@ from ..base import (
     value_list_from_rows,
     whole_temporal_block,
 )
-from ..identifiers import SOURCE_ALIAS, Identity, quote, quote_path, source_column
+from ..identifiers import SOURCE_ALIAS, Identity, qualified, quote, quote_path, source_column
 from ..sql_layout import derived, indented, listed, select_from
 from ..statements import column_alias
 
@@ -160,9 +161,13 @@ def table_source(identity: Identity, scope: TableScope | None) -> str:
 
 
 def row_key(identity: Identity, alias: str | None = None) -> str:
-    """Every column's value spelled with its storage class, joined - what a row's draw hashes."""
+    """What a row's draw hashes: its rowid, else every column's value spelled with its storage class."""
 
     prefix = f"{alias}." if alias else ""
+
+    if identity.rowid:
+        return prefix + quote(identity.rowid, DIALECT)
+
     quoted = [prefix + quote(name, DIALECT) for name in identity.columns.values()]
 
     return " || ',' || ".join(f"QUOTE({column})" for column in quoted) or "NULL"
@@ -257,7 +262,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"JSON_TYPE({operand})",
     null_name="null",
     general="JSON",
-    object_name="object",
     array_name="array",
     key_sql_type="TEXT",
     names=frozenset({"json", "jsonb", "object", "array"}),
@@ -406,6 +410,7 @@ def materialize(cursor: Cursor, identity: Identity, scope: TableScope) -> TableS
 
     name = materialized_name(identity.fqn)
     target = quote_path(("temp", name), DIALECT)
+    declared = introspect.declared_columns(cursor, identity)
     definitions = [
         " ".join(
             part
@@ -416,13 +421,20 @@ def materialize(cursor: Cursor, identity: Identity, scope: TableScope) -> TableS
             )
             if part
         )
-        for col in introspect.declared_columns(cursor, identity)
+        for col in declared
     ]
     strict = " STRICT" if introspect.is_strict(cursor, identity) else ""
     exec_query(cursor, f"CREATE TABLE {target} ({', '.join(definitions)}){strict}")
+    names, selected = "", f"{SOURCE_ALIAS}.*"
+
+    if identity.rowid:
+        rowid = quote(identity.rowid, DIALECT)
+        names = f" ({', '.join([rowid, *(quote(col.name, DIALECT) for col in declared)])})"
+        selected = f"{qualified(rowid)}, {selected}"
+
     exec_query(
         cursor,
-        f"INSERT INTO {target} SELECT {SOURCE_ALIAS}.* FROM {identity.quoted()} {SOURCE_ALIAS} "
+        f"INSERT INTO {target}{names} SELECT {selected} FROM {identity.quoted()} {SOURCE_ALIAS} "
         f"WHERE DBPRINT_DRAW({statements.table_seed(identity)}, "
         f"{row_key(identity, SOURCE_ALIAS)}) < {scope.sample}",
     )
@@ -447,11 +459,35 @@ def _source(identity: Identity, scope: TableScope | None, seed: int) -> str:
     elif scope.materialized is not None:
         return f"{quote_path(('temp', scope.materialized), DIALECT)} {SOURCE_ALIAS}"
     elif scope.sample is not None:
-        drawn = f"DBPRINT_DRAW({seed}, {row_key(identity)}) < {scope.sample}"
-
-        return derived(f"SELECT * FROM {base} WHERE {drawn}", SOURCE_ALIAS)
+        return _wrapped(
+            identity,
+            f"DBPRINT_DRAW({seed}, {row_key(identity, base)}) < {scope.sample}",
+        )
     else:
-        return derived(f"SELECT * FROM {base} WHERE {scope.filter}", SOURCE_ALIAS)
+        return _wrapped(identity, f"{scope.filter}")
+
+
+def _wrapped(identity: Identity, predicate: str) -> str:
+    base = identity.quoted()
+
+    if not identity.rowid:
+        return derived(f"SELECT * FROM {base} WHERE {predicate}", SOURCE_ALIAS)
+
+    rowid = quote(identity.rowid, DIALECT)
+    table_rowid = quote_path((*identity.addressed, identity.rowid), DIALECT)
+
+    return derived(
+        f"""
+        SELECT
+          {table_rowid} AS {rowid},
+          *
+        FROM
+          {base}
+        WHERE
+          {indented(predicate, 10)}
+        """,
+        SOURCE_ALIAS,
+    )
 
 
 def _published_lengths(
@@ -869,19 +905,12 @@ def _comparable(col: ColumnMeta) -> str:
         return cn
 
 
-def _span_days(low: str, high: str) -> int:
+def _span_days(low: str, high: str) -> int | None:
     """Whole days elapsed, read in Python since `JULIANDAY` rounds to the millisecond."""
 
-    try:
-        return max(0, (_instant(high) - _instant(low)).days)
-    except ValueError:
-        return 0
+    days = elapsed_days(low.strip(), high.strip())
 
-
-def _instant(text: str) -> datetime:
-    parsed = datetime.fromisoformat(text.strip())
-
-    return parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
+    return None if days is None else max(0, days)
 
 
 def _is_unsupported(sql_type: str) -> bool:

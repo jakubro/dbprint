@@ -4,19 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import yaml
 
 from dbprint.spec.artifacts import declared_artifacts, walkable_tables
 from dbprint.spec.classification import compute_cardinality_ratio, compute_fanout_avg
+from dbprint.spec.rounding import bounded_ratio
 from dbprint.spec.sketch import K as SKETCH_K
-from dbprint.spec.sketch import (
-    answerable_count,
-    answerable_subset_containment,
-    decode_sketch,
-    estimate_intersection,
-)
+from dbprint.spec.sketch import answerable_subset_containment, decode_sketch
 from .issue import Issue
 from .progress import TableSink
 from .schema_validation import relationships_schema
@@ -31,6 +27,9 @@ MIRRORED_FIELDS = frozenset(
     (set(relationships_schema()["$defs"]["RefersTo"]["properties"]) - REFERS_TO_ADDRESS)
     & (set(relationships_schema()["$defs"]["ReferencedBy"]["properties"]) - REFERENCED_BY_ADDRESS),
 )
+
+MEASURED_MIN_COMPARED = 400
+MEASURED_MIN_CONTAINMENT = 0.95
 
 
 def check_entry(data: Any, path: str, tbl_fqn: str) -> list[Issue]:
@@ -387,8 +386,9 @@ def check_observed_arithmetic(
     *,
     on_table: TableSink | None = None,
 ) -> list[Issue]:
-    """SPEC 2.3.10: an `observed` block must recompute to what its two endpoints measured.
+    """SPEC 2.3.10/2.3.11: an `observed` block must recompute to what its two endpoints measured.
 
+    A `detection: measured` entry must also clear the floor its own `observed` block states.
     Walks `refers_to` only (mirrors are held to it) and reads both endpoints' `statistics.yaml`.
     """
 
@@ -423,21 +423,109 @@ def check_observed_arithmetic(
         rel = str(rel_path.relative_to(print_root))
 
         for i, entry in enumerate(rel_data.get("refers_to", []) or []):
-            if not isinstance(entry, dict) or not isinstance(entry.get("observed"), dict):
+            if not isinstance(entry, dict):
                 continue
 
-            issues.extend(
-                _check_observed_entry(
-                    entry["observed"],
-                    entry,
-                    source_stats,
-                    tables,
-                    print_root,
-                    f"{rel}::refers_to[{i}].observed",
-                ),
-            )
+            if isinstance(entry.get("observed"), dict):
+                issues.extend(
+                    _check_observed_entry(
+                        entry["observed"],
+                        entry,
+                        source_stats,
+                        tables,
+                        print_root,
+                        f"{rel}::refers_to[{i}].observed",
+                    ),
+                )
+
+            if entry.get("detection") == "measured":
+                issues.extend(
+                    _check_measured_floor(
+                        entry,
+                        source_stats,
+                        tables,
+                        print_root,
+                        f"{rel}::refers_to[{i}]",
+                    ),
+                )
 
     return issues
+
+
+def _check_measured_floor(
+    entry: dict[str, Any],
+    source_stats: dict[str, Any],
+    tables: dict[str, dict[str, Any]],
+    print_root: Path,
+    where: str,
+) -> list[Issue]:
+    observed = entry.get("observed")
+    observed = observed if isinstance(observed, dict) else {}
+    containment = observed.get("containment")
+    compared = observed.get("answerable_count")
+
+    if not _is_number(containment):
+        measured = False
+    elif (
+        _is_number(compared)
+        and compared >= MEASURED_MIN_COMPARED
+        and containment >= MEASURED_MIN_CONTAINMENT
+    ):
+        measured = True
+    else:
+        measured = containment == 1.0 and _both_exhaustive(entry, source_stats, tables, print_root)  # noqa: RUF069 - SPEC 2.3.11 demands exactly 1.0
+
+    if measured:
+        return []
+
+    return [
+        Issue(
+            where,
+            "relationships.measured-edge-below-floor",
+            "error",
+            f"a measured edge carries containment={containment!r} and answerable_count="
+            f"{compared!r}; §2.3.11 requires both sketches exhaustive and containment exactly "
+            f"1.0, or answerable_count of at least {MEASURED_MIN_COMPARED} and containment of at "
+            f"least {MEASURED_MIN_CONTAINMENT}.",
+            "§2.3.11",
+        ),
+    ]
+
+
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _both_exhaustive(
+    entry: dict[str, Any],
+    source_stats: dict[str, Any],
+    tables: dict[str, dict[str, Any]],
+    print_root: Path,
+) -> bool:
+    column = entry.get("column")
+    target_column = entry.get("target_column")
+    target_entry = tables.get(entry.get("target_table", ""))
+
+    if not isinstance(column, list) or len(column) != 1:
+        return False
+
+    if not isinstance(target_column, list) or len(target_column) != 1 or target_entry is None:
+        return False
+
+    target_artifacts = declared_artifacts(target_entry)
+
+    if "statistics" not in target_artifacts:
+        return False
+
+    target_stats = _load_mapping(
+        print_root / target_entry.get("path", "") / target_artifacts["statistics"],
+    )
+    sketches = [
+        _decode_sketch_field(((stats or {}).get("columns") or {}).get(name, {}).get("sketch"))
+        for stats, name in ((source_stats, column[0]), (target_stats, target_column[0]))
+    ]
+
+    return all(sketch is not None and len(sketch) < SKETCH_K for sketch in sketches)
 
 
 def _load_mapping(path: Path) -> dict[str, Any] | None:
@@ -548,113 +636,89 @@ def _check_observed_entry(
 
     src_sketch = _decode_sketch_field(src_col.get("sketch"))
     tgt_sketch = _decode_sketch_field(tgt_col.get("sketch"))
+    result = (
+        answerable_subset_containment(src_sketch, tgt_sketch)
+        if src_sketch is not None and tgt_sketch is not None
+        else None
+    )
 
-    if src_sketch is not None and tgt_sketch is not None:
-        # With a sketch on both endpoints, target_coverage is sketch-measured and containment
-        # exists only here (SPEC 2.3.10). An exhaustive child reads its own answerable subset
-        # (SPEC 2.2.14); recomputing through the producer's scale-up would compare it against
-        # itself, so operands are read here instead - a producer bug stays visible.
-        if len(src_sketch) < SKETCH_K:
-            result = answerable_subset_containment(src_sketch, tgt_sketch)
-
-            if result is None:
-                # No answerable evidence either way - target_coverage falls back to the
-                # cardinality-derived baseline (SPEC 2.3.10's else arm), containment absent.
-                expected_containment = None
-                expected_answerable_count = None
-                expected_coverage = compute_cardinality_ratio(src_cardinality, tgt_cardinality)
-            else:
-                ratio, expected_answerable_count = result
-                expected_containment = min(1.0, round(ratio, 6))
-                expected_coverage = min(
-                    1.0,
-                    round(round(ratio * src_cardinality) / tgt_cardinality, 6),
-                )
-        else:
-            intersection = estimate_intersection(src_sketch, tgt_sketch)
-            expected_coverage = min(1.0, round(intersection / tgt_cardinality, 6))
-            expected_containment = min(1.0, round(intersection / src_cardinality, 6))
-            expected_answerable_count = answerable_count(src_sketch, tgt_sketch)
-
-        if observed.get("target_coverage") != expected_coverage:
-            issues.append(
-                Issue(
-                    where,
-                    "relationships.observed-coverage-mismatch",
-                    "error",
-                    f"target_coverage={observed.get('target_coverage')!r} does not match "
-                    f"the sketch-measured estimate {expected_coverage!r} from the two "
-                    "endpoints' own sketches.",
-                    "§2.3.10",
-                ),
-            )
-
-        if expected_containment is None:
-            # SPEC 2.3.10: an empty answerable subset licenses no containment, exact or
-            # estimated - publishing one is a defect on its own footing, not a mismatch.
-            if observed.get("containment") is not None:
-                issues.append(
-                    Issue(
-                        where,
-                        "relationships.observed-containment-forbidden",
-                        "error",
-                        f"containment={observed.get('containment')!r} is published, but the "
-                        "answerable subset between the two endpoints' sketches is empty - "
-                        "§2.3.10 forbids the field here.",
-                        "§2.3.10",
-                    ),
-                )
-        elif observed.get("containment") != expected_containment:
-            issues.append(
-                Issue(
-                    where,
-                    "relationships.observed-containment-mismatch",
-                    "error",
-                    f"containment={observed.get('containment')!r} does not match the "
-                    f"sketch-measured estimate {expected_containment!r} from the two "
-                    "endpoints' own sketches.",
-                    "§2.3.10",
-                ),
-            )
-
-        if observed.get("answerable_count") != expected_answerable_count:
-            if expected_answerable_count is None:
-                detail = (
-                    f"answerable_count={observed.get('answerable_count')!r} is published, "
-                    "but the answerable subset between the two endpoints' sketches is "
-                    "empty - §2.3.10 forbids the field here."
-                )
-            else:
-                detail = (
-                    f"answerable_count={observed.get('answerable_count')!r} does not match "
-                    f"{expected_answerable_count!r}, the count of the referencing column's "
-                    "own retained hashes below the shared threshold (§2.2.14)."
-                )
-
-            issues.append(
-                Issue(
-                    where,
-                    "relationships.observed-answerable-count-mismatch",
-                    "error",
-                    detail,
-                    "§2.3.10",
-                ),
-            )
+    if result is None:
+        expected_containment = None
+        expected_answerable_count = None
+        expected_coverage = min(1.0, compute_cardinality_ratio(src_cardinality, tgt_cardinality))
+        coverage_basis = (
+            f"the cardinality ratio {expected_coverage!r} from the two endpoints' own statistics"
+        )
     else:
-        expected_coverage = compute_cardinality_ratio(src_cardinality, tgt_cardinality)
+        ratio, expected_answerable_count = result
+        expected_containment = min(1.0, round(ratio, 6))
+        expected_coverage = min(
+            1.0,
+            bounded_ratio(round(ratio * src_cardinality), tgt_cardinality),
+        )
+        coverage_basis = f"the sketch-measured estimate {expected_coverage!r} from the two endpoints' own sketches"
 
-        if observed.get("target_coverage") != expected_coverage:
+    if observed.get("target_coverage") != expected_coverage:
+        issues.append(
+            Issue(
+                where,
+                "relationships.observed-coverage-mismatch",
+                "error",
+                f"target_coverage={observed.get('target_coverage')!r} does not match "
+                f"{coverage_basis}.",
+                "§2.3.10",
+            ),
+        )
+
+    if expected_containment is None:
+        if observed.get("containment") is not None:
             issues.append(
                 Issue(
                     where,
-                    "relationships.observed-coverage-mismatch",
+                    "relationships.observed-containment-forbidden",
                     "error",
-                    f"target_coverage={observed.get('target_coverage')!r} does not match "
-                    f"the cardinality ratio {expected_coverage!r} from the two endpoints' "
-                    "own statistics.",
+                    f"containment={observed.get('containment')!r} is published, but no hash was "
+                    "compared between the two endpoints' sketches - §2.3.10 forbids the "
+                    "field here.",
                     "§2.3.10",
                 ),
             )
+    elif observed.get("containment") != expected_containment:
+        issues.append(
+            Issue(
+                where,
+                "relationships.observed-containment-mismatch",
+                "error",
+                f"containment={observed.get('containment')!r} does not match the "
+                f"matched-over-compared rate {expected_containment!r} from the two "
+                "endpoints' own sketches.",
+                "§2.3.10",
+            ),
+        )
+
+    if observed.get("answerable_count") != expected_answerable_count:
+        if expected_answerable_count is None:
+            detail = (
+                f"answerable_count={observed.get('answerable_count')!r} is published, but no "
+                "hash was compared between the two endpoints' sketches - §2.3.10 forbids "
+                "the field here."
+            )
+        else:
+            detail = (
+                f"answerable_count={observed.get('answerable_count')!r} does not match "
+                f"{expected_answerable_count!r}, the count of the referencing column's "
+                "own retained hashes below the shared threshold (§2.2.14)."
+            )
+
+        issues.append(
+            Issue(
+                where,
+                "relationships.observed-answerable-count-mismatch",
+                "error",
+                detail,
+                "§2.3.10",
+            ),
+        )
 
     if "coherent" in observed:
         expected_coherent = src_cardinality <= tgt_cardinality

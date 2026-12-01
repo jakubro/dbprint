@@ -64,6 +64,8 @@ _CENSUS_COLUMNS_PER_STATEMENT = 300
 
 DEFAULT_COLLATION = "binary"
 
+_ROWID_NAMES = ("rowid", "_rowid_", "oid")
+
 
 def list_tables(cursor: Cursor, include: list[str], exclude: list[str]) -> list[_Candidate]:
     """Enumerate tables, views and virtual tables in scope, filtered by selectors - a virtual
@@ -94,6 +96,44 @@ def list_tables(cursor: Cursor, include: list[str], exclude: list[str]) -> list[
     ]
 
     return select_tables(candidates, include, exclude)
+
+
+def without_rowid(cursor: Cursor) -> frozenset[str]:
+    """The FQN of every `WITHOUT ROWID` table, which has no rowid to draw on."""
+
+    rows = exec_query(
+        cursor,
+        """
+        SELECT
+          tbl.schema,
+          tbl.name
+        FROM
+          PRAGMA_TABLE_LIST() tbl
+        WHERE
+          tbl.wr = 1
+        """,
+    ).fetchall()
+
+    return frozenset(join_fqn([fold(str(db)), fold(str(name))]) for db, name in rows)
+
+
+def rowid_name(cursor: Cursor, identity: Identity) -> str | None:
+    """The first of `rowid`, `_rowid_` and `oid` that no column, hidden ones included, takes."""
+
+    schema, table = identity.parts
+    rows = exec_query(
+        cursor,
+        """
+        SELECT
+          col.name
+        FROM
+          PRAGMA_TABLE_XINFO(?, ?) col
+        """,
+        (table, schema),
+    ).fetchall()
+    taken = {fold(name) for (name,) in rows}
+
+    return next((name for name in _ROWID_NAMES if name not in taken), None)
 
 
 def columns(cursor: Cursor, identity: Identity) -> list[ColumnMeta]:
@@ -521,7 +561,7 @@ def _gate_predicate(cn: str, family: str | None) -> str:
     elif family == "temporal":
         return (
             f"TYPEOF({cn}) = 'text' AND {cn} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' "
-            f"AND JULIANDAY({cn}) IS NOT NULL"
+            f"AND JULIANDAY({cn}) IS NOT NULL AND DBPRINT_ISO({cn}) IS NOT NULL"
         )
     elif family == "json":
         jsonb = (

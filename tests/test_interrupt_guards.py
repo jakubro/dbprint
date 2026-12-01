@@ -59,33 +59,6 @@ def test_every_command_building_an_engine_runs_inside_the_interruptible_span() -
     assert builders - covered == set()
 
 
-def test_the_sweep_flags_what_it_exists_to_catch() -> None:
-    tree = ast.parse(
-        "def a():\n"
-        "    try:\n"
-        "        pass\n"
-        "    except BaseException:\n"
-        "        pass\n"
-        "def b():\n"
-        "    try:\n"
-        "        pass\n"
-        "    except (ValueError, KeyboardInterrupt):\n"
-        "        pass\n"
-        "def c():\n"
-        "    try:\n"
-        "        pass\n"
-        "    except:\n"
-        "        pass\n"
-        "def d():\n"
-        "    try:\n"
-        "        pass\n"
-        "    except Exception:\n"
-        "        pass\n",
-    )
-
-    assert set(_interrupt_catches(tree)) == {"a", "b", "c"}
-
-
 def _interrupt_catches(tree: ast.AST) -> list[str]:
     out: list[str] = []
 

@@ -202,7 +202,8 @@ TERMS: Mapping[str, Term] = {
     "false": Term("false", "rows holding false", "values"),
     "range": Term(
         "range",
-        "the true lowest -> highest value, with the days between them on a temporal column",
+        "lowest -> highest value, with the days between them on a temporal column; a numeric "
+        "bound is rounded outward, so it can sit just beyond the extreme value but never inside it",
         "range.min, range.max, range.span_days",
     ),
     "percentile_band": Term(
@@ -353,8 +354,16 @@ TERMS: Mapping[str, Term] = {
         "occurrences",
     ),
     "srid": Term("srid", "the spatial reference systems the geometries carry", "geometry.srids"),
-    "extent_x": Term("extent x", "lowest -> highest x coordinate", "extent.min_x, extent.max_x"),
-    "extent_y": Term("extent y", "lowest -> highest y coordinate", "extent.min_y, extent.max_y"),
+    "extent_x": Term(
+        "extent x",
+        "lowest -> highest x coordinate, rounded outward",
+        "extent.min_x, extent.max_x",
+    ),
+    "extent_y": Term(
+        "extent y",
+        "lowest -> highest y coordinate, rounded outward",
+        "extent.min_y, extent.max_y",
+    ),
     "dimension": Term("dimension", "every vector's dimension", "dimension"),
     "mixed_dimension": Term(
         "mixed dimension",

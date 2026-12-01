@@ -16,8 +16,6 @@ from dbprint.adapters.statements import scoped_estimate
 class TestSeededSample:
     """Every statement in one table's profile reads the same rows, or none do."""
 
-    SEED = 12345
-
     def test_two_tables_draw_independently(self) -> None:
         left = seed_from_fqn("garden.seedbank.accession", 2**31)
         right = seed_from_fqn("garden.seedbank.germination_trial", 2**31)

@@ -1,0 +1,17 @@
+{
+  "extends": ["./harness/biome.json"],
+  "files": {
+    "includes": [
+      "site/**/*.{mjs,ts}",
+      "site/*.json",
+      "e2e/*.ts",
+      "e2e/*.json",
+      "!site/package-lock.json",
+      "!e2e/package-lock.json",
+      "!**/harness",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/.astro"
+    ]
+  }
+}

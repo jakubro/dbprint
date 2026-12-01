@@ -67,6 +67,8 @@ def test_exact_decimals_survive_every_substrate(
     assert stock.range is not None
     assert (stock.range.min, stock.range.max) == (_STOCK_BASE, _STOCK_BASE + _ROWS - 1)
     assert stock.sum == sum(_STOCK_BASE + i for i in range(_ROWS))
+    assert stats["mass"].range is not None
+    assert (stats["mass"].range.min, stats["mass"].range.max) == (1, Decimal("1.000001"))
 
     written = dump_yaml({name: listed[name] for name in ("accession_id", "mass", "grade")})
     assert yaml.load(written, Loader=_DigitLoader) == {

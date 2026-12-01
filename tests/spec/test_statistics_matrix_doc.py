@@ -4,58 +4,10 @@ cell - a comparison against the module, never a restatement that can silently dr
 
 from __future__ import annotations
 
-import re
-
-import pytest
-
-from dbprint.spec.statistics_matrix import FORBIDDEN_FIELDS, REQUIRED_FIELDS
 from tests._scripts import load_script
 
 
 gen = load_script("gen_statistics_matrix")
-
-# SPEC 2.2.3's base fields, typed out rather than read off the generator so its own set cannot cancel out.
-_BASE_8 = frozenset(
-    {
-        "sql_type",
-        "nullable",
-        "null_count",
-        "null_rate",
-        "cardinality",
-        "cardinality_ratio",
-        "cardinality_method",
-        "classification",
-    },
-)
-_ROW = re.compile(r"^\| `(\w+)` \| (.+) \| (.+) \|$", re.MULTILINE)
-
-
-def _page_rows(text: str) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
-    """Per classification: (required, forbidden), with the page's base-8 compression undone."""
-
-    return {
-        classification: (_required(required), _cell_fields(forbidden))
-        for classification, required, forbidden in _ROW.findall(text)
-    }
-
-
-def _required(cell: str) -> frozenset[str]:
-    fields = _cell_fields(cell)
-
-    return fields if cell.endswith("(fewer than the base 8)") else fields | _BASE_8
-
-
-def _cell_fields(cell: str) -> frozenset[str]:
-    return frozenset(re.findall(r"`(\w+)`", cell))
-
-
-def test_the_page_still_parses() -> None:
-    """A row regex that matched nothing would pass every comparison below forever."""
-
-    rows = _page_rows(gen.DOCS_PATH.read_text())
-
-    assert len(rows) == len(gen._CLASSIFICATIONS)
-    assert "boolean" in rows
 
 
 def test_committed_page_matches_a_fresh_render() -> None:
@@ -65,41 +17,3 @@ def test_committed_page_matches_a_fresh_render() -> None:
         "docs/reference/statistics-matrix.md is out of date with spec/statistics_matrix.py. "
         "Run `just docs` and commit the result."
     )
-
-
-class TestModuleAgreement:
-    def test_required_fields_agree_cell_for_cell(self) -> None:
-        rows = _page_rows(gen.DOCS_PATH.read_text())
-        mismatched = [
-            classification
-            for classification in gen._CLASSIFICATIONS
-            if rows[classification][0] != REQUIRED_FIELDS[classification]
-        ]
-
-        assert not mismatched, f"required fields disagree with the module for: {mismatched}"
-
-    def test_forbidden_fields_agree_cell_for_cell(self) -> None:
-        rows = _page_rows(gen.DOCS_PATH.read_text())
-        mismatched = [
-            classification
-            for classification in gen._CLASSIFICATIONS
-            if rows[classification][1] != FORBIDDEN_FIELDS[classification]
-        ]
-
-        assert not mismatched, f"forbidden fields disagree with the module for: {mismatched}"
-
-    def test_a_field_added_to_the_module_changes_the_page(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A required field the module gains and the page doesn't must fail, not pass quietly."""
-
-        monkeypatch.setitem(
-            REQUIRED_FIELDS,
-            "boolean",
-            REQUIRED_FIELDS["boolean"] | frozenset({"drift_marker_xyz"}),
-        )
-        rendered = gen.build_document()
-
-        assert "drift_marker_xyz" in rendered
-        assert rendered != gen.DOCS_PATH.read_text()

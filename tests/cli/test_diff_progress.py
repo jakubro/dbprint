@@ -66,18 +66,6 @@ class _CleanAdapter(MockAdapter):
         super().__init__(_fixture())
 
 
-class _ConnectFailsAdapter(MockAdapter):
-    """`connect()` raises for every connection - standing in for EXIT_CONNECTION."""
-
-    REQUIRED_KEYS = ("host", "port", "database", "user", "password")
-
-    def __init__(self, _credentials: dict[str, str], **_options: object) -> None:
-        super().__init__(_fixture())
-
-    def connect(self) -> None:
-        raise RuntimeError("could not connect to host")
-
-
 def _seed_baseline(tmp_path: Path, connection: str) -> None:
     """A committed `fixture.shape_probe` baseline - the print's real 5-column table."""
 

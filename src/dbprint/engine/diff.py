@@ -21,7 +21,13 @@ from dbprint.spec.drift import (
     column_field_rule,
 )
 from dbprint.spec.profile import COLUMN_FIELDS_OF
-from dbprint.spec.redaction import NOT_COMPARED_UNDER_REDACTION, is_redacted
+from dbprint.spec.redaction import (
+    GOVERNED_LITERAL_FIELDS,
+    NOT_COMPARED_UNDER_REDACTION,
+    governed_literals,
+    is_redacted,
+)
+from dbprint.spec.secret_formats import holds_secret
 from dbprint.spec.v1 import FORMAT_VERSION
 
 
@@ -74,6 +80,7 @@ class TableState:
 
     A field is None where the v1 print keeps it only in DDL (columns/indexes/comments), and a
     comparison skips any pair with a None side, so events need structured data from both.
+    `columns` and `statistics` are also None for a side whose scan read no row (SPEC 2.6.10).
     """
 
     fqn: str
@@ -246,8 +253,8 @@ def compute(
             or before.catalog_only
             or after.catalog_only
         ):
-            # A scoped table that emitted nothing was never compared on absolute counts
-            # (SPEC 2.2.8); a catalog_only one (SPEC 2.2.15) measured nothing. Both unevaluated.
+            # A scoped table that emitted nothing was never compared on absolute counts (SPEC 2.2.8);
+            # a catalog_only one (SPEC 2.2.15) or a scan that read no row (SPEC 2.2.7) measured nothing.
             unevaluated_table_fqns.add(fqn)
 
     summary = _summarize(
@@ -902,12 +909,12 @@ def _diff_statistics(
     """
 
     out: list[dict[str, Any]] = []
-    shared_cols = sorted(set(before_cols) & set(after_cols))
+    shared_cols = sorted(set(before_cols) & set(after_cols) & set(before_stats) & set(after_stats))
     off = frozenset(field for name in disabled for field in COLUMN_FIELDS_OF.get(name, ()))
 
     for col in shared_cols:
-        b = before_stats.get(col, {})
-        a = after_stats.get(col, {})
+        b = before_stats[col]
+        a = after_stats[col]
         rederived = bool(flipped)
         out.extend(
             _diff_one_column_stats(fqn, col, b, a, scoped=scoped, off=off, rederived=rederived),
@@ -1037,6 +1044,14 @@ def _diff_one_column_stats(
     # Either side, not both: a hydrated baseline carries whatever primitive and salt wrote it, so
     # which of the two still holds a plain literal is not a fact the comparison can establish.
     redacted = is_redacted(before) or is_redacted(after)
+    # A baseline's literal was judged by an earlier run or by none, so the target's verdict
+    # cannot vouch for it: either side holding a secret keeps all three fields out of the diff.
+    secret = any(
+        isinstance(literal, str) and holds_secret(literal)
+        for side in (before, after)
+        for literals in governed_literals(side).values()
+        for literal in literals
+    )
 
     # A descent switched off on one side leaves a nested column `unsupported` there, every
     # descent-derived count with it: the two sides describe different columns.
@@ -1090,6 +1105,9 @@ def _diff_one_column_stats(
             continue
 
         if redacted and head in _REDACTED_EXCLUDED_STATS:
+            continue
+
+        if secret and head in GOVERNED_LITERAL_FIELDS:
             continue
 
         if approximate and path in _APPROXIMATE_EXCLUDED_STATS:

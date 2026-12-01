@@ -120,6 +120,20 @@ class TestUnitSelection:
 
         assert payload["timeline"]["unit"] == unit
 
+    def test_an_anchor_bound_naming_no_instant_buckets_by_month_whatever_its_span(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        payload = _generate(
+            tmp_path,
+            {"created_at": ("timestamp", 0, 200)},
+            spans={"created_at": 3},
+            maxima={"created_at": "infinity"},
+            timeline_buckets={"created_at": (("2024-01-01T00:00:00", 5), ("infinity", 2))},
+        )
+
+        assert payload["timeline"]["unit"] == "month"
+
 
 class TestBucketsAndCoverage:
     @pytest.mark.parametrize(
@@ -211,6 +225,7 @@ def _generate(
     timeline_buckets: dict[str, tuple[tuple[str, int], ...]] | None = None,
     physical_layout: PhysicalLayout | None = None,
     spans: dict[str, int | None] | None = None,
+    maxima: dict[str, str] | None = None,
     redact: tuple[RedactRule, ...] = (),
     sample: float | None = None,
     compute_timeline: bool = True,
@@ -238,6 +253,7 @@ def _generate(
         timeline_buckets=timeline_buckets,
         physical_layout=physical_layout,
         spans=spans,
+        maxima=maxima or {},
     )
     Engine(MockAdapter(fixture), conn, tmp_path).generate()
 
@@ -257,6 +273,7 @@ def _fixture(
     timeline_buckets: dict[str, tuple[tuple[str, int], ...]] | None,
     physical_layout: PhysicalLayout | None,
     spans: dict[str, int | None] | None,
+    maxima: dict[str, str],
 ) -> dict[str, MockTable]:
     spans = spans or {}
 
@@ -265,6 +282,7 @@ def _fixture(
         null_count: int,
         cardinality: int,
         span_days: int | None,
+        maximum: str,
     ) -> ColumnStats:
         is_temporal = sql_type in _TEMPORAL_TYPES
 
@@ -277,14 +295,20 @@ def _fixture(
             cardinality_ratio=cardinality / row_count if row_count else 0.0,
             cardinality_method="exact",
             range=(
-                Range(min="2024-01-01T00:00:00Z", max="2024-02-01T00:00:00Z", span_days=span_days)
+                Range(min="2024-01-01T00:00:00Z", max=maximum, span_days=span_days)
                 if is_temporal
                 else None
             ),
         )
 
     stats = {
-        name: _column(sql_type, null_count, cardinality, spans.get(name, 900))
+        name: _column(
+            sql_type,
+            null_count,
+            cardinality,
+            spans.get(name, 900),
+            maxima.get(name, "2024-02-01T00:00:00Z"),
+        )
         for name, (sql_type, null_count, cardinality) in columns_spec.items()
     }
 

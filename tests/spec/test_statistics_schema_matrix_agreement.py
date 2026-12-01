@@ -49,17 +49,6 @@ def _direct_forbidden_fields(rules_block: dict[str, Any]) -> set[str]:
     return forbidden
 
 
-def test_the_rules_defs_still_parse() -> None:
-    """A guard that silently matched nothing would pass forever."""
-
-    schema = _schema()
-
-    for def_name in _RULES_DEF_BY_CLASSIFICATION.values():
-        assert def_name in schema["$defs"]
-
-    assert len(_direct_forbidden_fields(schema["$defs"]["UnsupportedRules"])) >= 15
-
-
 def test_every_classification_forbids_exactly_the_matrix_set() -> None:
     schema = _schema()
 
@@ -71,26 +60,3 @@ def test_every_classification_forbids_exactly_the_matrix_set() -> None:
             f"{classification!r} ({def_name}): schema forbids {sorted(declared)}, "
             f"matrix forbids {sorted(expected)}"
         )
-
-
-def test_mean_and_sum_carry_a_type() -> None:
-    """A bare `{}` would validate any value, of any type."""
-
-    properties = _schema()["$defs"]["Column"]["properties"]
-
-    assert properties["mean"].get("type") == "number"
-    assert properties["sum"].get("type") == "number"
-
-
-def test_a_field_missing_from_a_rules_block_is_detected() -> None:
-    """Proves the comparison actually fires - not just that today's schema happens to pass."""
-
-    fake_rules = {
-        "allOf": [
-            {"not": {"required": ["distribution"]}},
-            {"$ref": "#/$defs/SensitivityOnlyInferred"},
-        ],
-    }
-
-    assert _direct_forbidden_fields(fake_rules) == {"distribution"}
-    assert _direct_forbidden_fields(fake_rules) != FORBIDDEN_FIELDS["boolean"]

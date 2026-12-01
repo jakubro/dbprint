@@ -1,7 +1,8 @@
 """Sensitivity detection per SPEC v1, section 4.4.
 
 `detect(column_name, values, assigned=...)` returns the category of must-not-leave-the-database
-data a column carries, or None. Recall-biased where `looks_like` is precision-biased: an
+data a column carries, or None; `credential`'s format route also reads what the block publishes,
+through `with_published_secrets`. Recall-biased where `looks_like` is precision-biased: an
 over-flag costs one over-masked column, a miss leaks a name or a live credential into a git
 repository. Absence is "not detected", never "safe to publish"; dbprint is no compliance tool.
 
@@ -23,12 +24,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
-from typing import Literal
+from typing import Literal, get_args
 
 from .looks_like import EMAIL_ADDRESS, LooksLike
 from .secret_formats import holds_secret
 
 
+# Declared in `detect`'s chain order: `with_published_secrets` reads the order from here.
 Sensitivity = Literal[
     "personal_name",
     "postal_address",
@@ -43,6 +45,10 @@ Sensitivity = Literal[
     "contact",
     "online_identifier",
 ]
+
+_CHECKED_BEFORE_CREDENTIAL = frozenset(
+    get_args(Sensitivity)[: get_args(Sensitivity).index("credential")],
+)
 
 # Corroboration thresholds, per detector rather than shared (SPEC 4.4.4). Set low: a name
 # column with `-- unknown --` sentinels in a tenth of its rows is still a name column.
@@ -545,6 +551,24 @@ def detect(
         return "online_identifier"
 
     return None
+
+
+def with_published_secrets(
+    sensitivity: Sensitivity | None,
+    published: Iterable[object],
+) -> Sensitivity | None:
+    """Fold the literals a block publishes into its verdict: a secret makes it `credential` (SPEC 4.4.3).
+
+    A category `detect` checks before `credential` keeps its block.
+    """
+
+    if sensitivity in _CHECKED_BEFORE_CREDENTIAL:
+        return sensitivity
+
+    if any(isinstance(item, str) and holds_secret(item) for item in published):
+        return "credential"
+
+    return sensitivity
 
 
 def names_credential(column_name: str) -> bool:

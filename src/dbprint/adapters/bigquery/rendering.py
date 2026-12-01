@@ -109,6 +109,14 @@ def render_domain(expr: str, sql_type: str) -> str:
             assert_never(shape)
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` unchanged: the driver builds every value BigQuery's temporal types can hold."""
+
+    del sql_type
+
+    return expr
+
+
 def render_binary(expr: str) -> str:
     """A binary value as SPEC 2.2.4 spells it: lowercase hex, no prefix."""
 

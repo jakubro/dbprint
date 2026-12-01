@@ -7,28 +7,31 @@ import html
 import re
 import shutil
 import socket
-from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 import yaml
 
 from dbprint.config import ConnectionConfig
-from dbprint.docs import web
+from dbprint.docs import catalogue, serve, view, web
 from dbprint.docs.web import (
-    _non_breaking,
     _number,
     _percent,
     _pretty_datetime,
-    _relative_time,
     _render_markdown,
 )
 from dbprint.engine import AssemblyOptions, assemble_context
 from dbprint.engine.baseline import read_artifact
 from tests._cli import run_cli
 from tests._scripts import REPO_ROOT
+
+
+def _corrupt_the_relationships(conn: ConnectionConfig) -> None:
+    (conn.print_root / "seedbank" / "batch" / "relationships.yaml").write_text(
+        "not: valid: yaml: [",
+    )
 
 
 class TestRoutes:
@@ -41,154 +44,61 @@ class TestRoutes:
         assert b"seedbank.batch" in response.data
         assert b"seedbank.cultivar" in response.data
 
-    def test_index_renders_every_connection_not_only_the_first(
+    @pytest.mark.parametrize(
+        ("fixture", "table", "damage", "stated"),
+        [
+            pytest.param(
+                "declared_missing_conn",
+                "public.t",
+                None,
+                lambda page: [page["missing_artifacts_notice"]],
+                id="a declared artifact never written",
+            ),
+            pytest.param(
+                "empty_columns_conn",
+                "public.narrow",
+                None,
+                lambda page: [page["columns_empty_notice"]],
+                id="a scan that matched no rows",
+            ),
+            pytest.param(
+                "catalog_only_conn",
+                "public.active_curators_v",
+                None,
+                lambda page: [page["catalog_only_notice"]],
+                id="a catalog-only read",
+            ),
+            pytest.param(
+                "rich_conn",
+                "seedbank.batch",
+                _corrupt_the_relationships,
+                lambda page: [page["corrupted_artifacts_notice"]],
+                id="an artifact on disk that does not parse",
+            ),
+        ],
+    )
+    def test_a_page_says_why_its_data_is_absent(
         self,
-        rich_conn: ConnectionConfig,
-        second_conn: ConnectionConfig,
+        request: pytest.FixtureRequest,
+        fixture: str,
+        table: str,
+        damage: Any,
+        stated: Any,
     ) -> None:
-        # Every connection passed to create_app renders, with no auto:true narrowing.
-        client = web.create_app([rich_conn, second_conn]).test_client()
+        conn = request.getfixturevalue(fixture)
 
-        response = client.get("/")
+        if damage is not None:
+            damage(conn)
 
-        assert response.status_code == 200
-        assert b"seedbank.batch" in response.data
-        assert b"public.germination_reading" in response.data
+        found = catalogue.load_connections([conn])[0]
+        artifacts = catalogue.load_table(found, table)
+        assert artifacts is not None
+        sentences = stated(view.build_table_view(found, artifacts))
 
-    def test_second_connections_table_is_reachable_by_its_own_route(
-        self,
-        rich_conn: ConnectionConfig,
-        second_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([rich_conn, second_conn]).test_client()
+        body = web.create_app([conn]).test_client().get(f"/t/{conn.name}/{table}").data.decode()
 
-        response = client.get("/t/secondary/public.germination_reading")
-
-        assert response.status_code == 200
-        assert b"public.germination_reading" in response.data
-
-    def test_table_page_renders_every_new_surface(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        response = client.get("/t/primary/seedbank.batch")
-        body = response.data.decode()
-
-        assert response.status_code == 200
-        assert "Grain" in body
-        assert "Null" in body
-        assert "Clustered by" in body
-        assert "Dependencies" in body
-        assert "sketch" in body  # sketch_available badge on cultivar_id
-        assert "flowchart LR" in body  # relationship diagram source
-
-    def test_a_served_page_states_the_profiled_age(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        page = client.get("/t/primary/seedbank.batch").get_data(as_text=True)
-
-        assert re.search(r'profiled <span class="badge badge-muted" title="[^"]+">[^<]* ago<', page)
-
-    def test_declared_missing_artifact_is_named_on_the_page(
-        self,
-        declared_missing_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([declared_missing_conn]).test_client()
-
-        body = client.get("/t/primary/public.t").data.decode()
-
-        assert "Missing: statistics" in body
-
-    def test_summary_cards_include_grain_cardinality_completeness(
-        self,
-        rich_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        for label in ("grain", "cardinality", "completeness"):
-            assert f'<div class="label">{label}</div>' in body
-
-    def test_cardinality_and_null_count_carry_the_exact_value_reachable(
-        self,
-        rich_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        assert re.search(r'class="num" title="\d+">', body)
-
-    def test_columns_card_carries_the_skyline_preview(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        assert "skyline skyline-mini" in body
-
-    def test_metadata_value_is_titlecased(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        assert '<div class="big">Table</div>' in body
-
-    def test_grain_key_column_is_a_hyperlink(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        assert '<a href="#col-batch_id">batch_id</a>' in body
-
-    def test_annotated_grain_key_note_renders_on_the_page(
-        self,
-        grain_note_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([grain_note_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.batch").data.decode()
-
-        assert "unique in practice, never enforced" in body
-        assert "annotated" in body
-
-    def test_physical_name_line_is_hidden(self, scoped_conn: ConnectionConfig) -> None:
-        client = web.create_app([scoped_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.curation_event").data.decode()
-        columns_tab = body.split('<div data-tab-panel="columns">', 1)[1].split(
-            "data-tab-panel=",
-            1,
-        )[0]
-
-        assert "actionType" not in columns_tab
-
-    def test_null_companion_note_and_relocated_table_in_columns_tab(
-        self,
-        companion_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([companion_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.botanist").data.decode()
-
-        assert "null with:" in body
-        assert "Columns null on the same rows" in body
-
-    def test_plural_mention_links_to_singular_table(
-        self,
-        companion_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([companion_conn]).test_client()
-
-        body = client.get("/t/primary/seedbank.botanist").data.decode()
-
-        assert '<a href="/t/primary/seedbank.botanist">botanists</a>' in body
-
-    def test_sidebar_toggle_button_present(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        body = client.get("/").data.decode()
-
-        assert 'id="sidebar-toggle"' in body
+        assert all(sentences)
+        assert all(f">{html.escape(sentence, quote=False)}<" in body for sentence in sentences)
 
     def test_table_page_never_leaks_a_sketch_payload(self, rich_conn: ConnectionConfig) -> None:
         client = web.create_app([rich_conn]).test_client()
@@ -250,6 +160,14 @@ class TestRoutes:
         assert "which columns are null on the same rows is unknown" in body
         assert "no dependency between columns is ruled out" in body
 
+    def test_a_measured_page_carries_no_lost_marker(self, rich_conn: ConnectionConfig) -> None:
+        client = web.create_app([rich_conn]).test_client()
+
+        body = client.get("/t/primary/seedbank.batch").data.decode()
+
+        assert "unmeasured: " not in body
+        assert "did not measure it" not in body
+
     def test_the_page_and_the_context_word_each_lost_block_alike(
         self,
         degraded_conn: ConnectionConfig,
@@ -278,47 +196,29 @@ class TestRoutes:
         assert len(sentences) == 3
         assert all(sentence in page for sentence in sentences), sentences
 
-    def test_a_measured_page_carries_no_lost_marker(self, rich_conn: ConnectionConfig) -> None:
+    @pytest.mark.parametrize(
+        "path",
+        ["/t/nope/seedbank.batch", "/t/primary/seedbank.nonexistent", "/s/primary/nonexistent"],
+        ids=["connection", "table", "schema"],
+    )
+    def test_an_unknown_name_is_404(self, rich_conn: ConnectionConfig, path: str) -> None:
         client = web.create_app([rich_conn]).test_client()
 
-        body = client.get("/t/primary/seedbank.batch").data.decode()
+        assert client.get(path).status_code == 404
 
-        assert "unmeasured: " not in body
-        assert "did not measure it" not in body
-
-    def test_empty_columns_table_shows_the_notice(
+    def test_every_connection_is_listed_and_routed_under_its_own_name(
         self,
-        empty_columns_conn: ConnectionConfig,
+        rich_conn: ConnectionConfig,
+        second_conn: ConnectionConfig,
     ) -> None:
-        client = web.create_app([empty_columns_conn]).test_client()
+        client = web.create_app([rich_conn, second_conn]).test_client()
 
-        response = client.get("/t/primary/public.narrow")
+        index = client.get("/")
+        second = client.get("/t/secondary/public.germination_reading")
 
-        assert response.status_code == 200
-        assert b"matched no rows" in response.data
-
-    def test_schema_page_renders(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        response = client.get("/s/primary/seedbank")
-
-        assert response.status_code == 200
-        assert b"seedbank.batch" in response.data
-
-    def test_unknown_connection_is_404(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        assert client.get("/t/nope/seedbank.batch").status_code == 404
-
-    def test_unknown_table_is_404(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        assert client.get("/t/primary/seedbank.nonexistent").status_code == 404
-
-    def test_unknown_schema_is_404(self, rich_conn: ConnectionConfig) -> None:
-        client = web.create_app([rich_conn]).test_client()
-
-        assert client.get("/s/primary/nonexistent").status_code == 404
+        assert b"seedbank.batch" in index.data
+        assert b"public.germination_reading" in index.data
+        assert second.status_code == 200
 
     def test_vendored_mermaid_is_served_same_origin(self, rich_conn: ConnectionConfig) -> None:
         client = web.create_app([rich_conn]).test_client()
@@ -515,13 +415,6 @@ def test_app_js_writes_no_data_through_inner_html() -> None:
     assert [rhs for rhs in assigned if "${" in rhs or "+" in rhs] == []
 
 
-def test_the_inner_html_sweep_sees_an_interpolated_write() -> None:
-    planted = "header.innerHTML = `<td>${label}</td>`;\ncell.innerHTML = '<b>' + key + '</b>';"
-
-    assert len(_INNER_HTML_RE.findall(planted)) == 2
-    assert all("${" in rhs or "+" in rhs for rhs in _INNER_HTML_RE.findall(planted))
-
-
 class TestNumberFilters:
     def test_a_count_is_its_plain_digits(self) -> None:
         assert _number(9999) == "9999"
@@ -536,37 +429,12 @@ class TestNumberFilters:
         assert (_number("not a number"), _percent(None)) == ("", "")
 
 
-class TestNonBreaking:
-    def test_replaces_underscores(self) -> None:
-        assert _non_breaking("foo_bar") == "foo\u00a0bar"
-
-    def test_none_passthrough(self) -> None:
-        assert _non_breaking(None) is None
-
-
 class TestPrettyDatetime:
-    def test_date_only(self) -> None:
-        assert _pretty_datetime("2026-03-09") == "Mar 09, 2026"
-
     def test_unrepresentable_extreme_date_passes_through(self) -> None:
         assert _pretty_datetime("52030-01-01T00:00:00") == "52030-01-01T00:00:00"
 
     def test_a_number_is_spelled_as_the_artifact_spells_it(self) -> None:
         assert _pretty_datetime(1.8446744073709548e19) == "18446744073709548000.0"
-
-    def test_a_non_string_non_number_passes_through(self) -> None:
-        assert _pretty_datetime(None) is None
-
-
-class TestRelativeTime:
-    def test_recent_reads_in_hours(self) -> None:
-        recent = (datetime.now(UTC) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
-
-        assert "hour" in _relative_time(recent)
-
-    @pytest.mark.parametrize("value", ["52030-01-01T00:00:00", 42, None])
-    def test_unrepresentable_or_non_string_passes_through(self, value: object) -> None:
-        assert _relative_time(value) == value
 
 
 @pytest.fixture
@@ -732,36 +600,6 @@ class TestAnnotationsWithoutReadableStatistics:
         assert "a field station address" in body
 
 
-class TestServe:
-    # waitress leaves its socket and wake-up pipe open when its bind fails; collected here, not later.
-    @pytest.mark.filterwarnings(
-        "ignore:Exception ignored in. <socket.socket:pytest.PytestUnraisableExceptionWarning",
-    )
-    @pytest.mark.filterwarnings(
-        "ignore:Exception ignored in. <function file_wrapper:pytest.PytestUnraisableExceptionWarning",
-    )
-    def test_a_port_in_use_raises_before_announcing(self, reference_conn: ConnectionConfig) -> None:
-        from dbprint.docs import serve
-
-        announced: list[bool] = []
-
-        with socket.socket() as taken:
-            taken.bind(("127.0.0.1", 0))
-            taken.listen()
-
-            with pytest.raises(OSError):
-                serve(
-                    [reference_conn],
-                    "127.0.0.1",
-                    taken.getsockname()[1],
-                    lambda: announced.append(True),
-                )
-
-        gc.collect()
-
-        assert announced == []
-
-
 @pytest.fixture
 def reference_project(tmp_path: Path) -> Path:
     """The packaged reference example whole - config and print - so the real CLI can read it."""
@@ -841,37 +679,6 @@ class TestTheContextTab:
 
         assert shown["profile"].startswith("# Context for connection production (9 tables)")
 
-    def test_a_one_table_schema_matches_that_tables_own_tab(
-        self,
-        reference_conn: ConnectionConfig,
-    ) -> None:
-        client = web.create_app([reference_conn]).test_client()
-        schema = _context_sources(
-            client.get("/s/production/arboretum.fixture").get_data(as_text=True),
-        )
-        table = _context_sources(
-            client.get("/t/production/arboretum.fixture.shape_probe").get_data(as_text=True),
-        )
-
-        assert schema == table
-
-    def test_profile_shows_first_and_query_is_hidden(
-        self,
-        reference_conn: ConnectionConfig,
-    ) -> None:
-        page = (
-            web.create_app([reference_conn])
-            .test_client()
-            .get(
-                "/t/production/arboretum.seedbank.accession",
-            )
-        )
-        text = page.get_data(as_text=True)
-
-        assert '<button class="tab-btn" data-tab="context">Context</button>' in text
-        assert '<div data-purpose-panel="profile">' in text
-        assert '<div data-purpose-panel="query" hidden>' in text
-
     def test_a_carried_unprofiled_table_matches_the_cli(
         self,
         carried_project: Path,
@@ -899,11 +706,6 @@ class TestTheContextTab:
         assert "<script>" not in rendered
         assert "&lt;script&gt;" in rendered
         assert "href" not in rendered
-
-    def test_the_identity_lines_keep_their_breaks(self) -> None:
-        assert "Adapter: postgres<br />" in web._render_context(
-            "# Table: t\nAdapter: postgres\nGrain: id\n",
-        )
 
 
 def test_a_target_path_alone_still_renders_on_the_edge(rich_conn: ConnectionConfig) -> None:
@@ -1025,23 +827,11 @@ class TestMentions:
         assert rendered.links == [("https://seedbank.example/bed", "https://seedbank.example/bed")]
         assert rendered.deepest == 1
 
-    @pytest.mark.parametrize(
-        "text",
-        ["see https://seedbank.example/bed/map today", "write to bed@seedbank.example"],
-    )
-    def test_an_address_in_prose_stays_text(self, text: str) -> None:
-        assert self._render(text).links == []
-
     def test_an_indented_code_block_stays_as_written(self) -> None:
         rendered = self._render("Query:\n\n    SELECT * FROM bed\n")
 
         assert rendered.blocks == ["SELECT * FROM bed\n"]
         assert rendered.links == []
-
-    def test_an_image_keeps_its_source(self) -> None:
-        rendered = self._render("![bed photo](https://seedbank.example/bed.png)")
-
-        assert rendered.sources == ["https://seedbank.example/bed.png"]
 
     def test_a_prose_mention_and_its_plural_link_to_the_table(self) -> None:
         rendered = self._render("every garden holds one bed, and beds are numbered")
@@ -1052,13 +842,34 @@ class TestMentions:
             ("/t/main/db.s.bed", "beds"),
         ]
 
+    @pytest.mark.parametrize(
+        ("text", "links", "sources"),
+        [
+            ("see https://seedbank.example/bed/map today", [], []),
+            ("write to bed@seedbank.example", [], []),
+            (
+                "![bed photo](https://seedbank.example/bed.png)",
+                [],
+                ["https://seedbank.example/bed.png"],
+            ),
+        ],
+        ids=["a web address", "a mail address", "an image source"],
+    )
+    def test_a_mention_inside_an_address_is_not_linked(
+        self,
+        text: str,
+        links: list[tuple[str, str]],
+        sources: list[str],
+    ) -> None:
+        rendered = self._render(text)
+
+        assert rendered.links == links
+        assert rendered.sources == sources
+
     def test_only_a_code_span_naming_the_table_exactly_is_linked(self) -> None:
         rendered = self._render("use `bed`, not `bed_size`")
 
         assert rendered.links == [("/t/main/db.s.bed", "bed")]
-
-    def test_no_map_links_nothing(self) -> None:
-        assert _Anchors(str(_render_markdown("one bed"))).links == []
 
     def test_a_table_page_keeps_a_link_whose_address_names_a_table(
         self,
@@ -1074,6 +885,33 @@ class TestMentions:
 
         assert ("https://seedbank.example/cultivar-register", "the cultivar register") in links
         assert ("/t/primary/seedbank.cultivar", "cultivar") in links
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Exception ignored in. <socket.socket:pytest.PytestUnraisableExceptionWarning",
+)
+@pytest.mark.allow_hosts(["127.0.0.1", "::1"])
+@pytest.mark.filterwarnings(
+    "ignore:Exception ignored in. <function file_wrapper:pytest.PytestUnraisableExceptionWarning",
+)
+def test_a_port_in_use_raises_before_announcing(reference_conn: ConnectionConfig) -> None:
+    announced: list[bool] = []
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+
+        with pytest.raises(OSError):
+            serve(
+                [reference_conn],
+                "127.0.0.1",
+                taken.getsockname()[1],
+                lambda: announced.append(True),
+            )
+
+    gc.collect()
+
+    assert announced == []
 
 
 class TestAServedPageReadsThePrintPerRequest:

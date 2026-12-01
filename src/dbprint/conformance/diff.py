@@ -10,7 +10,8 @@ import yaml
 
 from dbprint.spec.artifacts import declared_artifacts, walkable_tables
 from dbprint.spec.drift import NON_NUMERIC_STATS, SUMMARY_COUNTERS, Data, column_field_rule
-from dbprint.spec.redaction import NOT_COMPARED_UNDER_REDACTION
+from dbprint.spec.redaction import GOVERNED_LITERAL_FIELDS, NOT_COMPARED_UNDER_REDACTION
+from dbprint.spec.secret_formats import holds_secret
 from .issue import Issue
 from .yaml_utils import load_yaml
 
@@ -53,6 +54,7 @@ def check(data: Any, path: str) -> list[Issue]:
             issues.extend(_check_comment(change, where))
         elif kind == "statistic_changed":
             issues.extend(_check_statistic(change, where))
+            issues.extend(_check_secret_compared(change, where))
         elif kind == "table_row_count_changed":
             issues.extend(_check_row_count_changed(change, where))
         elif kind == "grain_changed":
@@ -165,6 +167,45 @@ def _redacted_columns(
             }
 
     return marked
+
+
+def _check_secret_compared(change: dict, where: str) -> list[Issue]:
+    """SPEC 2.6.6: unlike the marker check, this holds marker or none; the detail never quotes."""
+
+    stat = change.get("stat")
+
+    if not isinstance(stat, str) or stat.split(".")[0] not in GOVERNED_LITERAL_FIELDS:
+        return []
+
+    held = [
+        side
+        for side in ("before", "after")
+        if any(holds_secret(text) for text in _strings(change.get(side)))
+    ]
+
+    if not held:
+        return []
+
+    return [
+        Issue(
+            where,
+            "privacy.secret-value-compared",
+            "error",
+            f"stat {stat!r} is compared on {change.get('column')!r}, and {' and '.join(held)} "
+            "holds a literal in a recognised secret format.",
+            "§2.6.6",
+        ),
+    ]
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+
+    if isinstance(value, dict):
+        value = list(value.values())
+
+    return [text for item in value for text in _strings(item)] if isinstance(value, list) else []
 
 
 def _check_summary_counts(changes: list[Any], summary: dict, path: str) -> list[Issue]:

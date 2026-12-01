@@ -14,7 +14,7 @@ from typing import Any, ClassVar, Literal, Self
 
 from dbprint.config import StatisticsConfig
 from dbprint.config.selectors import expand
-from dbprint.spec.parts import KEYS, parent
+from dbprint.spec.parts import KEYS, last_member, parent
 from dbprint.spec.sketch import SketchKind, canonical_form, low64_md5
 from .base import (
     Adapter,
@@ -545,7 +545,13 @@ def _stated_children(
     key_set = next((child for child in level if child.path.endswith(KEYS)), None)
     keyed = [child for child in level if child.keyed]
 
-    if key_set is None or not keyed or not withheld(key_set):
+    if key_set is None or not keyed:
+        return level
+
+    key_set = replace(key_set, spells=tuple(last_member(child.path) for child in keyed))
+    level = [key_set if child.path == key_set.path else child for child in level]
+
+    if not withheld(key_set):
         return level
 
     return [

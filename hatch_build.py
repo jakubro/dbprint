@@ -21,8 +21,7 @@ PACKAGED: dict[str, str] = {
     "plugin/skills/dbprint-annotate/SKILL.md": "dbprint/engine/annotate_skill.md",
 }
 
-# Mirror `site/astro.config.mjs`'s own constants - a `.mjs` file cannot be imported here, so
-# `test_packaged_specifications.py` pins the two by reading that config's source text.
+# Mirror `site/astro.config.mjs` and what its `defineSite` sets - a `.mjs` file cannot be imported here.
 SITE_ORIGIN = "https://jakubro.github.io"
 SITE_BASE = "/dbprint"
 REPOSITORY = "https://github.com/jakubro/dbprint"
@@ -30,7 +29,7 @@ REF = "main"
 
 _LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 _FENCE_RE = re.compile(r"^```")
-# The one published page outside docs/, mirroring `publishedRoute` in the site's link plugin.
+# The one published page outside docs/, mirroring `publishedRoute` in the site's `published-route.mjs`.
 _PLUGIN_SKILL_RE = re.compile(r"^\.\./plugin/skills/([^/]+)/SKILL\.md$")
 
 
@@ -68,8 +67,7 @@ def _rewrite_one(match: re.Match[str], doc_dir: str) -> str:
 
     target_path, _, fragment = target.partition("#")
 
-    # A same-page fragment (`#foo`) has no path to resolve - the site's own plugin leaves it
-    # untouched (`rewrite-markdown-links.mjs`'s `!target` check), and so does this one.
+    # A same-page fragment (`#foo`) has no path to resolve - the site's link plugin leaves it untouched too.
     if not target_path:
         return match.group(0)
 

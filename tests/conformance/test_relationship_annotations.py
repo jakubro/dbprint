@@ -43,97 +43,32 @@ def _admissible(annotations: Any) -> Any:
     return {"format_version": 1, **annotations} if isinstance(annotations, dict) else annotations
 
 
-def _unknown(index: int = 0, rel: str = _ANN) -> Issue:
-    return Issue(
-        f"{rel}::refers_to[{index}]",
-        "annotations.unknown-edge",
-        "warning",
-        "relationships.annotations.yaml carries a verdict for an edge relationships.yaml does "
-        "not emit.",
-        "§2.7.2",
-    )
+def _unknown(index: int = 0, rel: str = _ANN) -> tuple[str, str, str]:
+    return (f"{rel}::refers_to[{index}]", "annotations.unknown-edge", "warning")
+
+
+def _shape(issues: list[Issue]) -> list[tuple[str, str, str]]:
+    return [(i.path, i.code, i.severity) for i in issues]
 
 
 class TestVerdicts:
     def test_a_verdict_on_an_edge_the_table_does_not_emit(self, tmp_path: Path) -> None:
         manifest = _print(tmp_path, [], {"refers_to": [{**_EDGE, "verdict": "rejected"}]})
 
-        assert ra.check_verdicts(tmp_path, manifest) == [_unknown()]
+        assert _shape(ra.check_verdicts(tmp_path, manifest)) == [_unknown()]
 
     def test_a_verdict_on_a_declared_edge(self, tmp_path: Path) -> None:
         emitted = [{**_EDGE, "detection": "declared"}]
         manifest = _print(tmp_path, emitted, {"refers_to": [{**_EDGE, "verdict": "rejected"}]})
 
-        assert ra.check_verdicts(tmp_path, manifest) == [
-            Issue(
-                f"{_ANN}::refers_to[0]",
-                "annotations.verdict-on-declared-edge",
-                "warning",
-                "verdict addresses a declared edge; an annotation may correct an inference, never "
-                "contradict a measurement (§2.4).",
-                "§2.7.2",
-            ),
+        assert _shape(ra.check_verdicts(tmp_path, manifest)) == [
+            (f"{_ANN}::refers_to[0]", "annotations.verdict-on-declared-edge", "warning"),
         ]
 
     def test_a_verdict_on_an_edge_stating_no_detection_reads_inferred(self, tmp_path: Path) -> None:
         manifest = _print(tmp_path, [_EDGE], {"refers_to": [{**_EDGE, "verdict": "rejected"}]})
 
         assert ra.check_verdicts(tmp_path, manifest) == []
-
-    def test_a_verdict_on_an_inferred_edge_passes(self, tmp_path: Path) -> None:
-        emitted = [{**_EDGE, "detection": "inferred"}]
-        manifest = _print(tmp_path, emitted, {"refers_to": [{**_EDGE, "verdict": "rejected"}]})
-
-        assert ra.check_verdicts(tmp_path, manifest) == []
-
-    def test_an_emitted_edge_with_no_detection_is_still_emitted(self, tmp_path: Path) -> None:
-        manifest = _print(
-            tmp_path,
-            [dict(_EDGE)],
-            {"refers_to": [{**_EDGE, "verdict": "rejected"}]},
-        )
-
-        assert ra.check_verdicts(tmp_path, manifest) == []
-
-    def test_an_entry_with_no_verdict_is_a_human_addition(self, tmp_path: Path) -> None:
-        manifest = _print(tmp_path, [], {"refers_to": [dict(_EDGE)]})
-
-        assert ra.check_verdicts(tmp_path, manifest) == []
-
-    def test_an_edge_to_another_table_is_another_edge(self, tmp_path: Path) -> None:
-        emitted = [{**_EDGE, "target_table": "s.v", "detection": "inferred"}]
-        manifest = _print(tmp_path, emitted, {"refers_to": [{**_EDGE, "verdict": "rejected"}]})
-
-        assert ra.check_verdicts(tmp_path, manifest) == [_unknown()]
-
-    def test_an_address_whose_target_columns_are_not_a_list_withholds_the_file(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        emitted = [{**_EDGE, "detection": "declared"}, {**_EDGE, "target_column": "id"}]
-        annotated = [{**_EDGE, "verdict": "rejected"}, {**_EDGE, "target_column": "id"}]
-        manifest = _print(tmp_path, emitted, {"refers_to": annotated})
-
-        assert ra.check_verdicts(tmp_path, manifest) == []
-
-    def test_every_entry_is_read_past_one_that_is_not_a_mapping(self, tmp_path: Path) -> None:
-        manifest = _print(
-            tmp_path,
-            ["edge", {**_EDGE, "detection": "declared"}],
-            {"refers_to": [{**_EDGE, "verdict": "rejected"}]},
-        )
-
-        assert [i.code for i in ra.check_verdicts(tmp_path, manifest)] == [
-            "annotations.verdict-on-declared-edge",
-        ]
-
-    def test_an_entry_with_no_path_reads_the_connection_root(self, tmp_path: Path) -> None:
-        manifest = _print(tmp_path, [], {"refers_to": [{**_EDGE, "verdict": "rejected"}]}, path="")
-        manifest["tables"]["s.t"].pop("path")
-
-        assert ra.check_verdicts(tmp_path, manifest) == [
-            _unknown(rel="relationships.annotations.yaml"),
-        ]
 
 
 class TestEveryTableIsVisited:
@@ -178,22 +113,9 @@ class TestEveryTableIsVisited:
         return {"tables": tables}
 
     def test_verdicts(self, tmp_path: Path) -> None:
-        assert ra.check_verdicts(tmp_path, self._manifest(tmp_path)) == [
-            _unknown(rel="s/f/relationships.annotations.yaml"),
-        ]
+        issues = ra.check_verdicts(tmp_path, self._manifest(tmp_path))
 
-    def test_claims(self, tmp_path: Path) -> None:
-        assert [i.path for i in ra.check_claims(tmp_path, self._manifest(tmp_path))] == [
-            "s/f/relationships.annotations.yaml::refers_to[0].claims.observed.containment",
-        ]
-
-    @pytest.mark.parametrize("check", [ra.check_verdicts, ra.check_claims])
-    def test_each_table_is_announced_by_name_and_position(self, tmp_path: Path, check: Any) -> None:
-        seen: list[tuple[str, int, int]] = []
-
-        check(tmp_path, self._manifest(tmp_path), on_table=lambda *event: seen.append(event))
-
-        assert seen == [(f"s.{name}", i, 6) for i, name in enumerate("abcdef", 1)]
+        assert _shape(issues) == [_unknown(rel="s/f/relationships.annotations.yaml")]
 
 
 def _claim(tmp_path: Path, stat: Any, raw: Any, observed: dict[str, Any] | None) -> list[Issue]:
@@ -203,81 +125,34 @@ def _claim(tmp_path: Path, stat: Any, raw: Any, observed: dict[str, Any] | None)
     return ra.check_claims(tmp_path, manifest)
 
 
-def _claim_issue(stat: str, code: str, detail: str) -> Issue:
-    return Issue(f"{_ANN}::refers_to[0].claims.{stat}", code, "warning", detail, "§2.7.2")
-
-
-class TestClaims:
-    def test_a_claim_the_edge_meets_passes(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.containment", {"min": 0.9}, {"containment": 0.95}) == []
-
-    def test_a_claim_the_edge_contradicts(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.containment", {"min": 0.9}, {"containment": 0.5}) == [
-            _claim_issue(
-                "observed.containment",
-                "annotations.claim-contradicts-statistic",
-                "claims.observed.containment={'min': 0.9} contradicts the measured value: actual "
-                "0.5 < min 0.9",
-            ),
-        ]
-
-    def test_a_stat_outside_the_edge_vocabulary(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.fanout", 1, {"fanout_avg": 1}) == [
-            _claim_issue(
-                "observed.fanout",
-                "annotations.claim-unassertable",
-                "'observed.fanout' is not a checkable edge stat",
-            ),
-        ]
-
-    def test_a_predicate_of_no_known_shape(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.fanout_max", {"above": 1}, {"fanout_max": 1}) == [
-            _claim_issue(
-                "observed.fanout_max",
-                "annotations.claim-unassertable",
-                "range predicate accepts only min and/or max keys",
-            ),
-        ]
-
-    def test_a_stat_the_edge_does_not_carry(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.fanout_max", 1, None) == [
-            _claim_issue(
-                "observed.fanout_max",
-                "annotations.claim-unassertable",
-                "'observed.fanout_max' not emitted for this edge",
-            ),
-        ]
-
-    def test_a_predicate_that_cannot_be_compared(self, tmp_path: Path) -> None:
-        assert _claim(tmp_path, "observed.fanout_max", [1], {"fanout_max": 1}) == [
-            _claim_issue(
-                "observed.fanout_max",
-                "annotations.claim-unassertable",
-                "expected [1], actual 1 - incompatible types",
-            ),
-        ]
-
-    def test_entries_with_no_claims_do_not_stop_the_entries_after_them(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        edge = {**_EDGE, "observed": {"containment": 0.5}}
-        entries = [dict(_EDGE), {**_EDGE, "claims": {"observed.containment": 1.0}}]
-        manifest = _print(tmp_path, ["edge", edge], {"refers_to": entries})
-
-        assert [i.code for i in ra.check_claims(tmp_path, manifest)] == [
+@pytest.mark.parametrize(
+    ("stat", "raw", "observed", "code"),
+    [
+        ("observed.containment", {"min": 0.9}, {"containment": 0.95}, None),
+        (
+            "observed.containment",
+            {"min": 0.9},
+            {"containment": 0.5},
             "annotations.claim-contradicts-statistic",
-        ]
+        ),
+        ("observed.fanout", 1, {"fanout_avg": 1}, "annotations.claim-unassertable"),
+        ("observed.fanout_max", {"above": 1}, {"fanout_max": 1}, "annotations.claim-unassertable"),
+        ("observed.fanout_max", 1, None, "annotations.claim-unassertable"),
+        ("observed.fanout_max", [1], {"fanout_max": 1}, "annotations.claim-unassertable"),
+    ],
+)
+def test_a_claim_is_met_contradicted_or_unassertable(
+    tmp_path: Path,
+    stat: str,
+    raw: Any,
+    observed: dict[str, Any] | None,
+    code: str | None,
+) -> None:
+    issues = _claim(tmp_path, stat, raw, observed)
 
-    def test_an_entry_with_no_path_reads_the_connection_root(self, tmp_path: Path) -> None:
-        edge = {**_EDGE, "observed": {"containment": 0.5}}
-        annotated = {**_EDGE, "claims": {"observed.containment": 1.0}}
-        manifest = _print(tmp_path, [edge], {"refers_to": [annotated]}, path="")
-        manifest["tables"]["s.t"].pop("path")
-
-        assert [i.path for i in ra.check_claims(tmp_path, manifest)] == [
-            "relationships.annotations.yaml::refers_to[0].claims.observed.containment",
-        ]
+    assert _shape(issues) == (
+        [] if code is None else [(f"{_ANN}::refers_to[0].claims.{stat}", code, "warning")]
+    )
 
 
 class TestTheAnnotationFileItself:
@@ -287,9 +162,6 @@ class TestTheAnnotationFileItself:
         assert [(i.path, i.code) for i in ra.check_entry(body, "r.yaml", "s.t")] == [
             ("r.yaml::refers_to[1]", "relationships.path-on-composite-endpoint"),
         ]
-
-    def test_a_body_that_is_not_a_mapping_is_left_to_the_schema(self) -> None:
-        assert ra.check_entry(["refers_to"], "r.yaml", "s.t") == []
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,6 @@ from . import connection as connection_module
 from . import ddl as ddl_module
 from . import introspect as introspect_module
 from . import looks_like as looks_like_module
-from . import normalization as normalization_module
 from . import sketch as sketch_module
 from . import stats as stats_module
 from .connection import DIALECT, Connection, ConnectionParams, MysqlConnectionError
@@ -50,7 +49,6 @@ class MysqlAdapter(SqlAdapter):
     _stats = stats_module
     _looks_like = looks_like_module
     _sketch = sketch_module
-    _normalization = normalization_module
     _not_connected = MysqlConnectionError
 
     def __init__(

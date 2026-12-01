@@ -1,36 +1,49 @@
-line-length = 100
-indent-width = 4
-target-version = "py313"
-
-[format]
-line-ending = "lf"
-# docs/CLI.md is generated from --help and golden-compared, so formatting it here would fail
-# the golden on a formatting difference rather than real drift; every other .md is hand-typed.
-exclude = ["docs/CLI.md"]
+extend = "harness/ruff.toml"
 
 [lint]
-preview = true
 extend-select = [
-  "I",
-  "RUF001",
-  "RUF002",
-  "RUF003",
-  "COM812",
-  "PLW1514",
-  "B905",
+  "TID251",
 ]
 
-[lint.per-file-ignores]
-"__init__.py" = ["F401"]
+[lint.flake8-tidy-imports.banned-api]
+"yaml.load".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.load_all".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.safe_load".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.safe_load_all".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.full_load".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.full_load_all".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.unsafe_load".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.unsafe_load_all".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.Loader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.SafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.FullLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.UnsafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.BaseLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.CLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.CSafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.CFullLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.CUnsafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.CBaseLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.cyaml.CLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.cyaml.CSafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.cyaml.CFullLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.cyaml.CUnsafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.cyaml.CBaseLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.loader.Loader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.loader.SafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.loader.FullLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.loader.UnsafeLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+"yaml.loader.BaseLoader".msg = "parse artifact YAML through dbprint.spec.artifact_yaml"
+
+[lint.extend-per-file-ignores]
+# `config/` reads user-authored files, not artifacts; tests and scripts are outside the package.
+"src/dbprint/config/**" = ["TID251"]
+"src/dbprint/spec/artifact_yaml.py" = ["TID251"]
+# A zone-less database column reads back as a naive datetime, so tests build them on purpose.
+"tests/**" = ["TID251", "DTZ001"]
+"scripts/**" = ["TID251"]
 
 [lint.isort]
-case-sensitive = true
-no-lines-before = ["local-folder"]
-relative-imports-order = "closest-to-furthest"
-lines-after-imports = 2
-required-imports = [
-  "from __future__ import annotations",
-]
 known-first-party = [
   "dbprint",
 ]

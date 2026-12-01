@@ -426,6 +426,10 @@ class TestADeclaredTypeHoldsOnlyWhileItsValuesFit:
             ("DECIMAL(10,2)", "(500.5), (12)", "real"),
             ("DATE", "('2026-03-04'), ('2026-03-05 06:00')", None),
             ("DATE", "('2026-03-04'), ('unknown')", "text"),
+            ("DATE", "('2026-03-04'), ('2026-02-30 10:00:00')", "text"),
+            ("DATE", "('2026-03-04'), ('2025-01-01 24:00:00')", "text"),
+            ("DATE", "('2026-03-04'), ('0000-01-01')", "text"),
+            ("DATE", "('2026-03-04'), ('2025-01-01T10:00:00z')", None),
             ("BOOLEAN", "(1), (0)", None),
             ("BOOLEAN", "(1), ('yes')", "text"),
             ("", "(1), (2.5)", "real"),
@@ -574,6 +578,43 @@ class TestStatisticsReadEachValueAsItsStorageClass:
         assert seen.range is not None
         assert seen.range.min == "2018-01-01"
 
+    def test_a_lower_case_z_instant_column_has_its_true_span_and_a_sketch(
+        self,
+        open_adapter: Callable[..., SqliteAdapter],
+    ) -> None:
+        stamps = ", ".join(f"('2025-01-{1 + i // 4:02d}T{10 + i % 4}:00:00z')" for i in range(100))
+        adapter = open_adapter(
+            "CREATE TABLE field_log (seen_at DATETIME)",
+            f"INSERT INTO field_log VALUES {stamps}",
+        )
+        columns = adapter.read_columns(
+            "main.field_log",
+            adapter.introspect_columns("main.field_log"),
+        )
+
+        _, stats = adapter.compute_statistics(
+            "main.field_log",
+            columns,
+            StatisticsConfig(),
+            frozenset(),
+        )
+
+        assert columns[0].classify_as is None
+        assert stats["seen_at"].range is not None
+        assert stats["seen_at"].range.span_days == 24
+        assert (
+            len(
+                adapter.compute_key_sketch(
+                    "main.field_log",
+                    "seen_at",
+                    "DATETIME",
+                    "temporal",
+                    1024,
+                ),
+            )
+            == 100
+        )
+
     def test_midnight_counts_in_every_spelling_julianday_reads(
         self,
         open_adapter: Callable[..., SqliteAdapter],
@@ -685,6 +726,96 @@ class TestStatisticsReadEachValueAsItsStorageClass:
         )
 
         assert rows == [("integer",), ("text",)]
+
+
+_REPEATED = _SERIES.replace("400", "20000")
+
+_ROW_EXPRESSIONS = (
+    "CASE WHEN gen.value % 2 THEN 'A' ELSE 'B' END, "
+    "CASE WHEN gen.value % 2 THEN 'none' ELSE 'n' || gen.value END, "
+    "CASE WHEN gen.value % 2 THEN NULL ELSE gen.value END"
+)
+
+_PLOTS = {
+    "plain": ("rank TEXT, field_notes TEXT, seed_count INTEGER", "", ""),
+    "rowid_column": (
+        "rowid TEXT, rank TEXT, field_notes TEXT, seed_count INTEGER",
+        "CASE WHEN gen.value % 2 THEN 'hb' ELSE 'r' || gen.value END, ",
+        "",
+    ),
+    "all_three_names": (
+        "rowid TEXT, _rowid_ TEXT, oid TEXT, rank TEXT, field_notes TEXT, seed_count INTEGER",
+        "'a', 'b', 'c', ",
+        "",
+    ),
+    "without_rowid": (
+        "id INTEGER PRIMARY KEY, rank TEXT, field_notes TEXT, seed_count INTEGER",
+        "gen.value, ",
+        " WITHOUT ROWID",
+    ),
+}
+
+
+def _plot(shape: str) -> tuple[str, str]:
+    columns, leading, suffix = _PLOTS[shape]
+
+    return (
+        f"CREATE TABLE plot ({columns}){suffix}",
+        f"{_REPEATED} INSERT INTO plot SELECT {leading}{_ROW_EXPRESSIONS} FROM gen",
+    )
+
+
+class TestASampleDrawsEachRowOnItsOwn:
+    @pytest.mark.parametrize("copied", [True, False], ids=["copied", "uncopied"])
+    @pytest.mark.parametrize("shape", ["plain", "rowid_column"])
+    def test_a_sampled_draw_takes_each_copy_of_a_repeated_row_on_its_own(
+        self,
+        open_adapter: Callable[..., SqliteAdapter],
+        shape: str,
+        copied: bool,
+    ) -> None:
+        adapter = open_adapter(*_plot(shape))
+        columns = adapter.introspect_columns("main.plot")
+        scope = TableScope(sample=0.02)
+
+        if copied:
+            scope = adapter.materialize_scope("main.plot", scope)
+
+        counts, stats = adapter.compute_statistics(
+            "main.plot",
+            columns,
+            StatisticsConfig(),
+            frozenset(),
+            scope=scope,
+        )
+
+        assert 300 <= counts.rows_scanned <= 500
+        assert 130 <= stats["seed_count"].null_count <= 270
+
+    @pytest.mark.parametrize("shape", list(_PLOTS))
+    def test_the_copied_and_the_uncopied_draw_read_the_same_rows(
+        self,
+        open_adapter: Callable[..., SqliteAdapter],
+        shape: str,
+    ) -> None:
+        adapter = open_adapter(*_plot(shape))
+        columns = adapter.introspect_columns("main.plot")
+        uncopied = TableScope(sample=0.25)
+        copied = adapter.materialize_scope("main.plot", uncopied)
+
+        def read(scope: TableScope) -> tuple:
+            return (
+                adapter.compute_statistics(
+                    "main.plot",
+                    columns,
+                    StatisticsConfig(),
+                    frozenset(),
+                    scope=scope,
+                ),
+                adapter.sample_values("main.plot", "field_notes", 10, scope),
+            )
+
+        assert read(copied) == read(uncopied)
 
 
 class TestUserSql:

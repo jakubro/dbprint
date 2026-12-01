@@ -58,11 +58,11 @@ class TestCandidateKeyException:
     """SPEC 4.2's exception marker, at the ratio boundaries `is_candidate_key` shares."""
 
     def test_just_below_one_measured_exact(self) -> None:
-        result = compute_candidate_key_exception(999999, 0.999999, "exact", 1000000, 0)
+        result = compute_candidate_key_exception(999999, "exact", 1000000, 0)
 
         assert result == "measured_duplicates"
 
     def test_just_below_one_estimated_approximate(self) -> None:
-        result = compute_candidate_key_exception(999999, 0.999999, "approximate", 1000000, 0)
+        result = compute_candidate_key_exception(999999, "approximate", 1000000, 0)
 
         assert result == "estimated"

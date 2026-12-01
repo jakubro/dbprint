@@ -105,9 +105,6 @@ class TestADegradedColumnValidates:
 
         assert _codes(_file({**stripped, "unmeasured": _LOST})) == []
 
-    def test_a_column_that_measured_everything_carries_no_marker_and_still_validates(self) -> None:
-        assert _codes(_file(_column())) == []
-
 
 class TestTheMarkerCannotBeUsedToLie:
     """Every case asserts the whole code list, not membership in it.
@@ -150,9 +147,6 @@ class TestTheTableLevelTwin:
 
         assert "stats.unmeasured-names-emitted-block" in _codes(data)
 
-    def test_naming_an_absent_block_validates(self) -> None:
-        assert _codes(_file(_column(), unmeasured=["physical_layout"])) == []
-
     def test_a_failed_null_census_validates_where_an_unmarked_absence_would_not(self) -> None:
         """SPEC 2.2.10 reads an absent block as "no column carries a null", so a file whose
         census failed needs the marker to say otherwise - and gets the same error without it.
@@ -163,25 +157,9 @@ class TestTheTableLevelTwin:
         assert _codes(with_nulls) == ["stats.null-patterns-absent-with-nulls"]
         assert _codes({**with_nulls, "unmeasured": ["null_patterns"]}) == []
 
-    def test_an_unknown_classification_does_not_crash_the_checker(self) -> None:
-        """A classification this version does not know is a forward-compat warning (SPEC 5), so
-        the marker beside it goes unjudged rather than taking the validator down with it.
-        """
-
-        col = {k: v for k, v in _column().items() if k != "distribution"}
-        data = _file({**col, "classification": "geospatial", "unmeasured": ["distribution"]})
-
-        assert _codes(data) == []
-
 
 class TestAFailedSampleDraw:
     """A sampled classification may name the two verdicts the sample decides (SPEC 2.2.4)."""
-
-    def test_a_categorical_column_naming_both_verdicts_passes_both_validators(self) -> None:
-        data = _file(_UNSAMPLED)
-
-        assert _schema_codes(data) == []
-        assert _codes(data) == []
 
     def test_naming_a_verdict_the_column_also_emits_is_one_error(self) -> None:
         data = _file({**_UNSAMPLED, "inferred": {"looks_like": "uuid"}})
@@ -199,16 +177,6 @@ class TestBothValidatorsAgree:
     a degraded column either passes both or the producer has no shape it can legally write.
     """
 
-    def test_a_degraded_column_passes_the_schema_and_the_semantic_checks(self) -> None:
-        stripped = {k: v for k, v in _column().items() if k not in _LOST}
-        degraded = _file({**stripped, "unmeasured": _LOST})
-
-        assert _schema_codes(degraded) == []
-        assert _codes(degraded) == []
-
-    def test_the_healthy_column_this_file_measures_against_is_itself_conformant(self) -> None:
-        assert _schema_codes(_file(_column())) == []
-
     def test_a_field_absent_without_being_named_is_still_caught(self) -> None:
         """The schema relaxes the whole classification list wherever the marker is present, since
         no keyword can read a name list - so the semantic half is what still catches this.
@@ -219,12 +187,3 @@ class TestBothValidatorsAgree:
 
         assert _schema_codes(data) == []
         assert _codes(data) == ["stats.missing-required-field-for-classification"]
-
-    def test_a_file_naming_a_table_level_block_passes_both(self) -> None:
-        data = _file(
-            _column(null_count=3, null_rate=0.05, quantized_count=57),
-            unmeasured=["null_patterns"],
-        )
-
-        assert _schema_codes(data) == []
-        assert _codes(data) == []

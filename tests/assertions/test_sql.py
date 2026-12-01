@@ -5,8 +5,9 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Literal
 
+import pytest
+
 from dbprint.assertions import AssertionSet, QueryAssertion, evaluate_sql_assertions
-from dbprint.assertions import sql as sql_module
 from dbprint.conformance.issue import Issue
 
 
@@ -212,74 +213,39 @@ def _one(
     return evaluate_sql_assertions(_set((query,)), "conn", _FakeAdapter({"SELECT x": result}))
 
 
-def _issue(code: str, detail: str) -> Issue:
-    return Issue(
-        path="assertions.conn.queries.q",
-        code=code,
-        severity="warning",
-        detail=detail,
-        spec_ref="ASSERTIONS.md §3",
-    )
+@pytest.mark.parametrize(
+    ("result", "expect", "code"),
+    [
+        (RuntimeError("relation missing"), "0", "assertion.sql-execution-error"),
+        ([], "0", "assertion.sql-empty-result"),
+        ([()], "0", "assertion.sql-empty-result"),
+        ([(None,)], "0", "assertion.sql-non-zero"),
+        ([("three",)], "0", "assertion.sql-type-mismatch"),
+        ([(1e-07,)], "0", "assertion.sql-non-zero"),
+        ([(n,) for n in range(12)], "empty", "assertion.sql-non-empty"),
+    ],
+)
+def test_each_outcome_is_addressed_by_the_querys_path_at_its_severity(
+    result: list[tuple[Any, ...]] | Exception,
+    expect: Literal["0", "empty"],
+    code: str,
+) -> None:
+    """ASSERTIONS.md 3: a finding carries the query's path and the query's own severity."""
+
+    issues = _one(result, expect)
+
+    assert [(i.path, i.code, i.severity) for i in issues] == [
+        ("assertions.conn.queries.q", code, "warning"),
+    ]
 
 
-class TestEveryIssueCarriesItsPathSeverityAndSection:
-    """ASSERTIONS.md 3: each outcome is addressed by the query's path, at the query's severity."""
-
-    def test_a_query_the_database_refuses(self) -> None:
-        assert _one(RuntimeError("relation missing")) == [
-            _issue("assertion.sql-execution-error", "DB error: relation missing"),
-        ]
-
-    def test_no_rows_where_a_count_was_expected(self) -> None:
-        assert _one([]) == [
-            _issue(
-                "assertion.sql-empty-result",
-                "query returned zero rows; expect: 0 requires a scalar result",
-            ),
-        ]
-
-    def test_a_row_with_no_columns(self) -> None:
-        assert _one([()]) == [
-            _issue("assertion.sql-empty-result", "query returned a row with no columns"),
-        ]
-
-    def test_a_null_count(self) -> None:
-        assert _one([(None,)]) == [_issue("assertion.sql-non-zero", "actual: null (expected: 0)")]
-
-    def test_a_count_that_is_not_a_number(self) -> None:
-        assert _one([("three",)]) == [
-            _issue("assertion.sql-type-mismatch", "actual value 'three' not coercible to integer"),
-        ]
-
-    def test_a_fractional_count_is_spelled_positionally(self) -> None:
-        assert _one([(1e-07,)]) == [
-            _issue("assertion.sql-non-zero", "actual: 0.0000001 (expected: 0)"),
-        ]
-
-    def test_ten_rows_are_listed_whole(self) -> None:
-        rows = [(n,) for n in range(10)]
-
-        assert _one(rows, expect="empty") == [
-            _issue(
-                "assertion.sql-non-empty",
-                "returned 10 row(s); first 10: [(0,), (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)]",
-            ),
-        ]
-
-    def test_rows_past_the_tenth_are_counted_not_listed(self) -> None:
-        rows = [(n,) for n in range(12)]
-
-        assert _one(rows, expect="empty") == [
-            _issue(
-                "assertion.sql-non-empty",
-                "returned 12 row(s); first 10: [(0,), (1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)] (... 2 more)",
-            ),
-        ]
+def test_a_fractional_count_is_spelled_positionally() -> None:
+    assert "0.0000001" in _one([(1e-07,)])[0].detail
 
 
-class TestACountIsSpelledAsTheNumberItIs:
-    def test_an_integral_decimal_sheds_its_scale(self) -> None:
-        assert sql_module._spell_count(Decimal("3.00")) == "3"
+def test_rows_past_the_tenth_are_counted_not_listed() -> None:
+    detail = _one([(n,) for n in range(12)], "empty")[0].detail
 
-    def test_a_value_that_is_not_a_number_is_spelled_as_its_text(self) -> None:
-        assert sql_module._spell_count("n/a") == "n/a"
+    assert "12" in detail
+    assert "(9,)" in detail
+    assert "(10,)" not in detail

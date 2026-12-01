@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from dbprint.spec.classification import classify
@@ -69,40 +71,87 @@ def test_a_part_sits_inside_its_longest_proper_prefix() -> None:
     assert display("items", "[*].lot") == "items[*].lot"
 
 
-def test_the_chain_reads_a_part_and_every_part_it_sits_inside_nearest_first() -> None:
-    readings = {".a": "a", ".a[*]": "a-elements", ".a[*].b": "b", ".z": "z"}
+_EQUALS = [
+    pytest.param(
+        lambda: classify("STRUCT(a INTEGER)[]", None, False, 50, has_parts=True),
+        "composite",
+        id="test_a_descended_column_is_composite_unless_it_holds_json",
+    ),
+    pytest.param(
+        lambda: classify("MAP(VARCHAR, VARCHAR)", None, False, 50, has_parts=True),
+        "composite",
+        id="test_a_descended_column_is_composite_unless_it_holds_json",
+    ),
+    pytest.param(
+        lambda: classify("jsonb", 40, False, 50, has_parts=True),
+        "json",
+        id="test_a_descended_column_is_composite_unless_it_holds_json",
+    ),
+    pytest.param(
+        lambda: classify("STRUCT(a INTEGER)[]", None, False, 50),
+        "unsupported",
+        id="test_a_descended_column_is_composite_unless_it_holds_json",
+    ),
+    pytest.param(
+        lambda: enclosing_chain(
+            ".a[*].b.c",
+            {".a": "a", ".a[*]": "a-elements", ".a[*].b": "b", ".z": "z"},
+        ),
+        ("b", "a-elements", "a"),
+        id="test_the_chain_reads_a_part_and_every_part_it_sits_inside_nearest_first",
+    ),
+    pytest.param(
+        lambda: enclosing_chain(
+            ".a[*].b",
+            {".a": "a", ".a[*]": "a-elements", ".a[*].b": "b", ".z": "z"},
+        ),
+        ("b", "a-elements", "a"),
+        id="test_the_chain_reads_a_part_and_every_part_it_sits_inside_nearest_first",
+    ),
+    pytest.param(
+        lambda: enclosing_chain(
+            ".z",
+            {".a": "a", ".a[*]": "a-elements", ".a[*].b": "b", ".z": "z"},
+        ),
+        ("z",),
+        id="test_the_chain_reads_a_part_and_every_part_it_sits_inside_nearest_first",
+    ),
+    pytest.param(
+        lambda: enclosing_chain(
+            ".q.r",
+            {".a": "a", ".a[*]": "a-elements", ".a[*].b": "b", ".z": "z"},
+        ),
+        (),
+        id="test_the_chain_reads_a_part_and_every_part_it_sits_inside_nearest_first",
+    ),
+    pytest.param(
+        lambda: select_parts({".b": 10, ".a": 10, ".c": 30, ".d": 1}, 3, 3),
+        (".c", ".a", ".b"),
+        id="test_parts_are_kept_by_occurrences_then_path_text",
+    ),
+    pytest.param(
+        lambda: select_parts({".tags": 10, ".tags[*]": 40, ".z": 20}, 3, 3),
+        (".z", ".tags", ".tags[*]"),
+        id="test_a_child_outnumbering_its_parent_waits_for_it",
+    ),
+    pytest.param(
+        lambda: select_parts({".a": 5, ".b": 9, ".a.x": 4}, 1, 3),
+        (".b",),
+        id="test_a_child_of_a_part_left_out_is_never_kept",
+    ),
+    pytest.param(
+        lambda: select_parts({".a.x": 4}, 5, 3),
+        (),
+        id="test_a_child_of_a_part_left_out_is_never_kept",
+    ),
+    pytest.param(
+        lambda: select_parts({".a": 3, ".a.b": 3, ".a.b.c": 3}, 10, 2),
+        (".a", ".a.b"),
+        id="test_a_path_deeper_than_the_bound_is_never_kept",
+    ),
+]
 
-    assert enclosing_chain(".a[*].b.c", readings) == ("b", "a-elements", "a")
-    assert enclosing_chain(".a[*].b", readings) == ("b", "a-elements", "a")
-    assert enclosing_chain(".z", readings) == ("z",)
-    assert enclosing_chain(".q.r", readings) == ()
 
-
-def test_parts_are_kept_by_occurrences_then_path_text() -> None:
-    candidates = {".b": 10, ".a": 10, ".c": 30, ".d": 1}
-
-    assert select_parts(candidates, 3, 3) == (".c", ".a", ".b")
-
-
-def test_a_child_outnumbering_its_parent_waits_for_it() -> None:
-    candidates = {".tags": 10, ".tags[*]": 40, ".z": 20}
-
-    assert select_parts(candidates, 3, 3) == (".z", ".tags", ".tags[*]")
-
-
-def test_a_child_of_a_part_left_out_is_never_kept() -> None:
-    candidates = {".a": 5, ".b": 9, ".a.x": 4}
-
-    assert select_parts(candidates, 1, 3) == (".b",)
-    assert select_parts({".a.x": 4}, 5, 3) == ()
-
-
-def test_a_path_deeper_than_the_bound_is_never_kept() -> None:
-    assert select_parts({".a": 3, ".a.b": 3, ".a.b.c": 3}, 10, 2) == (".a", ".a.b")
-
-
-def test_a_descended_column_is_composite_unless_it_holds_json() -> None:
-    assert classify("STRUCT(a INTEGER)[]", None, False, 50, has_parts=True) == "composite"
-    assert classify("MAP(VARCHAR, VARCHAR)", None, False, 50, has_parts=True) == "composite"
-    assert classify("jsonb", 40, False, 50, has_parts=True) == "json"
-    assert classify("STRUCT(a INTEGER)[]", None, False, 50) == "unsupported"
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

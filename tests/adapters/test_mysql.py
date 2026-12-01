@@ -10,7 +10,7 @@ import secrets
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import pytest
 import yaml
@@ -1361,6 +1361,27 @@ class TestOutOfRangeTemporal:
         assert stats.range.min == "0000-00-00T00:00:00"
         assert stats.unrepresentable == ("min",)
 
+    @pytest.mark.parametrize("unit", ["day", "week", "month"])
+    def test_a_zero_date_or_zero_in_date_value_is_a_bucket_of_its_own(
+        self,
+        mysql_test_db: dict[str, str],
+        unit: Literal["day", "week", "month"],
+    ) -> None:
+        self._seed(mysql_test_db, ["0000-00-00 00:00:00", "2020-02-00 00:00:00"])
+        adapter = build_mysql(mysql_test_db)
+        fqn = f"{mysql_test_db['database']}.germination_reading"
+
+        try:
+            columns = adapter.introspect_columns(fqn)
+            counts, _ = adapter.compute_base_statistics(fqn, columns, StatisticsConfig())
+            buckets = dict(adapter.probe_timeline(fqn, columns, counts, "taken_at", unit))
+        finally:
+            adapter.close()
+
+        assert buckets["0000-00-00T00:00:00"] == 1
+        assert buckets["2020-02-00T00:00:00"] == 1
+        assert sum(buckets.values()) == 242
+
     def test_ordinary_values_render_byte_identical(self, mysql_test_db: dict[str, str]) -> None:
         """Ordinary values are unaffected by the out-of-range handling above."""
 
@@ -1609,3 +1630,41 @@ def _scratch_database(
         }
     finally:
         admin(f"DROP DATABASE IF EXISTS `{name}`")
+
+
+class TestAZeroDateIsListed:
+    """mysql-connector builds `None` for `0000-00-00`; the list writes it as the server stores it."""
+
+    def test_a_zero_date_and_datetime_beside_ordinary_values(
+        self,
+        mysql_test_db: dict[str, str],
+        tmp_path: Path,
+    ) -> None:
+        _execute(
+            mysql_test_db,
+            "SET SESSION sql_mode = ''",
+            "CREATE TABLE gauge (id INT PRIMARY KEY, sown DATE, cut_at DATETIME, opens TIME, made YEAR)",
+            "INSERT INTO gauge VALUES "
+            + ", ".join(
+                f"({i}, '{'0000-00-00' if i % 2 == 0 else '2025-06-01'}', "
+                f"'{'0000-00-00 00:00:00' if i % 2 == 0 else '2025-06-01 10:00:00'}', "
+                f"'{'-01:30:00' if i % 2 == 0 else '838:59:59'}', {0 if i % 2 == 0 else 1999})"
+                for i in range(30)
+            ),
+        )
+        conn = connection_config(adapter="mysql", output=tmp_path)
+        Engine(build_mysql(mysql_test_db), conn, tmp_path).generate()
+
+        assert conformance_errors(tmp_path / "primary") == []
+
+        path = next(tmp_path.rglob("gauge/statistics.yaml"))
+        columns = yaml.safe_load(path.read_text())["columns"]
+
+        def listed(name: str) -> list[tuple[Any, int]]:
+            return sorted((e["value"], e["count"]) for e in columns[name]["values"])
+
+        assert all("unmeasured" not in column for column in columns.values())
+        assert listed("sown") == [("0000-00-00", 15), ("2025-06-01", 15)]
+        assert listed("cut_at") == [("0000-00-00T00:00:00", 15), ("2025-06-01T10:00:00", 15)]
+        assert listed("opens") == [("-01:30:00", 15), ("838:59:59", 15)]
+        assert listed("made") == [(0, 15), (1999, 15)]

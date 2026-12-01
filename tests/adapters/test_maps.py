@@ -7,14 +7,17 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, LiteralString, cast
 
+import duckdb
 import pytest
 
 from dbprint.adapters import ClickhouseAdapter, DatabricksAdapter, PostgresAdapter
 from dbprint.adapters.base import PartSource, key_literal
 from dbprint.adapters.dialect import Vendor
+from dbprint.adapters.duckdb import DuckdbAdapter
 from dbprint.adapters.sql_layout import select_from
-from dbprint.config import PartsProfile
+from dbprint.config import PartsProfile, StatisticsConfig
 from dbprint.config.project import RedactRule
+from dbprint.spec.parts import member
 from tests.adapters._composites import duckdb_print, generate, parts_of, psql, snowflake
 from tests.adapters._credentials import DATABRICKS_CREDS
 from tests.adapters._dialects import STATS_MODULES, foreign_fragments
@@ -27,7 +30,20 @@ _LABELS = (
         "(2, MAP {'unit': 'F', 'site': NULL}), (3, MAP {'unit': 'C'}), (4, MAP {}), (5, NULL)"
     ),
 )
+_PLANTED = "sk" + "_live_" + "Zb7Hc2Vq5Lw9Rt3Yp8Mn1Ej4"
 _AWKWARD = "it's \\ a\nkey"
+
+
+def _wide_labels(key: str) -> tuple[str, str]:
+    return (
+        "CREATE TABLE gauge (gauge_no INTEGER, labels MAP(VARCHAR, INTEGER))",
+        (
+            "INSERT INTO gauge SELECT i, MAP("
+            "list_append(list_transform(range(25), lambda x: 'k' || x), "
+            f"CASE WHEN i % 3 = 0 THEN '{key}' ELSE 'e' || i END), "
+            "list_append(list_transform(range(25), lambda x: x), i)) FROM range(3000) r(i)"
+        ),
+    )
 
 
 class TestDuckdb:
@@ -155,6 +171,48 @@ class TestDuckdb:
         assert _traced(caplog)
         assert "'unit'" not in _traced(caplog)
         assert "'site'" not in _traced(caplog)
+
+    def test_a_key_ranked_past_the_value_list_still_withholds_the_key_set_under_a_credential_rule(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="dbprint.adapters")
+        key = _PLANTED
+        labels = duckdb_print(
+            tmp_path,
+            *_wide_labels(key),
+            parts=PartsProfile(max=40),
+            redact=(RedactRule(sensitivity=("credential",), with_="drop"),),
+        )["gauge"]["labels"]
+
+        assert list(labels["parts"]) == ["[keys]"]
+        assert labels["parts"]["[keys]"]["inferred"]["sensitivity"] == "credential"
+        assert labels["parts"]["[keys]"]["redacted"] == "drop"
+        assert key not in "".join(p.read_text() for p in tmp_path.rglob("*.yaml") if p.is_file())
+        assert _traced(caplog)
+        assert key not in _traced(caplog)
+
+    def test_a_key_sets_spells_are_the_keys_a_member_step_would_spell(self, tmp_path: Path) -> None:
+        key = _PLANTED
+        database = tmp_path / "garden.duckdb"
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(str(database))
+
+        for statement in _wide_labels(key):
+            con.execute(statement)
+
+        con.close()
+        parts = parts_of(
+            DuckdbAdapter({"database": str(database)}),
+            "gauge",
+            "labels",
+            StatisticsConfig(max_parts=40),
+        ).parts
+        key_set = next(part for part in parts if part.path == "[keys]")
+
+        assert key in key_set.spells
+        assert member(key) in {part.path for part in parts}
 
     def test_a_key_listed_without_its_key_set_is_withheld(self, tmp_path: Path) -> None:
         solo = duckdb_print(

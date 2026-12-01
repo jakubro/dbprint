@@ -4,17 +4,23 @@ Locates a server binary (initdb, mariadbd, ...); a container apt-installs what i
 retries, while a host miss raises rather than mutating the developer's system. apt runs with
 `APT::Sandbox::User=root`, since `_apt` cannot write its temp files in some images.
 
-Run directly (`python -m tests._provisioning`, wired into `just install`) to warm Delta Lake's
-Maven/Ivy jar resolution once at install time - see `warm_delta_ivy_cache()`.
+Run directly (`python -m tests._provisioning`, wired into `just install`) to fetch the BigQuery
+emulator and warm Delta Lake's Maven/Ivy jar resolution once at install time - see
+`ensure_bigquery_emulator()` and `warm_delta_ivy_cache()`.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import io
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import tarfile
+import urllib.request
 import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -32,6 +38,13 @@ SPARK_IVY_CACHE_PATH = Path("/tmp/dbprint--spark-ivy-cache")
 # Inside the cache, so a cache removed or moved aside reads as unresolved again.
 _DELTA_RESOLVED_MARKER = SPARK_IVY_CACHE_PATH / "dbprint-resolved"
 _DELTA_RESOLUTION_LOCK_PATH = Path("/tmp/dbprint--spark-ivy-cache.lock")
+
+_BIGQUERY_EMULATOR_VERSION = "0.8.1"
+_BIGQUERY_EMULATOR_SHA256 = {
+    "amd64": "8dbe6d3ebe3e8963523bada4a88a012d6a1bbc2ea779fbdc2e31d2e8c8c51c36",
+    "arm64": "4c6913619c90b4a8a9378993e797774390289f9c94deba483d2a6db9cefbc8c5",
+}
+_BIGQUERY_EMULATOR_DIR = Path(f"/tmp/dbprint--bigquery-emulator-{_BIGQUERY_EMULATOR_VERSION}")
 
 
 def in_container() -> bool:
@@ -131,10 +144,17 @@ def ensure_java() -> Path:
     )
 
 
-def delta_jars_cached() -> bool:
-    """Whether Delta's Spark jar has been resolved into the shared Ivy cache."""
+def ensure_bigquery_emulator() -> Path:
+    """Locate the pinned bigquery-emulator binary, downloading its checksummed release on miss."""
 
-    return any((SPARK_IVY_CACHE_PATH / "jars").glob("io.delta_delta-spark_*.jar"))
+    binary = _BIGQUERY_EMULATOR_DIR / "bigquery-emulator"
+
+    if not binary.exists():
+        with _install_lock():
+            if not binary.exists():
+                _download_bigquery_emulator(binary)
+
+    return binary
 
 
 def delta_jars_resolved() -> bool:
@@ -170,15 +190,10 @@ def warm_delta_ivy_cache() -> int:
     """Resolve and cache Delta Lake's Maven/Ivy jars once, returning the process exit code.
 
     `delta-spark` ships no jars, so warming here turns a Maven outage into a clear install-time
-    error. Exit 0 where no JVM can be found or installed - the Databricks tests skip on that too.
+    error.
     """
 
-    try:
-        ensure_java()
-    except RuntimeError as exc:
-        print(f"warm_delta_ivy_cache: {exc} Skipping - Databricks tests will skip too.")
-
-        return 0
+    ensure_java()
 
     # The notice pyproject.toml's filterwarnings ignores under pytest, for the reason given there.
     warnings.filterwarnings("ignore", "PySpark does not yet fully support pandas", FutureWarning)
@@ -262,5 +277,36 @@ def _apt_install(apt_packages: tuple[str, ...]) -> None:
             )
 
 
+def _download_bigquery_emulator(binary: Path) -> None:
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    version = _BIGQUERY_EMULATOR_VERSION
+    url = (
+        f"https://github.com/goccy/bigquery-emulator/releases/download/v{version}/"
+        f"bigquery-emulator_v{version}_linux_{arch}.tar.gz"
+    )
+
+    with urllib.request.urlopen(url, timeout=60) as response:
+        archive = response.read()
+
+    digest = hashlib.sha256(archive).hexdigest()
+
+    if digest != _BIGQUERY_EMULATOR_SHA256[arch]:
+        raise RuntimeError(
+            f"{url} has sha256 {digest}, not the pinned {_BIGQUERY_EMULATOR_SHA256[arch]}.",
+        )
+
+    # Renamed in from a staging dir: `exists()` must never see a partially extracted binary.
+    staging = binary.parent.with_name(binary.parent.name + ".partial")
+    shutil.rmtree(staging, ignore_errors=True)
+
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extract(binary.name, staging, filter="data")
+
+    binary.parent.mkdir(exist_ok=True)
+    (staging / binary.name).replace(binary)
+    staging.rmdir()
+
+
 if __name__ == "__main__":
+    ensure_bigquery_emulator()
     raise SystemExit(warm_delta_ivy_cache())

@@ -4,37 +4,11 @@ paths compute `distribution` through, guarded against a per-adapter copy.
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from dbprint.spec.distribution import classify, summarize
-
-
-class TestPriorityOrder:
-    """SPEC 2.2.5: dominant_value, then long_tail, then imbalanced, then uniform."""
-
-    def test_top_value_at_the_threshold_is_dominant(self) -> None:
-        assert classify([95, 5], 100, exhaustive=True) == "dominant_value"
-
-    def test_a_thin_tail_below_the_share_floor_is_long_tail(self) -> None:
-        assert classify([10, 8, 5], 100, exhaustive=False) == "long_tail"
-
-    def test_long_tail_is_skipped_on_an_exhaustive_list(self) -> None:
-        """An exhaustive list has no tail beyond itself (SPEC 2.2.5)."""
-
-        assert classify([10, 8, 5], 100, exhaustive=True) == "uniform"
-
-    def test_a_lopsided_pair_is_imbalanced(self) -> None:
-        assert classify([10, 2], 12, exhaustive=True) == "imbalanced"
-
-    def test_an_even_pair_is_uniform(self) -> None:
-        assert classify([6, 6], 12, exhaustive=True) == "uniform"
-
-    def test_empty_counts_is_uniform(self) -> None:
-        assert classify([], 100, exhaustive=True) == "uniform"
-
-    def test_zero_non_null_is_uniform(self) -> None:
-        assert classify([5], 0, exhaustive=True) == "uniform"
-
-    def test_all_zero_counts_is_uniform(self) -> None:
-        assert classify([0, 0], 100, exhaustive=True) == "uniform"
 
 
 class TestIncoherentRatioIsNeverPublishedAsSound:
@@ -54,20 +28,9 @@ class TestIncoherentRatioIsNeverPublishedAsSound:
 
         assert result not in ("dominant_value", "long_tail")
 
-    def test_a_coherent_list_is_unaffected(self) -> None:
-        assert classify([96, 1], 100, exhaustive=True) == "dominant_value"
-
 
 class TestSingleValueColumn:
     """SPEC 2.2.7: a `cardinality = 1` column reads `dominant_value`, coherent or not."""
-
-    def test_a_coherent_single_value_list_is_dominant(self) -> None:
-        assert classify([100], 100, exhaustive=True) == "dominant_value"
-
-    def test_an_incoherent_single_value_list_is_still_dominant(self) -> None:
-        """The ratio is unsound, but SPEC 2.2.7's rule needs no denominator."""
-
-        assert classify([60], 5, exhaustive=True) == "dominant_value"
 
     def test_a_truncated_single_entry_list_proves_no_cardinality(self) -> None:
         """`top_n_values: 1` yields one entry without enumerating the column."""
@@ -103,17 +66,85 @@ class TestTheSharedPhaseBUsesThisFunction:
         assert shared is classify
 
 
-def test_a_single_row_single_value_list_is_dominant() -> None:
-    assert classify([1], 1, exhaustive=True) == "dominant_value"
+_EQUALS = [
+    pytest.param(
+        lambda: classify([95, 5], 100, exhaustive=True),
+        "dominant_value",
+        id="TestPriorityOrder.test_top_value_at_the_threshold_is_dominant",
+    ),
+    pytest.param(
+        lambda: classify([10, 8, 5], 100, exhaustive=False),
+        "long_tail",
+        id="TestPriorityOrder.test_a_thin_tail_below_the_share_floor_is_long_tail",
+    ),
+    pytest.param(
+        lambda: classify([10, 8, 5], 100, exhaustive=True),
+        "uniform",
+        id="TestPriorityOrder.test_long_tail_is_skipped_on_an_exhaustive_list",
+    ),
+    pytest.param(
+        lambda: classify([10, 2], 12, exhaustive=True),
+        "imbalanced",
+        id="TestPriorityOrder.test_a_lopsided_pair_is_imbalanced",
+    ),
+    pytest.param(
+        lambda: classify([6, 6], 12, exhaustive=True),
+        "uniform",
+        id="TestPriorityOrder.test_an_even_pair_is_uniform",
+    ),
+    pytest.param(
+        lambda: classify([], 100, exhaustive=True),
+        "uniform",
+        id="TestPriorityOrder.test_empty_counts_is_uniform",
+    ),
+    pytest.param(
+        lambda: classify([5], 0, exhaustive=True),
+        "uniform",
+        id="TestPriorityOrder.test_zero_non_null_is_uniform",
+    ),
+    pytest.param(
+        lambda: classify([0, 0], 100, exhaustive=True),
+        "uniform",
+        id="TestPriorityOrder.test_all_zero_counts_is_uniform",
+    ),
+    pytest.param(
+        lambda: classify([96, 1], 100, exhaustive=True),
+        "dominant_value",
+        id="TestIncoherentRatioIsNeverPublishedAsSound.test_a_coherent_list_is_unaffected",
+    ),
+    pytest.param(
+        lambda: classify([100], 100, exhaustive=True),
+        "dominant_value",
+        id="TestSingleValueColumn.test_a_coherent_single_value_list_is_dominant",
+    ),
+    pytest.param(
+        lambda: classify([60], 5, exhaustive=True),
+        "dominant_value",
+        id="TestSingleValueColumn.test_an_incoherent_single_value_list_is_still_dominant",
+    ),
+    pytest.param(
+        lambda: classify([1], 1, exhaustive=True),
+        "dominant_value",
+        id="test_a_single_row_single_value_list_is_dominant",
+    ),
+    pytest.param(
+        lambda: classify([3], 10, exhaustive=False),
+        "uniform",
+        id="test_a_tail_share_of_exactly_the_threshold_is_not_a_long_tail",
+    ),
+    pytest.param(
+        lambda: classify([5, 0], 10, exhaustive=True),
+        "dominant_value",
+        id="test_an_exhaustive_list_with_one_non_zero_count_is_dominant",
+    ),
+    pytest.param(
+        lambda: classify([3, 1], 4, exhaustive=True),
+        "imbalanced",
+        id="test_a_count_of_one_is_a_non_zero_count",
+    ),
+]
 
 
-def test_a_tail_share_of_exactly_the_threshold_is_not_a_long_tail() -> None:
-    assert classify([3], 10, exhaustive=False) == "uniform"
-
-
-def test_an_exhaustive_list_with_one_non_zero_count_is_dominant() -> None:
-    assert classify([5, 0], 10, exhaustive=True) == "dominant_value"
-
-
-def test_a_count_of_one_is_a_non_zero_count() -> None:
-    assert classify([3, 1], 4, exhaustive=True) == "imbalanced"
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

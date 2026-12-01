@@ -238,18 +238,3 @@ def test_a_column_is_named_and_resolved_by_its_database_spelling(
     assert f"| {SPELLED_COLUMN} | " not in md
     assert payload["physical_names"] == {SPELLED_TABLE: {SPELLED_COLUMN: SPELLED_NAME}}
     assert (resolved["column"], resolved["match"]) == (SPELLED_COLUMN, "stored")
-
-
-def _pages(adversarial_print: AdversarialPrint, table: str, **arguments: str) -> tuple[str, dict]:
-    state = _state(adversarial_print)
-    query = {"table": table, **arguments}
-    md = _mcp_pages.joined(_mcp_pages.pages(state, "get_table_context", query))
-    payload = _mcp_pages.merged(
-        _mcp_pages.pages(state, "get_table_context", query | {"format": "json"}),
-    )
-
-    return md, payload
-
-
-def _md_row(text: str, column: str) -> str:
-    return next(line for line in text.splitlines() if line.startswith(f"| {column} |"))

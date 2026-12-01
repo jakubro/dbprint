@@ -326,7 +326,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"JSON_TYPE({operand})",
     null_name="null",
     general="JSON",
-    object_name="object",
     array_name="array",
     key_sql_type="STRING",
     names=frozenset({"json", "object", "array"}),
@@ -668,7 +667,8 @@ def _phase_a_statement(
             # carries no cardinality), so 0 is a dead value, not a claimed measurement.
             cardinality = 0
         else:
-            cardinality = int(row[idx])
+            # HLL errs both ways; `cardinality` is non-null-only (SPEC 2.2.2), so clamp to non_null.
+            cardinality = min(row_count - null_count, int(row[idx]))
             idx += 1
 
         out[col.name] = BaseStats(
@@ -970,10 +970,11 @@ def _temporal(
     config: StatisticsConfig,
 ) -> ColumnStats:
     quantiles = block.get("qs") or []
+    time_only = temporal_shape(col.classified_type) in ("time", "time_tz")
     rng = Range(
         min=measured_value(block.get("mn"), "range.min"),
         max=measured_value(block.get("mx"), "range.max"),
-        span_days=int(block["span"]) if block.get("span") is not None else 0,
+        span_days=0 if time_only else int(block["span"]) if block.get("span") is not None else None,
     )
     percentiles = {
         f"p{p:02d}": measured_value(quantiles[p], f"percentiles.p{p:02d}")

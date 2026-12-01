@@ -777,3 +777,124 @@ class TestAYamlReplyRepeatsNoObject:
         assert re.search(r"[&*]id\d{3}", result.output) is None
         assert vault["scope"]["note"] == ["one", "two"]
         assert vault["statistics"]["scope"]["note"] == ["one", "two"]
+
+
+def _scope_the_accession_print(
+    committed_print: Path,
+    *,
+    null_value_row: bool,
+    null_key: bool,
+) -> None:
+    path = committed_print / "production/arboretum/seedbank/accession/statistics.yaml"
+    statistics = yaml.safe_load(path.read_text(encoding="utf-8"))
+    statistics["scope"] = {"rows_scanned": 1000, "sample": 0.4}
+    columns = statistics["columns"]
+
+    for column in columns.values():
+        for field in ("values", "values_coverage", "values_coverage_method"):
+            column.pop(field, None)
+
+    storage = columns["storage_temperature_c"]
+
+    if null_value_row:
+        storage.update(
+            null_count=1000,
+            null_rate=1.0,
+            values=[{"value": "4.0", "count": 3}],
+            values_coverage=0.5,
+            values_coverage_method="measured",
+        )
+    else:
+        storage.update(null_count=500, null_rate=0.5)
+
+    columns["traits"]["parts"][".reclassified_taxon_id"]["null_count"] = 81 if null_key else 0
+    path.write_text(yaml.safe_dump(statistics, sort_keys=False), encoding="utf-8")
+
+
+class TestAScopedTableUnderThePurposeQuery:
+    """A share that holds for every row read is not a share of the table (SPEC 2.2.8).
+
+    Each state patches the one cell under test and strips every other source of the clause, so the
+    legend defines it only if that cell's own text does.
+    """
+
+    @staticmethod
+    def _query(
+        tmp_path: Path,
+        committed_print: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        **state: bool,
+    ) -> str:
+        _scope_the_accession_print(committed_print, **state)
+        _write_project(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(
+            main,
+            ["context", "arboretum.seedbank.accession", "--purpose", "query"],
+        )
+
+        assert result.exit_code == 0
+
+        return result.output
+
+    @staticmethod
+    def _defines_the_clause(output: str) -> bool:
+        return re.search(r"^- over the rows scanned: ", output, flags=re.MULTILINE) is not None
+
+    def test_a_value_row_null_on_every_row_read_says_so_over_the_rows_scanned(
+        self,
+        tmp_path: Path,
+        committed_print: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        output = self._query(
+            tmp_path,
+            committed_print,
+            monkeypatch,
+            null_value_row=True,
+            null_key=False,
+        )
+        row = next(
+            line for line in output.splitlines() if line.startswith("| storage_temperature_c |")
+        )
+
+        assert row.endswith("| 100% over the rows scanned |")
+        assert self._defines_the_clause(output)
+
+    def test_a_path_key_absent_from_every_row_read_says_so_over_the_rows_scanned(
+        self,
+        tmp_path: Path,
+        committed_print: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        output = self._query(
+            tmp_path,
+            committed_print,
+            monkeypatch,
+            null_value_row=False,
+            null_key=True,
+        )
+        line = next(
+            line
+            for line in output.splitlines()
+            if line.startswith("- traits (path reclassified_taxon_id)")
+        )
+
+        assert "nulls: 100% over the rows scanned" in line
+        assert self._defines_the_clause(output)
+
+    def test_a_scoped_table_whose_shares_are_partial_uses_no_clause(
+        self,
+        tmp_path: Path,
+        committed_print: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        output = self._query(
+            tmp_path,
+            committed_print,
+            monkeypatch,
+            null_value_row=False,
+            null_key=False,
+        )
+
+        assert "over the rows scanned" not in output

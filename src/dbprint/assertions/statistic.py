@@ -26,7 +26,7 @@ from dbprint.spec.predicate import (
     resolve as resolve_stat,
 )
 from dbprint.spec.redaction import is_redacted
-from dbprint.spec.scope import ScanScope, scope_of
+from dbprint.spec.scope import ScanScope, scanned_nothing, scope_of
 from . import issue as codes
 from .parser import AssertionSet, TablePredicates
 
@@ -102,9 +102,10 @@ def _evaluate_table(
     columns_stats = table_stats.get("columns") or {}
     scope = scope_of(table_stats)
     disabled = disabled_of(table_stats)
+    unscanned = scanned_nothing(table_stats)
 
     for col_name, col_preds in predicates.columns.items():
-        col_stats = columns_stats.get(col_name)
+        col_stats = {} if unscanned else columns_stats.get(col_name)
 
         if col_stats is None:
             issues.append(
@@ -129,6 +130,7 @@ def _evaluate_table(
                     col_stats,
                     scope,
                     disabled,
+                    unscanned=unscanned,
                 ),
             )
 
@@ -144,6 +146,8 @@ def _check_column_predicate(
     col_stats: dict[str, Any],
     scope: ScanScope | None = None,
     disabled: frozenset[str] = frozenset(),
+    *,
+    unscanned: bool = False,
 ) -> list[Issue]:
     """Evaluate one column predicate; emit at most one Issue."""
 
@@ -185,6 +189,20 @@ def _check_column_predicate(
                 severity="error",
                 detail=predicate.reason,
                 spec_ref="ASSERTIONS.md §2.1",
+            ),
+        ]
+
+    if unscanned:
+        return [
+            Issue(
+                path=_column_path(connection_name, fqn, column, stat),
+                code=codes.INAPPLICABLE_STAT,
+                severity="warning",
+                detail=(
+                    f"stat {stat!r} not measured for column {column!r}: the scoped read scanned "
+                    "no row (scope.rows_scanned: 0), so no column of this table was measured"
+                ),
+                spec_ref="ASSERTIONS.md §2.6",
             ),
         ]
 

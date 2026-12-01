@@ -88,9 +88,6 @@ SQL_PARAMS = [
     "sqlite",
 ]
 
-_BIGQUERY_EMULATOR_IMAGE = "ghcr.io/goccy/bigquery-emulator:0.8.1"
-
-
 # The wide contract table. The narrow tables (3 rows) pre-classify boolean/categorical, so
 # the numeric, temporal, top-values and distribution branches never run on them.
 # Against StatisticsConfig defaults, WIDE_ROW_COUNT clears `n * SMALL_TABLE_FACTOR` so
@@ -2158,24 +2155,13 @@ def _sql_literal(value: Any) -> str:
 
 @pytest.fixture(scope="session")
 def databricks_spark_session() -> Iterator[Any]:
-    """One local PySpark + Delta session per worker (startup takes 30-40s); proves dialect shape only.
-
-    Skips only for a missing JVM or Delta jars; a session that has both and will not start fails.
-    """
+    """One local PySpark + Delta session per worker (30-40s start); proves dialect shape only."""
 
     import shutil
 
-    from tests._provisioning import (
-        SPARK_IVY_CACHE_PATH,
-        delta_jars_cached,
-        delta_resolution,
-        ensure_java,
-    )
+    from tests._provisioning import SPARK_IVY_CACHE_PATH, delta_resolution, ensure_java
 
-    try:
-        ensure_java()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
+    ensure_java()
 
     from delta import configure_spark_with_delta_pip
     from pyspark.errors import PySparkRuntimeError
@@ -2212,9 +2198,6 @@ def databricks_spark_session() -> Iterator[Any]:
                 with delta_resolution():
                     spark = configure_spark_with_delta_pip(builder).getOrCreate()
             except PySparkRuntimeError as exc:
-                if not delta_jars_cached():
-                    pytest.skip(f"Delta's jars are not cached and could not be resolved: {exc}")
-
                 message = _substrates.start_failure("databricks (local Spark)", str(exc), root)
 
                 raise RuntimeError(message) from exc
@@ -2383,7 +2366,7 @@ def _seed_contract_schema_databricks(cursor: SparkCursor, schema: str) -> None:
     cursor.execute(f"INSERT INTO `{schema}`.tie_spellings VALUES\n" + _tie_spellings_values())
 
 
-# Session-scoped goccy/bigquery-emulator container, one per xdist worker; per-test dataset.
+# Session-scoped goccy/bigquery-emulator process, one per xdist worker; per-test dataset.
 
 
 class BigqueryEmulatorCursor:
@@ -2617,84 +2600,57 @@ def _emulator_ready(base_url: str) -> bool:
 
 @pytest.fixture(scope="session")
 def bigquery_emulator() -> Iterator[tuple[str, str]]:
-    """One `goccy/bigquery-emulator` container per xdist worker; proves statement shape only.
+    """One `goccy/bigquery-emulator` process per xdist worker; proves statement shape only."""
 
-    Skips only for a missing container runtime or image; one that has both and will not start fails.
-    """
+    from tests._provisioning import ensure_bigquery_emulator
 
-    import shutil
-
-    if shutil.which("podman") is None:
-        pytest.skip("no podman on PATH - BigQuery fixture needs a container runtime")
-
-    if not _image_available(_BIGQUERY_EMULATOR_IMAGE):
-        pytest.skip(f"{_BIGQUERY_EMULATOR_IMAGE} is not present locally and could not be pulled")
-
+    binary = ensure_bigquery_emulator()
     project = "dbprint-test"
     port = _free_tcp_port()
     grpc_port = _free_tcp_port()
-    container = "dbprint-bq-" + secrets.token_hex(4)
+    name = "dbprint-bq-" + secrets.token_hex(4)
     base_url = f"http://127.0.0.1:{port}"
     root = _scratch_root()
-    owner = _substrates.current_owner()
+    log = root / f"{name}.log"
 
-    with _substrates.registered(root, container, "bigquery", container=container):
+    with _substrates.registered(root, name, "bigquery", path=str(log), port=str(port)):
         try:
-            # `--network=host` with the emulator's own `--port`, not `-p` publishing: measured on
-            # this runtime, only the identity mapping (9050:9050) ever becomes reachable.
-            try:
-                subprocess.run(
+            with log.open("wb") as out:
+                emulator = subprocess.Popen(
                     [
-                        "podman",
-                        "run",
-                        "-d",
-                        "--rm",
-                        "--network=host",
-                        "--name",
-                        container,
-                        "--label",
-                        f"{_substrates.OWNER_LABEL}={owner.label()}",
-                        _BIGQUERY_EMULATOR_IMAGE,
+                        str(binary),
                         f"--project={project}",
+                        "--host=127.0.0.1",
                         f"--port={port}",
                         f"--grpc-port={grpc_port}",
                     ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
                 )
-            except subprocess.CalledProcessError as exc:
-                message = _substrates.start_failure("bigquery-emulator", exc.stderr, root, port)
 
-                raise RuntimeError(message) from exc
+            try:
+                deadline = time.monotonic() + 30
 
-            deadline = time.monotonic() + 30
+                while emulator.poll() is None and time.monotonic() < deadline:
+                    if _emulator_ready(base_url):
+                        break
 
-            while time.monotonic() < deadline:
-                if _emulator_ready(base_url):
-                    break
+                    time.sleep(0.2)
+                else:
+                    code = emulator.returncode
+                    state = "did not become ready within 30s" if code is None else f"exited {code}"
+                    said = f"{state}\n{_substrates.tail(log)}"
 
-                time.sleep(0.2)
-            else:
-                said = "did not become ready within 30s"
+                    raise RuntimeError(
+                        _substrates.start_failure("bigquery-emulator", said, root, port),
+                    )
 
-                raise RuntimeError(_substrates.start_failure("bigquery-emulator", said, root, port))
-
-            yield base_url, project
+                yield base_url, project
+            finally:
+                emulator.kill()
+                emulator.wait()
         finally:
-            subprocess.run(
-                ["podman", "stop", "-t", "0", container],
-                check=False,
-                capture_output=True,
-            )
-
-
-def _image_available(image: str) -> bool:
-    for argv in (["podman", "image", "exists", image], ["podman", "pull", "-q", image]):
-        if subprocess.run(argv, check=False, capture_output=True).returncode == 0:
-            return True
-
-    return False
+            log.unlink(missing_ok=True)
 
 
 @pytest.fixture

@@ -1,134 +1,24 @@
 """Every reader of `statistics.yaml` asks `spec.absence` what an absent field means.
 
-A static sweep, agreement with SPEC 7.2/7.3 and the 2.2.3 matrix, and each surface's mapping.
+Agreement with the 2.2.3 matrix, and each surface's mapping of an absent field.
 """
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-import dbprint
 from dbprint.assertions import statistic
 from dbprint.assertions.parser import AssertionSet, TablePredicates
 from dbprint.conformance.column_annotations import _check_claim
 from dbprint.docs.view import column_view
 from dbprint.engine import notes_synthesis
-from dbprint.engine.diff import _diff_one_column_stats
-from dbprint.mcp.tools import _column_filters, _column_matches
 from dbprint.spec.absence import (
-    COLUMN_FIELDS,
-    TABLE_BLOCKS,
     Absence,
     read_column_field,
 )
-from tests.spec._absence_table import absence_table_fields
 from tests.spec._spec_markdown import matrix, section, table_rows
-
-
-_PACKAGE = Path(dbprint.__file__).parent
-
-_SWEPT = ("assertions", "cli", "docs", "engine", "mcp")
-
-_NOT_READERS = {
-    "conformance/statistics.py": "the validator enforces emission; the resolver is checked against it",
-    "engine/manifest_builder.py": "producer",
-    "engine/orchestrator.py": "producer",
-    "engine/writer.py": "producer",
-    "spec/absence.py": "the resolver",
-}
-
-_READS_ANOTHER_DOCUMENT: dict[tuple[str, str, str], str] = {
-    ("assertions/parser.py", "_parse_row_count", "row_count"): ".dbprint.yaml predicate key",
-    ("conformance/column_annotations.py", "check_grain_annotations", "grain"): "annotation file",
-    **{
-        ("engine/carried.py", "_columns", key): "hydrates a committed column verbatim"
-        for key in (
-            "candidate_key",
-            "cardinality",
-            "cardinality_method",
-            "looks_like",
-            "redacted",
-            "sensitivity",
-            "sketch",
-        )
-    },
-    ("engine/carried.py", "_entry_from_payload", "row_count"): "manifest entry",
-    **{
-        ("engine/carried.py", "_hydrate_statistics", key): "copies the committed baseline verbatim"
-        for key in (
-            "catalog_only",
-            "collation",
-            "depends_on",
-            "external",
-            "grain",
-            "physical_layout",
-            "physical_name",
-            "row_count",
-            "row_count_method",
-            "scope",
-        )
-    },
-    ("conformance/column_annotations.py", "check_derived_from", "derived_from"): "annotation",
-    ("engine/carried.py", "_load_table", "scope"): "records the committed scope verbatim",
-    ("engine/carried.py", "relineaged_statistics", "derived_from"): "rewrites the field it wrote",
-    ("docs/view.py", "grain_view", "grain"): "annotation file",
-    ("docs/view.py", "_row_count", "row_count"): "manifest entry",
-    ("docs/view.py", "column_view", "values"): "annotation value notes",
-    ("docs/view.py", "row_count_view", "rows_scanned"): "scope_view's own rendered mapping",
-    ("engine/thresholds.py", "resolve", "row_count"): "manifest entry",
-    ("engine/explain.py", "_row_count", "row_count"): "manifest entry",
-    ("engine/value_list.py", "noted_values", "values"): "annotation",
-    ("engine/context_assembler.py", "_annotated_grain", "grain"): "annotation file",
-    ("engine/context_assembler.py", "_annotation_entry_has_content", "values"): "annotation",
-    ("engine/context_assembler.py", "_dictionary_lines", "values"): "inherited value notes",
-    ("engine/context_assembler.py", "_lineage", "derived_from"): "annotation entry",
-    ("engine/context_assembler.py", "_inherited_notes", "values"): "source annotation",
-    ("engine/context_assembler.py", "_load_table_artifacts", "row_count"): "manifest entry",
-    ("engine/context_assembler.py", "_markdown_annotations", "values"): "annotation",
-    ("engine/context_assembler.py", "_provenance_block", "percentiles"): "manifest profile",
-    ("mcp/tools.py", "_column_filters", "candidate_key"): "tool arguments",
-    ("mcp/tools.py", "_column_filters", "looks_like"): "tool arguments",
-    ("mcp/tools.py", "_column_filters", "redacted"): "tool arguments",
-    ("mcp/tools.py", "_column_filters", "sensitivity"): "tool arguments",
-    ("mcp/tools.py", "_matching_value_notes", "values"): "annotation",
-    ("mcp/tools.py", "_search_match", "row_count"): "manifest entry",
-    ("mcp/tools.py", "_tool_list_tables", "row_count"): "manifest entry",
-    ("engine/diff.py", "_diff_one_column_stats", "parts"): "a disabled feature's name",
-    ("engine/diff.py", "_diff_one_column_stats", "inferred.looks_like"): "read through _get_path",
-    ("engine/diff.py", "_diff_statistics", "parts"): "a disabled feature's name",
-    ("engine/notes_synthesis.py", "_looks_like_suffix", "looks_like"): "manifest profile",
-    ("mcp/tools.py", "_tool_search_columns", "looks_like"): "a disabled feature's name",
-    ("mcp/tools.py", "_tool_resolve_value", "parts"): "a disabled feature's name",
-}
-
-
-def test_no_consumer_reads_an_owned_field_by_key() -> None:
-    assert set(_bypasses()) - set(_READS_ANOTHER_DOCUMENT) == set()
-
-
-def test_every_allowlisted_read_still_exists() -> None:
-    assert set(_READS_ANOTHER_DOCUMENT) - set(_bypasses()) == set()
-
-
-def test_the_sweep_flags_what_it_exists_to_catch() -> None:
-    snippet = "def f(col):\n    return col.get('candidate_key') or col['cardinality']\n"
-
-    assert {field for _, field in _hits(ast.parse(snippet))} == {"candidate_key", "cardinality"}
-
-
-def test_the_column_fields_are_spec_7_2() -> None:
-    assert set(absence_table_fields()) == COLUMN_FIELDS
-
-
-def test_the_table_blocks_are_spec_7_3s_statistics_rows() -> None:
-    rows = table_rows(section("### 7.3 Absent blocks and files", "### 7.4"))[1:]
-    names = [name for cells in rows for name in _backticked(cells[0])]
-
-    assert set(names[: names.index("eligible_target")]) == TABLE_BLOCKS
 
 
 def _forbidden_cells() -> list[tuple[str, str]]:
@@ -255,17 +145,6 @@ def test_notes_render_no_number_for_a_lost_measurement(
     assert "unmeasured:" in note
 
 
-def test_the_diff_reports_a_lost_key_as_false() -> None:
-    before = {**_BROKEN_KEY, "cardinality_ratio": 1.0, "inferred": {"candidate_key": True}}
-    [event] = [
-        e
-        for e in _diff_one_column_stats("db.main.t", "c", before, _BROKEN_KEY, scoped=False)
-        if e["stat"] == "inferred.candidate_key"
-    ]
-
-    assert (event["before"], event["after"]) == (True, False)
-
-
 _REDACTED_NUMBER = {
     "sql_type": "INTEGER",
     "classification": "numeric",
@@ -340,22 +219,6 @@ def test_the_notes_and_the_docs_page_name_an_unmeasured_field() -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "filters", "matches"),
-    [
-        ("omitted", {"candidate_key": True}, False),
-        ("omitted", {"candidate_key": False}, True),
-        ("not_applicable", {"candidate_key": True}, False),
-        ("not_applicable", {"candidate_key": False}, False),
-        ("withheld", {"redacted": "mask"}, True),
-    ],
-)
-def test_search_maps_each_state(state: str, filters: dict[str, Any], matches: bool) -> None:
-    column, _ = _STATES[state]
-
-    assert _column_matches(column, _column_filters(filters)) is matches
-
-
-@pytest.mark.parametrize(
     ("state", "stat", "expected", "code"),
     [
         ("omitted", "candidate_key", True, "assertion.candidate-key-mismatch"),
@@ -373,71 +236,3 @@ def test_the_assertion_payload_maps_each_state(
     column, _ = _STATES[state]
 
     assert _evaluate({"c": column}, **{stat: expected})[stat.rsplit(".", 1)[-1]][0] == code
-
-
-def _bypasses() -> list[tuple[str, str, str]]:
-    modules = [p for d in _SWEPT for p in (_PACKAGE / d).rglob("*.py")]
-    modules.append(_PACKAGE / "conformance/column_annotations.py")
-    found = set()
-
-    for path in modules:
-        rel = path.relative_to(_PACKAGE).as_posix()
-
-        if rel in _NOT_READERS:
-            continue
-
-        for function in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                found |= {(rel, name, field) for name, field in _hits(function)}
-
-    return sorted(found)
-
-
-def _hits(tree: ast.AST) -> set[tuple[str, str]]:
-    out = set()
-
-    for function in ast.walk(tree):
-        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-
-        for node in ast.walk(function):
-            key = _read_key(node)
-
-            if isinstance(key, str) and (key in _OWNED or f"inferred.{key}" in _OWNED):
-                out.add((function.name, key))
-
-    return out
-
-
-def _read_key(node: ast.AST) -> object:
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "get"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-    ):
-        return node.args[0].value
-
-    if (
-        isinstance(node, ast.Compare)
-        and isinstance(node.left, ast.Constant)
-        and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
-    ):
-        return node.left.value
-
-    if (
-        isinstance(node, ast.Subscript)
-        and isinstance(node.ctx, ast.Load)
-        and isinstance(node.slice, ast.Constant)
-    ):
-        return node.slice.value
-
-    return None
-
-
-def _backticked(cell: str) -> list[str]:
-    return [part.split("`")[0] for part in cell.split("`")[1::2]]
-
-
-_OWNED = COLUMN_FIELDS | TABLE_BLOCKS

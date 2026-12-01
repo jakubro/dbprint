@@ -33,14 +33,6 @@ _SETUP = (
 def fdw_db(postgres_cluster: PostgresCluster) -> Iterator[dict[str, str]]:
     """A loopback `postgres_fdw` server into its own database, and a foreign table over it."""
 
-    with pg_connect(postgres_cluster.creds()) as conn:
-        available = conn.execute(
-            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgres_fdw'",
-        ).fetchone()
-
-    if available is None:
-        pytest.skip("postgres_fdw is not installed on the suite's Postgres")
-
     with fresh_database(postgres_cluster, "fdw") as creds:
         with pg_connect(creds) as conn:
             for statement in (

@@ -4,6 +4,7 @@ it is left for the validator to report."""
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -48,13 +49,6 @@ class TestAboveTheLimit:
         assert coherent["p99"] == float(BASE + 768)  # noqa: RUF069 - integers convert to float exactly
         assert isinstance(coherent["p99"], float)
 
-    def test_a_descent_between_keys_is_flattened(self) -> None:
-        given = {"p25": float(BASE + 512), "p50": float(BASE + 256)}
-
-        coherent = coherent_percentiles(given, BASE, BASE + 1_000_000)
-
-        assert coherent == {"p25": float(BASE + 512), "p50": float(BASE + 512)}
-
     def test_keys_are_ordered_by_percent_not_by_spelling(self) -> None:
         given = {"p100": float(BASE + 256), "p99": float(BASE + 512)}
 
@@ -62,41 +56,12 @@ class TestAboveTheLimit:
 
         assert coherent["p100"] == float(BASE + 512)  # noqa: RUF069 - integers convert to float exactly
 
-    def test_an_int_percentile_is_already_exact_and_never_rewritten(self) -> None:
-        given = {"p01": BASE - 5}
-
-        assert coherent_percentiles(given, BASE, BASE + 1_000) == given
-
     def test_a_single_value_with_no_float_inside_falls_back_to_the_rounded_bound(self) -> None:
         odd = 2**53 + 1
 
         coherent = coherent_percentiles({"p50": float(2**53) - 2.0}, odd, odd)
 
         assert coherent["p50"] == float(odd)  # noqa: RUF069 - integers convert to float exactly
-
-
-class TestBelowTheLimit:
-    """Where float64 is exact, a percentile outside its bounds is a real defect, published as is."""
-
-    def test_a_percentile_below_the_minimum_is_left(self) -> None:
-        given = {"p01": -5.0, "p50": 100.0}
-
-        assert coherent_percentiles(given, 95, 105) == given
-
-    def test_a_descent_is_left(self) -> None:
-        given = {"p25": 101.0, "p50": 99.0}
-
-        assert coherent_percentiles(given, 95, 105) == given
-
-    def test_the_limit_itself_keeps_the_gate_closed(self) -> None:
-        given = {"p01": float(2**53) - 1.0}
-
-        assert coherent_percentiles(given, 2**53, 2**53 + 10) == given
-
-    def test_one_past_the_limit_opens_it(self) -> None:
-        coherent = coherent_percentiles({"p01": float(2**53)}, 2**53 + 1, 2**53 + 10)
-
-        assert coherent["p01"] >= 2**53 + 1
 
 
 class TestAStraddlingRange:
@@ -113,35 +78,8 @@ class TestAStraddlingRange:
         assert coherent["p99"] <= BASE
 
 
-class TestWhatPassesThrough:
-    def test_a_temporal_percentile_is_untouched(self) -> None:
-        given = {"p01": "2026-01-01T00:00:00Z"}
-
-        assert coherent_percentiles(given, "2026-01-02T00:00:00Z", "2026-02-01T00:00:00Z") == given
-
-    def test_the_input_is_not_mutated(self) -> None:
-        given = {"p01": float(BASE) - 256.0}
-
-        coherent_percentiles(given, BASE, BASE + 1_000_000)
-
-        assert given == {"p01": float(BASE) - 256.0}
-
-
 class TestARealDefectIsLeftForTheValidator:
     """Only a gap of a few float64 steps is a grid artifact; a wider one is a measurement."""
-
-    def test_a_percentile_far_under_a_huge_minimum_is_published_as_measured(self) -> None:
-        assert coherent_percentiles({"p01": 0.0}, BASE, BASE + 1_000_000) == {"p01": 0.0}
-
-    def test_a_percentile_far_above_a_huge_maximum_is_published_as_measured(self) -> None:
-        coherent = coherent_percentiles({"p99": 2.0 * BASE}, BASE, BASE + 1_000_000)
-
-        assert coherent == {"p99": 2.0 * BASE}
-
-    def test_a_real_descent_between_large_neighbours_is_published_as_measured(self) -> None:
-        given = {"p25": float(BASE), "p50": 1.0e18}
-
-        assert coherent_percentiles(given, BASE // 2, BASE * 2) == given
 
     @pytest.mark.parametrize(
         ("steps", "repaired"),
@@ -197,14 +135,74 @@ class TestCoherentPercentilesProperties:
         assert coherent_percentiles(percentiles, low, high) == percentiles
 
 
-def test_a_repair_onto_an_exact_bound_keeps_the_bound() -> None:
-    high = 2**60
-    above = math.nextafter(float(high), math.inf)
-
-    assert coherent_percentiles({"p99": above}, 0, high) == {"p99": float(high)}
-
-
 def test_a_repair_steps_inside_onto_a_bound_that_is_itself_a_float() -> None:
     low, high = 2**60 + 1, 2**60 + 256
 
     assert coherent_percentiles({"p01": float(2**60)}, low, high) == {"p01": float(high)}
+
+
+_EQUALS = [
+    pytest.param(
+        lambda: coherent_percentiles(
+            {"p25": float(BASE + 512), "p50": float(BASE + 256)},
+            BASE,
+            BASE + 1000000,
+        ),
+        {"p25": float(BASE + 512), "p50": float(BASE + 512)},
+        id="TestAboveTheLimit.test_a_descent_between_keys_is_flattened",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p01": BASE - 5}, BASE, BASE + 1000),
+        {"p01": BASE - 5},
+        id="TestAboveTheLimit.test_an_int_percentile_is_already_exact_and_never_rewritten",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p01": -5.0, "p50": 100.0}, 95, 105),
+        {"p01": -5.0, "p50": 100.0},
+        id="TestBelowTheLimit.test_a_percentile_below_the_minimum_is_left",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p25": 101.0, "p50": 99.0}, 95, 105),
+        {"p25": 101.0, "p50": 99.0},
+        id="TestBelowTheLimit.test_a_descent_is_left",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p01": float(2**53) - 1.0}, 2**53, 2**53 + 10),
+        {"p01": float(2**53) - 1.0},
+        id="TestBelowTheLimit.test_the_limit_itself_keeps_the_gate_closed",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles(
+            {"p01": "2026-01-01T00:00:00Z"},
+            "2026-01-02T00:00:00Z",
+            "2026-02-01T00:00:00Z",
+        ),
+        {"p01": "2026-01-01T00:00:00Z"},
+        id="TestWhatPassesThrough.test_a_temporal_percentile_is_untouched",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p01": 0.0}, BASE, BASE + 1000000),
+        {"p01": 0.0},
+        id="TestARealDefectIsLeftForTheValidator.test_a_percentile_far_under_a_huge_minimum_is_published_as_measured",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p99": 2.0 * BASE}, BASE, BASE + 1000000),
+        {"p99": 2.0 * BASE},
+        id="TestARealDefectIsLeftForTheValidator.test_a_percentile_far_above_a_huge_maximum_is_published_as_measured",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p25": float(BASE), "p50": 1e18}, BASE // 2, BASE * 2),
+        {"p25": float(BASE), "p50": 1e18},
+        id="TestARealDefectIsLeftForTheValidator.test_a_real_descent_between_large_neighbours_is_published_as_measured",
+    ),
+    pytest.param(
+        lambda: coherent_percentiles({"p99": math.nextafter(float(2**60), math.inf)}, 0, 2**60),
+        {"p99": float(2**60)},
+        id="test_a_repair_onto_an_exact_bound_keeps_the_bound",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

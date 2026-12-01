@@ -28,7 +28,12 @@ from tests.conftest import pg_connect
 _SALT = "array-test-salt"
 
 
-def parts_of(adapter: Adapter, table: str, column: str) -> ColumnParts:
+def parts_of(
+    adapter: Adapter,
+    table: str,
+    column: str,
+    config: StatisticsConfig | None = None,
+) -> ColumnParts:
     """One column's descent, read straight off the adapter: these substrates extract no DDL."""
 
     adapter.connect()
@@ -40,9 +45,10 @@ def parts_of(adapter: Adapter, table: str, column: str) -> ColumnParts:
             if t.fqn.rsplit(".", 1)[-1] == table
         )
         columns = [c for c in adapter.introspect_columns(fqn) if c.name == column]
-        counts, _ = adapter.compute_base_statistics(fqn, columns, StatisticsConfig())
+        config = config or StatisticsConfig()
+        counts, _ = adapter.compute_base_statistics(fqn, columns, config)
 
-        return adapter.profile_parts(fqn, columns, StatisticsConfig(), counts)[column]
+        return adapter.profile_parts(fqn, columns, config, counts)[column]
     finally:
         adapter.close()
 

@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from dbprint.spec import profile as spec_profile
 from dbprint.spec.absence import block_value, column_value
-from dbprint.spec.scope import ScanScope, rows_scanned
+from dbprint.spec.scope import ScanScope, rows_scanned, scanned_nothing
 from dbprint.spec.value_text import spell_percent
 
 
@@ -123,7 +123,8 @@ def live_annotations(
 ) -> dict[str, dict[str, Any]]:
     """Per-column human notes whose column the statistics still list (SPEC 2.7.1).
 
-    A key naming an absent column is stale; with no columns map to judge by, every key stands.
+    A key naming an absent column is stale; with no columns map to judge by, or a scan that read
+    no row (SPEC 2.7.1), every key stands.
     """
 
     entries = {
@@ -132,7 +133,7 @@ def live_annotations(
 
     known = (statistics or {}).get("columns")
 
-    if not isinstance(known, dict):
+    if not isinstance(known, dict) or scanned_nothing(statistics):
         return entries
 
     return {name: entry for name, entry in entries.items() if name in known}

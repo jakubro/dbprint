@@ -21,14 +21,17 @@ from tests.live import _harness as harness
 # produces a run rather than a KeyError. Credentials resolve through ADC, not a dbprint var.
 _REQUIRED_ENV = ("BIGQUERY_PROJECT",)
 
-pytestmark = pytest.mark.skipif(
-    not all(os.environ.get(name) for name in _REQUIRED_ENV),
-    reason=(
-        f"set {', '.join(_REQUIRED_ENV)} to run the live BigQuery e2e (BIGQUERY_DATASET "
-        "defaults to dbprint_live). Runs real queries against a real project - each carries "
-        "the documented 10 MB-per-table billing minimum."
+pytestmark = [
+    pytest.mark.skipif(
+        not all(os.environ.get(name) for name in _REQUIRED_ENV),
+        reason=(
+            f"set {', '.join(_REQUIRED_ENV)} to run the live BigQuery e2e (BIGQUERY_DATASET "
+            "defaults to dbprint_live). Runs real queries against a real project - each carries "
+            "the documented 10 MB-per-table billing minimum."
+        ),
     ),
-)
+    pytest.mark.enable_socket,
+]
 
 CONN_NAME = "bigquery_live"
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "bigquery"

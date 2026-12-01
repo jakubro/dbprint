@@ -27,7 +27,7 @@
 - FK: every edge this column references that no human rejected, declared before inferred before measured, each with how it was found (json/yaml `relationships.yaml refers_to`)
 - values (complete): every distinct value, each with its share of the non-null scanned rows (json/yaml `values, values_coverage: 1.0`)
 - values (top N, covering X): the N most frequent values, each with its share of the non-null scanned rows; covering is the share those N hold together; the full list is in get_table_context with format: json or yaml, resolve_value checks whether one value occurs, and the query purpose shows the same 5 (json/yaml `values, values_coverage`)
-- range: the true lowest -> highest value, with the days between them on a temporal column (json/yaml `range.min, range.max, range.span_days`)
+- range: lowest -> highest value, with the days between them on a temporal column; a numeric bound is rounded outward, so it can sit just beyond the extreme value but never inside it (json/yaml `range.min, range.max, range.span_days`)
 - P1-P99: the 1st -> 99th percentile, where it differs from the range (json/yaml `percentiles.p01, percentiles.p99`)
 - at midnight: share of non-null scanned rows falling exactly on midnight (json/yaml `quantized_count`)
 - length: shortest -> longest value in characters (bytes on a binary type), with the average (json/yaml `length`)

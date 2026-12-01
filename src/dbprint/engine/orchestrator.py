@@ -44,6 +44,7 @@ from dbprint.adapters.base import (
     PhaseA,
     PhysicalLayout,
     Populated,
+    Range,
     RequiredFilter,
     TableCounts,
     TableMerging,
@@ -95,6 +96,7 @@ from dbprint.spec.classification import (
     is_string_like_type,
 )
 from dbprint.spec.coverage import coverage_share, is_incoherent
+from dbprint.spec.distribution import PROSE
 from dbprint.spec.edges import edge_detection
 from dbprint.spec.epoch import bounds_epoch_unit, sample_epoch_unit
 from dbprint.spec.fqn import join as join_fqn
@@ -109,16 +111,16 @@ from dbprint.spec.redaction import (
     is_redacted,
     redact_value,
 )
-from dbprint.spec.rounding import UnrepresentableValue, round_statistic
+from dbprint.spec.rounding import UnrepresentableValue, bounded_ratio, round_statistic
+from dbprint.spec.scope import scanned_nothing
+from dbprint.spec.sensitivity import Sensitivity, with_published_secrets
 from dbprint.spec.sensitivity import detect as detect_sensitivity
 from dbprint.spec.sketch import METHOD as SKETCH_METHOD
 from dbprint.spec.sketch import K as SKETCH_K
 from dbprint.spec.sketch import (
     SketchKind,
-    answerable_count,
     answerable_subset_containment,
     decode_sketch,
-    estimate_intersection,
     pack_sketch,
     sketch_kind,
 )
@@ -129,8 +131,8 @@ from dbprint.spec.statistics_matrix import (
     forbids,
     part_forbidden_fields,
 )
-from dbprint.spec.temporal_age import freshness_classification
-from dbprint.spec.temporal_age import max_age_days as derive_max_age_days
+from dbprint.spec.temporal_age import age_days as newest_value_age_days
+from dbprint.spec.temporal_age import freshness_classification, names_no_instant
 from dbprint.spec.v1 import FORMAT_VERSION
 from dbprint.spec.value_text import value_order_key
 from . import diff as diff_module
@@ -192,10 +194,6 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
-
-# The `looks_like` pattern whose columns publish no value list (SPEC 2.2.3). A literal, not
-# an import: the conformance validator states the same exemption independently.
-_PROSE = "prose"
 
 # The classifications whose SPEC 2.2.3 row carries a value list.
 _VALUE_LIST_CLASSIFICATIONS = {"boolean", "categorical", "foreign_key_candidate", "text"}
@@ -1391,7 +1389,8 @@ class Engine:
             degraded = bool(phase_a.unmeasured)
 
             # Detection sits between the phases: `looks_like` decides whether a value list
-            # is worth enumerating before Phase B pays for the scan.
+            # is worth enumerating before Phase B pays for the scan. The published-literal
+            # fold and redaction follow Phase B.
             detected = self._detect_columns(
                 tbl.fqn,
                 measured,
@@ -1419,6 +1418,7 @@ class Engine:
 
             stats = dict(phase_b.stats)
             unread = unsampled | set(phase_b.unmeasured)
+            detected = self._with_published_secrets(tbl.fqn, detected, stats, suppressed | unread)
             _warn_degraded_blocks(tbl.fqn, stats, self._conn.run.statement_timeout)
             _warn_degraded_phase_b(
                 tbl.fqn,
@@ -1898,7 +1898,16 @@ class Engine:
                 and ratio is not None
                 and (is_candidate_key(found.cardinality, ratio))
             ):
-                inferred = replace(inferred or Inferred(), candidate_key=True)
+                inferred = replace(
+                    inferred or Inferred(),
+                    candidate_key=True,
+                    candidate_key_exception=compute_candidate_key_exception(
+                        found.cardinality,
+                        "exact",
+                        rows_scanned,
+                        stats.null_count,
+                    ),
+                )
 
         parts = [
             self._enriched_part(
@@ -2004,11 +2013,11 @@ class Engine:
         occurrences = part.occurrences
         stats, classification, inferred = _part_detection(fqn, col, part, has_parts, settings)
         looks_like = inferred.looks_like if inferred is not None else None
-        freshness = (
-            _derive_freshness(stats.range.max, generated_at)
-            if classification == "temporal" and stats.range is not None
-            else None
-        )
+        freshness = None
+
+        if classification == "temporal" and stats.range is not None:
+            stats, freshness = _derive_day_counts(stats, generated_at, stats.sql_type)
+
         if pools_floats(part.path, classification, stats.sql_type):
             stats = replace(stats, values=None, frequencies=None, distribution=None)
         elif _withholds_values(classification, looks_like):
@@ -2154,8 +2163,8 @@ class Engine:
                     )
                 except Exception as exc:  # noqa: BLE001 - contain to this column, not the table
                     _LOG.warning("sensitivity detection failed for %s.%s: %s", fqn, col.name, exc)
-            # `candidate_key` rides the measured ratio alone (SPEC 4.2), independent of
-            # `classification`; its exception marker is meaningful only in that same band.
+            # `candidate_key` rides the measured ratio alone, independent of `classification`;
+            # its exception marker is decided from the counts (SPEC 4.2).
             candidate_key = cardinality_ratio is not None and is_candidate_key(
                 stats.cardinality,
                 cardinality_ratio,
@@ -2163,7 +2172,6 @@ class Engine:
             candidate_key_exception = (
                 compute_candidate_key_exception(
                     stats.cardinality,
-                    cardinality_ratio,
                     stats.cardinality_method,
                     counts.rows_scanned,
                     stats.null_count,
@@ -2196,18 +2204,53 @@ class Engine:
             ):
                 inferred = None
 
-            redaction = resolved_redaction(
-                self._conn,
-                f"{fqn}.{col.name}",
-                classification,
-                sensitivity,
-                looks_like_value,
-            )
             out[col.name] = _ColumnDetection(
                 classification=classification,
                 inferred=inferred,
-                redaction=redaction,
                 sample_error=sample_error,
+            )
+
+        return out
+
+    def _with_published_secrets(
+        self,
+        fqn: str,
+        detected: dict[str, _ColumnDetection],
+        stats: dict[str, ColumnStats],
+        unpublished: frozenset[str],
+    ) -> dict[str, _ColumnDetection]:
+        """Resolve every column's redaction, from the verdict after its published literals fold in."""
+
+        out: dict[str, _ColumnDetection] = {}
+
+        for name, detection in detected.items():
+            column_stats = stats.get(name)
+            inferred = detection.inferred
+            sensitivity = cast(Sensitivity | None, inferred.sensitivity if inferred else None)
+            literals = (
+                ()
+                if name in unpublished or column_stats is None
+                else _listed_literals(column_stats, detection.classification)
+            )
+            folded = with_published_secrets(sensitivity, literals)
+
+            if folded != sensitivity:
+                inferred = (
+                    replace(inferred, sensitivity=folded)
+                    if inferred is not None
+                    else Inferred(sensitivity=folded)
+                )
+
+            out[name] = replace(
+                detection,
+                inferred=inferred,
+                redaction=resolved_redaction(
+                    self._conn,
+                    f"{fqn}.{name}",
+                    detection.classification,
+                    folded,
+                    inferred.looks_like if inferred is not None else None,
+                ),
             )
 
         return out
@@ -2350,7 +2393,7 @@ class Engine:
             return None
 
         col_range = stats[column].range
-        unit = _timeline_unit(col_range.span_days if col_range is not None else None)
+        unit = _timeline_unit(col_range)
 
         try:
             with _operation("probe_timeline"):
@@ -3138,7 +3181,8 @@ class _ColumnDetection:
     """What the engine works out about one column before Phase B runs.
 
     Derived from Phase A's counts, the column's type and a value sample alone, which is what
-    makes it available in time to tell Phase B what to skip.
+    makes it available in time to tell Phase B what to skip; `redaction` stays None until
+    `Engine._with_published_secrets` resolves it after Phase B.
     """
 
     classification: Classification
@@ -3630,8 +3674,23 @@ def _suppressed_columns(detected: dict[str, _ColumnDetection]) -> frozenset[str]
     )
 
 
+def _listed_literals(stats: ColumnStats, classification: str) -> tuple[Any, ...]:
+    literals: list[Any] = []
+
+    if stats.values is not None and not forbids(classification, "values"):
+        literals += [entry.value for entry in stats.values]
+
+    if stats.range is not None and not forbids(classification, "range"):
+        literals += [stats.range.min, stats.range.max]
+
+    if stats.percentiles is not None and not forbids(classification, "percentiles"):
+        literals += list(stats.percentiles.values())
+
+    return tuple(literals)
+
+
 def _withholds_values(classification: str, looks_like: str | None) -> bool:
-    return classification == "text" and looks_like == _PROSE
+    return classification == "text" and looks_like == PROSE
 
 
 def _assemble_stats(
@@ -3686,7 +3745,11 @@ def _assemble_stats(
         freshness = None
 
         if detection.classification == "temporal" and column_stats.range is not None:
-            freshness = _derive_freshness(column_stats.range.max, generated_at)
+            column_stats, freshness = _derive_day_counts(
+                column_stats,
+                generated_at,
+                col.classified_type,
+            )
 
         out[col.name] = _EnrichedColumnStats(
             stats=column_stats,
@@ -3911,12 +3974,30 @@ def _owed_fields(
     return tuple(sorted(owed))
 
 
-def _derive_freshness(range_max: Any, profiled_at: str) -> Freshness:
-    """SPEC 2.2.4: `max_age_days` from the measured maximum and the run's own instant."""
+def _derive_day_counts(
+    stats: ColumnStats,
+    profiled_at: str,
+    sql_type: str,
+) -> tuple[ColumnStats, Freshness | None]:
+    """Drop the span here, not in SQL: MariaDB's `TIMESTAMPDIFF` counts a zero date."""
 
-    days = derive_max_age_days(range_max, profiled_at)
+    rng = stats.range
 
-    return Freshness(max_age_days=days, classification=freshness_classification(days))
+    if rng is None:
+        return stats, None
+
+    if rng.span_days is not None and (names_no_instant(rng.min) or names_no_instant(rng.max)):
+        stats = replace(stats, range=replace(rng, span_days=None))
+
+    days = newest_value_age_days(rng.max, profiled_at, sql_type)
+
+    if days is None:
+        return replace(
+            stats,
+            unmeasured=tuple(sorted({*(stats.unmeasured or ()), "freshness"})),
+        ), None
+
+    return stats, Freshness(max_age_days=days, classification=freshness_classification(days))
 
 
 def _stamp_values_coverage_method(
@@ -4137,15 +4218,22 @@ _TIMELINE_DAY_SPAN_CAP = 90
 _TIMELINE_WEEK_SPAN_CAP = 730
 
 
-def _timeline_unit(span_days: int | None) -> Literal["day", "week", "month"]:
-    """Adaptive bucket width, so the list stays a few dozen to low hundreds of entries wide -
-    an unknown span buckets by day, where `buckets` comes back empty anyway.
+def _timeline_unit(anchor: Range | None) -> Literal["day", "week", "month"]:
+    """Adaptive bucket width, so the list stays a few dozen to low hundreds of entries wide: a
+    bound naming no instant has no finite span and takes the widest unit, and an unknown span
+    buckets by day, where `buckets` comes back empty anyway.
     """
 
-    if span_days is None or span_days <= _TIMELINE_DAY_SPAN_CAP:
+    if anchor is None:
         return "day"
 
-    if span_days <= _TIMELINE_WEEK_SPAN_CAP:
+    if names_no_instant(anchor.min) or names_no_instant(anchor.max):
+        return "month"
+
+    if anchor.span_days is None or anchor.span_days <= _TIMELINE_DAY_SPAN_CAP:
+        return "day"
+
+    if anchor.span_days <= _TIMELINE_WEEK_SPAN_CAP:
         return "week"
 
     return "month"
@@ -4520,17 +4608,26 @@ def _part_detection(
         if looks_like == "numeric_string" and is_numeric_type(stats.sql_type):
             looks_like = None
 
-    sensitivity = (
-        detect_sensitivity(
-            last_member(part.path) or col.name,
-            samples,
-            assigned=assigned,
-            classification=classification,
-            table=split_fqn(fqn)[-1],
+    sensitivity = None
+
+    if classification != "unsupported":
+        listed = (
+            replace(stats, values=None)
+            if pools_floats(part.path, classification, stats.sql_type)
+            or _withholds_values(classification, looks_like)
+            else stats
         )
-        if classification != "unsupported"
-        else None
-    )
+        sensitivity = with_published_secrets(
+            detect_sensitivity(
+                last_member(part.path) or col.name,
+                samples,
+                assigned=assigned,
+                classification=classification,
+                table=split_fqn(fqn)[-1],
+            ),
+            (*_listed_literals(listed, classification), *part.spells),
+        )
+
     inferred = (
         Inferred(looks_like=looks_like, sensitivity=sensitivity)
         if looks_like is not None or sensitivity is not None
@@ -5123,7 +5220,10 @@ def _compute_observed(
 
     observed: dict[str, Any] = {
         "fanout_avg": compute_fanout_avg(child.row_count, child.null_count, child.cardinality),
-        "target_coverage": compute_cardinality_ratio(child.cardinality, parent.cardinality),
+        "target_coverage": min(
+            1.0,
+            compute_cardinality_ratio(child.cardinality, parent.cardinality),
+        ),
         "scope_compatible": True,
     }
 
@@ -5134,27 +5234,17 @@ def _compute_observed(
         observed["coherent"] = child.cardinality <= parent.cardinality
 
     if child.sketch and parent.sketch:
-        if len(child.sketch) < SKETCH_K:
-            # The child sketch is exhaustive, so containment is measured over the answerable
-            # subset, not scaled as for two truncated sketches (SPEC 2.2.14). No ratio, no
-            # upgrade: target_coverage keeps the cardinality-derived value set above.
-            result = answerable_subset_containment(child.sketch, parent.sketch)
+        result = answerable_subset_containment(child.sketch, parent.sketch)
 
-            if result is not None:
-                ratio, count = result
-                observed["containment"] = min(1.0, round(ratio, 6))
-                observed["answerable_count"] = count
-                estimated_intersection = round(ratio * child.cardinality)
-                observed["target_coverage"] = min(
-                    1.0,
-                    round(estimated_intersection / parent.cardinality, 6),
-                )
-        else:
-            intersection = estimate_intersection(child.sketch, parent.sketch)
-            # target_coverage is upgraded in place, not duplicated (SPEC 2.3.10).
-            observed["target_coverage"] = min(1.0, round(intersection / parent.cardinality, 6))
-            observed["containment"] = min(1.0, round(intersection / child.cardinality, 6))
-            observed["answerable_count"] = answerable_count(child.sketch, parent.sketch)
+        if result is not None:
+            ratio, count = result
+            observed["containment"] = min(1.0, round(ratio, 6))
+            observed["answerable_count"] = count
+            estimated_intersection = round(ratio * child.cardinality)
+            observed["target_coverage"] = min(
+                1.0,
+                bounded_ratio(estimated_intersection, parent.cardinality),
+            )
 
     return observed
 
@@ -5663,8 +5753,16 @@ def _table_state_from_context(
             sql_type=mask_ddl(c.sql_type),
             nullable=c.nullable,
             default=None if c.default is None else mask_ddl(c.default),
-            physical_name=(written.get(c.name) or {}).get("physical_name"),
-            collation=(written.get(c.name) or {}).get("collation"),
+            physical_name=(
+                written[c.name].get("physical_name")
+                if c.name in written
+                else (c.physical_name if c.physical_name != c.name else None)
+            ),
+            collation=(
+                written[c.name].get("collation")
+                if c.name in written
+                else (c.collation if c.collation != default_collation else None)
+            ),
         )
         for c in ctx.columns
     }
@@ -5699,7 +5797,11 @@ def _table_state_from_context(
     state.table_comment = ctx.comments.table
     state.table_comment_known = ctx.comments_known
     state.column_comments = dict(ctx.comments.columns)
-    state.statistics = diff_module.comparable_columns(ctx.statistics_payload.get("columns") or {})
+    state.statistics = (
+        None
+        if scanned_nothing(ctx.statistics_payload)
+        else diff_module.comparable_columns(ctx.statistics_payload.get("columns") or {})
+    )
     row_count = ctx.statistics_payload.get("row_count")
     state.row_count = row_count if isinstance(row_count, int) else None
     row_count_method = ctx.statistics_payload.get("row_count_method")

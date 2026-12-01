@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import time
 from functools import partial
 from pathlib import Path
 from typing import Any, LiteralString, cast
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from hypothesis import given
 
 from dbprint.adapters import ColumnStats, StatisticsConfig, TableCounts, TableScope, pg_catalog
 from dbprint.adapters import base as adapters_base
@@ -25,10 +27,12 @@ from dbprint.adapters.identifiers import Identity
 from dbprint.adapters.postgres import DIALECT, PostgresAdapter, PostgresConnectionError, introspect
 from dbprint.adapters.postgres.connection import ConnectionParams, exec_query
 from dbprint.adapters.postgres.ddl import extract_ddl, normalize
+from dbprint.adapters.postgres.rendering import render_temporal
 from dbprint.config import ProfileConfig, TablesConfig
 from dbprint.config.project import RuleConfig, RuleMatch
 from tests._engine_run import conformance_errors
 from tests._prints import connection_config
+from tests.adapters._zoned_clocks import ZONED_CLOCKS, literals_and_spellings
 from tests.conftest import pg_connect
 
 
@@ -2068,6 +2072,7 @@ class TestOutOfRangeTemporal:
         assert stats.range is not None
         assert stats.range.max == "52030-01-01T00:00:00Z"
         assert stats.unrepresentable == ("max",)
+        assert stats.range.span_days == 18265778
 
     def test_year_at_or_below_zero_is_marked(self, postgres_test_db: dict[str, str]) -> None:
         self._seed(postgres_test_db, ["4713-01-01 00:00:00+00 BC"])
@@ -2076,6 +2081,7 @@ class TestOutOfRangeTemporal:
         assert stats.range is not None
         assert stats.range.min == "4713-01-01T00:00:00Z BC"
         assert stats.unrepresentable == ("min",)
+        assert stats.range.span_days == 2458812
 
     def test_infinity_sentinel_profiles_and_is_marked(
         self,
@@ -2087,9 +2093,7 @@ class TestOutOfRangeTemporal:
         assert stats.range is not None
         assert stats.range.max == "infinity"
         assert stats.unrepresentable == ("max",)
-        # A finite, clamped approximation, not the overflow psycopg raises on an infinite bound.
-        assert stats.range.span_days is not None
-        assert stats.range.span_days > 0
+        assert stats.range.span_days is None
 
     def test_ordinary_values_render_byte_identical(
         self,
@@ -2139,44 +2143,41 @@ class TestOutOfRangeTemporal:
         assert shifted_values == utc_values
         assert all(entry.value.endswith("Z") for entry in utc_values)
 
-    def test_empty_non_null_set_does_not_clamp_to_a_bogus_span(
+    def test_a_column_phase_a_could_not_measure_publishes_no_range(
         self,
         postgres_test_db: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """`GREATEST`/`LEAST` ignore a NULL argument rather than propagating it.
-
-        Called directly rather than through `compute_statistics`: an all-NULL column has
-        cardinality 0, so the classifier never routes it to the temporal branch.
-        """
-
-        from dbprint.adapters.base import ColumnMeta
         from dbprint.adapters.postgres import stats as pg_stats
-        from dbprint.config import StatisticsConfig
+        from dbprint.engine import Engine
 
         with pg_connect(postgres_test_db) as conn:
             conn.execute("CREATE TABLE public.all_null_ts (id int, taken_at timestamptz)")
             conn.execute("INSERT INTO public.all_null_ts (id, taken_at) VALUES (1, NULL)")
 
-            col = ColumnMeta(
-                name="taken_at",
-                sql_type="timestamp with time zone",
-                nullable=True,
-                default=None,
-                ordinal=1,
-            )
-            rng, percentiles, _, unrepresentable, _, _, _ = pg_stats._fetch_temporal_block(
-                conn,
-                pg_stats.source(f"{postgres_test_db['database']}.public.all_null_ts", None),
-                col,
-                0,
-                StatisticsConfig(),
-            )
+        phase_a = pg_stats._phase_a_statement
 
-        assert rng.min is None
-        assert rng.max is None
-        assert rng.span_days == 0
-        assert percentiles == dict.fromkeys(percentiles)
-        assert unrepresentable == ()
+        def refusing_taken_at(*args: Any) -> Any:
+            if any(column.name == "taken_at" for column in args[3]):
+                raise RuntimeError("cardinality read refused")
+
+            return phase_a(*args)
+
+        monkeypatch.setattr(pg_stats, "_phase_a_statement", refusing_taken_at)
+        Engine(
+            PostgresAdapter(postgres_test_db),
+            connection_config(output=tmp_path),
+            tmp_path,
+        ).generate()
+        path = next(tmp_path.rglob("all_null_ts/statistics.yaml"))
+        column = yaml.safe_load(path.read_text())["columns"]["taken_at"]
+
+        assert conformance_errors(tmp_path / "primary") == []
+        assert column["classification"] == "temporal"
+        assert "range" in column["unmeasured"]
+        assert "range" not in column
+        assert "freshness" not in column
 
 
 def _taken_at_in_two_zones(
@@ -2277,3 +2278,146 @@ class TestPercentInReadText:
         assert round_["site"]["values"]
         assert "unmeasured" not in round_["id"]
         assert round_["site"]["rows_scanned"] == 30
+
+
+class TestAListedTemporalValueIsWrittenAsRangeWritesIt:
+    """A value psycopg refuses is listed as the engine stores it, so a literal selects its rows."""
+
+    @staticmethod
+    def _generate(creds: dict[str, str], tmp_path: Path, table: str) -> dict[str, Any]:
+        from dbprint.engine import Engine
+
+        conn = connection_config(output=tmp_path)
+        Engine(PostgresAdapter(creds), conn, tmp_path).generate()
+
+        assert conformance_errors(tmp_path / "primary") == []
+
+        path = next(tmp_path.rglob(f"{table}/statistics.yaml"))
+
+        return yaml.safe_load(path.read_text())["columns"]
+
+    @staticmethod
+    def _listed(column: dict[str, Any]) -> list[tuple[str, int]]:
+        return sorted((e["value"], e["count"]) for e in column["values"])
+
+    def test_sentinels_the_calendar_edges_and_a_clock_past_midnight(
+        self,
+        postgres_test_db: dict[str, str],
+        tmp_path: Path,
+    ) -> None:
+        with pg_connect(postgres_test_db) as conn:
+            conn.execute("SET TimeZone = 'UTC'")
+            conn.execute(
+                """
+                CREATE TABLE public.gauge AS SELECT
+                  CASE WHEN i % 3 <> 0 THEN 'infinity'::date ELSE DATE '2025-06-01' + i END AS sown,
+                  CASE WHEN i % 3 <> 0 THEN '-infinity'::timestamp
+                    ELSE TIMESTAMP '2025-06-01' + i * INTERVAL '1 day' END AS cut_at,
+                  CASE WHEN i % 3 <> 0 THEN 'infinity'::timestamptz
+                    ELSE TIMESTAMPTZ '2025-06-01 00:00:00+00' + i * INTERVAL '1 day' END AS seen_at,
+                  CASE WHEN i % 2 = 0 THEN '0044-03-15 BC'::date ELSE '12000-01-01'::date END AS era,
+                  CASE WHEN i % 2 = 0 THEN '24:00:00'::time ELSE '08:30:00'::time END AS opens,
+                  CASE i % 3 WHEN 0 THEN '24:00:00+00'::timetz WHEN 1 THEN '08:00:00+02'::timetz
+                    ELSE '06:00:00+00'::timetz END AS opens_tz
+                FROM generate_series(0, 29) gen (i)
+                """,
+            )
+
+        columns = self._generate(postgres_test_db, tmp_path, "gauge")
+
+        assert all("unmeasured" not in column for column in columns.values())
+        assert self._listed(columns["sown"]) == sorted(
+            [("infinity", 20), *((f"2025-06-{1 + i:02d}", 1) for i in range(0, 30, 3))],
+        )
+        assert self._listed(columns["cut_at"]) == sorted(
+            [("-infinity", 20), *((f"2025-06-{1 + i:02d}T00:00:00", 1) for i in range(0, 30, 3))],
+        )
+        assert self._listed(columns["seen_at"]) == sorted(
+            [("infinity", 20), *((f"2025-06-{1 + i:02d}T00:00:00Z", 1) for i in range(0, 30, 3))],
+        )
+        assert self._listed(columns["era"]) == [("0044-03-15 BC", 15), ("12000-01-01", 15)]
+        assert self._listed(columns["opens"]) == [("08:30:00", 15), ("24:00:00", 15)]
+        assert self._listed(columns["opens_tz"]) == [
+            ("06:00:00Z", 10),
+            ("08:00:00+02:00", 10),
+            ("24:00:00Z", 10),
+        ]
+
+        types = {"sown": "date", "cut_at": "timestamp", "seen_at": "timestamptz", "era": "date"}
+
+        with pg_connect(postgres_test_db) as conn:
+            conn.execute("SET TimeZone = 'UTC'")
+
+            for name, sql_type in types.items():
+                for value, count in self._listed(columns[name]):
+                    found = conn.execute(
+                        cast(
+                            LiteralString,
+                            f"SELECT COUNT(1) FROM public.gauge WHERE {name} = %s::{sql_type}",
+                        ),
+                        [value],
+                    ).fetchone()
+
+                    assert found == (count,), (name, value)
+
+    def test_a_time_of_day_column_holding_24_hours(
+        self,
+        postgres_test_db: dict[str, str],
+        tmp_path: Path,
+    ) -> None:
+        with pg_connect(postgres_test_db) as conn:
+            conn.execute(
+                "CREATE TABLE public.tally AS SELECT CASE WHEN i = 0 THEN '24:00:00'::time "
+                "ELSE TIME '00:00:00' + i * INTERVAL '1 minute' END AS closes "
+                "FROM generate_series(0, 79) gen (i)",
+            )
+
+        closes = self._generate(postgres_test_db, tmp_path, "tally")["closes"]
+
+        assert "unmeasured" not in closes
+        assert closes["range"]["max"] == "24:00:00"
+
+
+class TestTheStoredOffsetClock:
+    """`time with time zone` keeps its stored offset and `24:00:00` survives (SPEC 2.2.4)."""
+
+    @staticmethod
+    def _rendered(creds: dict[str, str], literals: list[str]) -> list[str]:
+        values = ", ".join(f"('{v}'::timetz)" for v in literals)
+        sql = render_temporal("t.v", "time with time zone")
+
+        with pg_connect(creds) as conn:
+            rows = conn.execute(
+                cast(LiteralString, f"SELECT {sql} FROM (VALUES {values}) t (v)"),
+            ).fetchall()
+
+        return [row[0] for row in rows]
+
+    def test_edge_values(self, postgres_test_db: dict[str, str]) -> None:
+        assert self._rendered(
+            postgres_test_db,
+            [
+                "24:00:00+00",
+                "08:00:00+02",
+                "12:00:00.5+05:30",
+                "12:00:00+05:30:15",
+                "00:00:00-00:30",
+                "23:59:59.999999-15:59",
+            ],
+        ) == [
+            "24:00:00Z",
+            "08:00:00+02:00",
+            "12:00:00.500000+05:30",
+            "12:00:00+05:30:15",
+            "00:00:00-00:30",
+            "23:59:59.999999-15:59",
+        ]
+
+    def test_it_spells_what_the_driver_spells(self, postgres_test_db: dict[str, str]) -> None:
+        @given(ZONED_CLOCKS)
+        def check(drawn: list[tuple[time, int]]) -> None:
+            literals, expected = literals_and_spellings(drawn)
+
+            assert self._rendered(postgres_test_db, literals) == expected
+
+        check()

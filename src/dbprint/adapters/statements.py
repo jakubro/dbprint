@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from dbprint.config import StatisticsConfig
+from dbprint.spec.classification import is_temporal_type
 from dbprint.spec.coverage import enumeration_limit
-from dbprint.spec.rounding import measured_text, round_statistic
+from dbprint.spec.rounding import bounded_ratio, measured_text, round_statistic
 from dbprint.spec.spatial import Extent, Geometry, SpatialGroup, dimensions_of, fold, ogc_kind
 from .base import (
     MIN_SAMPLE_DRAW,
@@ -286,7 +287,7 @@ def dependency_strengths(
     candidates: tuple[tuple[str, str], ...],
     operands: Mapping[str, str],
 ) -> dict[tuple[str, str], float]:
-    """Each candidate's `cardinality(determinant) / cardinality(pair)` (SPEC 2.2.13).
+    """Each candidate's `cardinality(determinant) / cardinality(pair)` as a share (SPEC 2.2.13, 2.2.6).
 
     Phase A already measured the determinant, so only the joint count needs a statement.
     """
@@ -300,7 +301,7 @@ def dependency_strengths(
         return {}
 
     return {
-        (a, b): min(1.0, base[a].cardinality / row[i])
+        (a, b): min(1.0, bounded_ratio(base[a].cardinality, row[i]))
         for i, (a, b) in enumerate(candidates)
         if row[i]
     }
@@ -515,16 +516,20 @@ def typed_distinct_values(
     dialect: Dialect,
     render_text: Callable[[str, str], str],
     render_operand: Callable[[str, str], str],
+    render_temporal: Callable[[str, str], str],
     unsupported: Callable[[str], bool],
 ) -> list[Any]:
-    """`distinct_values` reading a string-like column as its engine text, any other typed column
-    through its comparable operand, and an untyped one as written.
+    """`distinct_values` reading a string-like column as its engine text, a temporal one as the
+    list publishes it, any other typed column through its comparable operand, and an untyped one
+    as written.
     """
 
     if sql_type is None:
         selected = column
     elif is_string_like(sql_type, unsupported):
         selected = render_text(column, sql_type)
+    elif is_temporal_type(sql_type):
+        selected = render_temporal(column, sql_type)
     else:
         selected = render_operand(column, sql_type)
 

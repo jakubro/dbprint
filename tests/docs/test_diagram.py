@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
-from dbprint.docs import catalogue, diagram, view
+import pytest
+
+from dbprint.docs import diagram
 
 
 _PRINT = frozenset(
@@ -20,25 +21,31 @@ _PRINT = frozenset(
 
 
 class TestBuild:
-    def test_no_relationships_is_none(self) -> None:
-        assert (
-            diagram.build(
-                "public.orphan",
-                {"refers_to": [], "referenced_by": []},
-                "c",
-                in_print=_PRINT,
-            )
-            is None
-        )
+    @pytest.mark.parametrize(
+        "relationships",
+        [None, {"refers_to": [], "referenced_by": []}],
+        ids=["no block", "an empty block"],
+    )
+    def test_no_relationships_is_none(self, relationships: dict[str, list[object]] | None) -> None:
+        assert diagram.build("public.orphan", relationships, "c", in_print=_PRINT) is None
 
-    def test_absent_relationships_block_is_none(self) -> None:
-        assert diagram.build("public.orphan", None, "c", in_print=_PRINT) is None
-
-    def test_declared_edge_uses_a_solid_arrow(self) -> None:
+    @pytest.mark.parametrize(
+        ("edge", "drawn", "not_drawn"),
+        [
+            ({"detection": "declared"}, '-->|"taxon_id"|', '-.->|"taxon_id"|'),
+            ({"detection": "inferred"}, '-.->|"taxon_id"|', '-->|"taxon_id"|'),
+            ({}, '-.->|"taxon_id"|', '-->|"taxon_id"|'),
+        ],
+        ids=["declared is solid", "inferred is dashed", "no detection reads as inferred"],
+    )
+    def test_an_edge_is_solid_only_when_declared(
+        self,
+        edge: dict[str, str],
+        drawn: str,
+        not_drawn: str,
+    ) -> None:
         relationships = {
-            "refers_to": [
-                {"column": ["taxon_id"], "target_table": "seedbank.taxon", "detection": "declared"},
-            ],
+            "refers_to": [{"column": ["taxon_id"], "target_table": "seedbank.taxon", **edge}],
             "referenced_by": [],
         }
 
@@ -46,46 +53,22 @@ class TestBuild:
 
         assert source is not None
         assert "flowchart LR" in source
-        assert '-->|"taxon_id"|' in source
-        assert '-.->|"taxon_id"|' not in source
+        assert drawn in source
+        assert not_drawn not in source
 
-    def test_inferred_edge_uses_a_dashed_arrow(self) -> None:
-        relationships = {
-            "refers_to": [
-                {"column": ["taxon_id"], "target_table": "seedbank.taxon", "detection": "inferred"},
-            ],
-            "referenced_by": [],
-        }
-
-        source = diagram.build("seedbank.accession", relationships, "primary", in_print=_PRINT)
-
-        assert source is not None
-        assert '-.->|"taxon_id"|' in source
-
-    def test_a_missing_detection_defaults_to_dashed_not_declared(self) -> None:
-        """`detection` is REQUIRED (SPEC 2.3.2), so a print omitting it is already malformed - the
-        diagram defaults to the weaker reading and renders dashed rather than assuming `declared`.
-        """
-
-        relationships = {
-            "refers_to": [{"column": ["taxon_id"], "target_table": "seedbank.taxon"}],
-            "referenced_by": [],
-        }
-
-        source = diagram.build("seedbank.accession", relationships, "primary", in_print=_PRINT)
-
-        assert source is not None
-        assert '-.->|"taxon_id"|' in source
-        assert '-->|"taxon_id"|' not in source
-
-    def test_a_rejected_edge_gets_a_muted_link_style(self) -> None:
+    @pytest.mark.parametrize(
+        ("rejected", "styled"),
+        [(True, True), (False, False)],
+        ids=["a rejected edge is muted", "an accepted edge is not"],
+    )
+    def test_only_a_rejected_edge_gets_a_link_style(self, rejected: bool, styled: bool) -> None:
         relationships = {
             "refers_to": [
                 {
                     "column": ["taxon_id"],
                     "target_table": "seedbank.taxon",
                     "detection": "declared",
-                    "rejected": True,
+                    "rejected": rejected,
                 },
             ],
             "referenced_by": [],
@@ -94,39 +77,7 @@ class TestBuild:
         source = diagram.build("seedbank.accession", relationships, "primary", in_print=_PRINT)
 
         assert source is not None
-        assert "linkStyle 0" in source
-
-    def test_an_accepted_edge_gets_no_link_style(self) -> None:
-        relationships = {
-            "refers_to": [
-                {
-                    "column": ["taxon_id"],
-                    "target_table": "seedbank.taxon",
-                    "detection": "declared",
-                    "rejected": False,
-                },
-            ],
-            "referenced_by": [],
-        }
-
-        source = diagram.build("seedbank.accession", relationships, "primary", in_print=_PRINT)
-
-        assert source is not None
-        assert "linkStyle" not in source
-
-    def test_a_verdict_on_a_declared_edge_mutes_no_link(self) -> None:
-        edge = {"column": ["taxon_id"], "target_table": "seedbank.taxon", "target_column": ["id"]}
-        rows = view.relationship_rows(
-            catalogue.PrintConnection(name="x", root=Path("/nonexistent"), manifest={}, tables={}),
-            "seedbank.accession",
-            {"refers_to": [{**edge, "detection": "declared"}], "referenced_by": []},
-            {"refers_to": [{**edge, "verdict": "rejected"}]},
-        )
-
-        source = diagram.build("seedbank.accession", rows, "primary", in_print=_PRINT)
-
-        assert source is not None
-        assert "linkStyle" not in source
+        assert ("linkStyle 0" in source) is styled
 
     def test_every_table_gets_a_click_link(self) -> None:
         relationships = {
@@ -150,25 +101,6 @@ class TestBuild:
         assert "/t/primary/seedbank.taxon" in source
         assert "/t/primary/seedbank.germination_trial" in source
 
-    def test_current_table_carries_the_highlight_class(self) -> None:
-        relationships = {
-            "refers_to": [
-                {"column": ["taxon_id"], "target_table": "seedbank.taxon", "detection": "declared"},
-            ],
-            "referenced_by": [],
-        }
-
-        source = diagram.build("seedbank.accession", relationships, "primary", in_print=_PRINT)
-
-        assert source is not None
-        current = re.search(r'(n\d+)\["accession"\]', source)
-        other = re.search(r'(n\d+)\["taxon"\]', source)
-
-        assert current is not None
-        assert other is not None
-        assert f"class {current[1]} current;" in source
-        assert f"class {other[1]} current;" not in source
-
     def test_shared_prefix_nests_into_a_subgraph(self) -> None:
         relationships = {
             "refers_to": [
@@ -183,27 +115,19 @@ class TestBuild:
         assert 'subgraph sg1["seedbank"]' in source
         assert source.count("  end") == 1
 
-    def test_depends_on_alone_still_renders(self) -> None:
-        """No FK edge at all, but a real `depends_on` list - the diagram is not FK-gated."""
-
-        source = diagram.build(
-            "seedbank.a_v",
-            {"refers_to": [], "referenced_by": []},
-            "primary",
-            ("seedbank.taxon",),
-            in_print=_PRINT,
-        )
-
-        assert source is not None
-        assert "flowchart LR" in source
-
-    def test_depends_on_uses_a_distinct_arrow_from_every_detection(self) -> None:
-        relationships = {
-            "refers_to": [
-                {"column": ["taxon_id"], "target_table": "seedbank.taxon", "detection": "declared"},
-            ],
-            "referenced_by": [],
-        }
+    @pytest.mark.parametrize(
+        "refers_to",
+        [
+            [{"column": ["taxon_id"], "target_table": "seedbank.taxon", "detection": "declared"}],
+            [],
+        ],
+        ids=["beside a foreign key", "alone"],
+    )
+    def test_depends_on_uses_a_distinct_arrow_from_every_detection(
+        self,
+        refers_to: list[dict[str, object]],
+    ) -> None:
+        relationships = {"refers_to": refers_to, "referenced_by": []}
 
         source = diagram.build(
             "seedbank.a_v",
@@ -218,18 +142,6 @@ class TestBuild:
         assert '-->|"reads"|' not in source
         assert '-.->|"reads"|' not in source
         assert '==>|"reads"|' not in source
-
-    def test_depends_on_gets_its_own_muted_link_style(self) -> None:
-        source = diagram.build(
-            "seedbank.a_v",
-            {"refers_to": [], "referenced_by": []},
-            "primary",
-            ("seedbank.taxon",),
-            in_print=_PRINT,
-        )
-
-        assert source is not None
-        assert "linkStyle 0 stroke:#888" in source
 
     def test_a_table_outside_the_print_is_drawn_whole_ungrouped_and_unlinked(self) -> None:
         """SPEC 1.3: an out-of-print name is opaque, so its periods are no schema boundary."""

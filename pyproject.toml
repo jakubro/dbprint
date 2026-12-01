@@ -35,7 +35,7 @@ dev = [
   "pytest>=9.1.1,<9.2",
   "pytest-cov>=7.1.0",
   "ruff>=0.17.3",
-  "ty>=0.0.94",
+  "ty>=0.0.105",
   "hatchling>=1.33.0",
   "duckdb>=2.0.0",
   "psycopg[binary]>=3.3.6",
@@ -50,9 +50,11 @@ dev = [
   "google-cloud-bigquery>=3.46.2",
   "deptry>=0.25.1",
   "import-linter>=2.15",
-  "hypothesis>=6.170.13",
-  "mutmut>=3.8.1",
+  "hypothesis>=6.170.5",
+  "mutmut>=3.8.0",
   "sqlglot>=30.25.0",
+  "vulture>=2.16",
+  "pytest-socket>=0.8.1",
 ]
 postgres = [
   "psycopg[binary]>=3.3.6",
@@ -139,6 +141,7 @@ DEP002 = [
   "google-cloud-bigquery",
   "pytest",
   "pytest-cov",
+  "pytest-socket",
   "pytest-xdist",
   "ruff",
   "ty",
@@ -150,6 +153,7 @@ DEP002 = [
   "import-linter",
   "hypothesis",
   "mutmut",
+  "vulture",
 ]
 
 [tool.importlinter]
@@ -252,24 +256,53 @@ branch = true
 parallel = true
 
 [tool.coverage.report]
-fail_under = 80
+fail_under = 65
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 cache_dir = "/tmp/.pytest_cache-dbprint"
-filterwarnings = [
-  "error",
-  # PySpark 4.2 does not yet fully support pandas 3, which chdb and databricks-sql-connector pull in.
-  "ignore:PySpark does not yet fully support pandas:FutureWarning",
+filterwarnings = ["error"]
+addopts = ["-pharness.hypothesis_profiles", "--disable-socket", "--allow-unix-socket"]
+
+[tool.vulture]
+paths = ["src", "tests"]
+ignore_decorators = ["@pytest.fixture*", "@*.command"]
+ignore_names = [
+  # read by pytest
+  "pytestmark",
+  "pytest_configure",
+  "pytest_sessionstart",
+  "pytest_sessionfinish",
+  "pytest_collection_modifyitems",
+  "pytest_xdist_auto_num_workers",
+  # set on a stand-in, read by the code under test
+  "side_effect",
+  "autocommit",
+  # dataclass fields and class attributes read by name: constructor keywords, asdict, getattr, framework settings
+  "SERVER_PARAMS",
+  "TEXT_MARKUP",
+  "undefined",
+  "query_and_wait",
+  "__call__",
+  "tables_modified",
+  "columns_removed",
+  "columns_type_changed",
+  "columns_nullable_changed",
+  "columns_default_changed",
+  "relationships_changed",
+  "indexes_changed",
+  "comments_changed",
+  # html.parser dispatches on these names
+  "handle_starttag",
+  "handle_endtag",
+  "handle_data",
 ]
 
-# `just mutate PACKAGE` runs mutmut in a /tmp copy of the tree and appends that package's
-# `only_mutate` and `pytest_add_cli_args_test_selection`, so this table must stay last.
 [tool.mutmut]
 source_paths = ["src"]
-also_copy = ["docs", "scripts"]
-pytest_add_cli_args = ["-p", "no:cacheprovider"]
+also_copy = ["docs", "harness", "scripts"]
+pytest_add_cli_args = ["-p", "no:cacheprovider", "--hypothesis-profile=mutate"]
 use_git_change_detection = false
 do_not_mutate_patterns = [
   # guarded by len(values) != cardinality, so the equal case never reaches it

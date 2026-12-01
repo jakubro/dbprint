@@ -16,6 +16,7 @@ from .profile import DISABLEABLE
 from .redaction import FIELD_ROLES, WITHHELD_UNDER_REDACTION, is_redacted
 from .sketch import sketch_kind
 from .statistics_matrix import FORBIDDEN_FIELDS
+from .temporal_age import later_than_every_instant, names_no_instant
 
 
 class Absence(StrEnum):
@@ -245,6 +246,14 @@ def read_column_field(
     if present:
         return FieldReading(Absence.PRESENT, value, "emitted", "§2.2.3")
 
+    if head == "freshness" and head in _unmeasured(column) and _max_names_no_other_instant(column):
+        return FieldReading(
+            Absence.UNMEASURED,
+            None,
+            "range.max names no instant, so the newest value has no age",
+            "§2.2.4",
+        )
+
     if (
         head in _unmeasured(column)
         or (head == "inferred.candidate_key" and "cardinality_ratio" in _unmeasured(column))
@@ -379,6 +388,14 @@ def _implied(column: Mapping[str, Any], head: str) -> FieldReading:
             "§7.2",
         )
 
+    if head == "range.span_days" and isinstance(column.get("range"), Mapping):
+        return FieldReading(
+            Absence.NOT_APPLICABLE,
+            None,
+            "a bound names no instant (infinity, -infinity or a zero date), so no day count exists",
+            "§2.2.4",
+        )
+
     if head in _STATED_BY_ABSENCE:
         value, cause, spec_ref = _STATED_BY_ABSENCE[head]
 
@@ -484,6 +501,17 @@ def _switched_off(column: Mapping[str, Any], head: str, disabled: Collection[str
         )
 
     return head == "populated" and "timeline" in disabled
+
+
+def _max_names_no_other_instant(column: Mapping[str, Any]) -> bool:
+    rng = column.get("range")
+
+    if not isinstance(rng, Mapping):
+        return False
+
+    high = rng.get("max")
+
+    return names_no_instant(high) and not later_than_every_instant(high)
 
 
 def _column_head(path: str) -> str:

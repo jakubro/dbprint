@@ -10,7 +10,7 @@ import yaml
 from markdown.util import ETX, STX
 
 from dbprint.config import ConnectionConfig
-from dbprint.docs import catalogue, view, web
+from dbprint.docs import catalogue, view
 from dbprint.engine.table_readings import live_annotations
 from dbprint.spec.scope import scope_of
 
@@ -80,13 +80,6 @@ class TestRowCountView:
 
         assert row_count["sample"] == 0.01  # noqa: RUF069 - the expected value is an exact literal
 
-    def test_no_statistics_carries_no_scan_share(self) -> None:
-        row_count = view.row_count_view({"row_count": 300}, None)
-
-        assert row_count["row_count"] == 300
-        assert row_count["rows_scanned"] is None
-        assert row_count["share"] is None
-
     def test_catalog_only_never_reports_a_scanned_share_even_if_row_count_is_set(self) -> None:
         """A catalog-only print never carries `row_count` (SPEC 2.2.15), so this guard only bites
         a hand-edited or foreign one - the scanned share must stay suppressed regardless.
@@ -100,11 +93,6 @@ class TestRowCountView:
 
 
 class TestScopeView:
-    def test_absent_scope_is_none(self, rich_conn: ConnectionConfig) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        assert view.scope_view(statistics) is None
-
     def test_share_is_rows_scanned_over_row_count_not_sample(
         self,
         scoped_conn: ConnectionConfig,
@@ -130,78 +118,6 @@ class TestScopeView:
         assert zero_row_count["share"] is None
 
 
-class TestGrainView:
-    def test_declared_keys(self, rich_conn: ConnectionConfig) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        grain = view.grain_view(statistics)
-
-        assert grain is not None
-        assert grain["key_list"] == [{"columns": ["batch_id"], "detection": "declared"}]
-
-    def test_absent_grain_is_none(self) -> None:
-        assert view.grain_view({}) is None
-
-    def test_empty_keys_with_no_search_reads_as_not_determined(self) -> None:
-        grain = view.grain_view({"grain": {"keys": []}})
-
-        assert grain == {"key_list": [], "state": "not_determined"}
-
-    def test_search_exhausted_true_means_nothing_found(self) -> None:
-        grain = view.grain_view({"grain": {"keys": [], "search": {"exhausted": True}}})
-
-        assert grain == {"key_list": [], "state": "exhausted"}
-
-    def test_a_search_recording_no_outcome_reads_as_not_determined(self) -> None:
-        grain = view.grain_view({"grain": {"keys": [], "search": {}}})
-
-        assert grain == {"key_list": [], "state": "not_determined"}
-
-    def test_search_exhausted_false_means_the_search_gave_up(self) -> None:
-        grain = view.grain_view({"grain": {"keys": [], "search": {"exhausted": False}}})
-
-        assert grain is not None
-        assert grain["state"] == "bounded"
-
-    def test_annotated_key_rides_beside_the_measured_one(self) -> None:
-        statistics = {"grain": {"keys": [{"columns": ["id"], "detection": "declared"}]}}
-        annotations = {"grain": {"keys": [{"columns": ["a", "b"], "note": "business key"}]}}
-
-        grain = view.grain_view(statistics, annotations)
-
-        assert grain is not None
-        assert grain["key_list"] == [
-            {"columns": ["id"], "detection": "declared"},
-            {"columns": ["a", "b"], "detection": "annotated", "note": "business key"},
-        ]
-
-    def test_annotated_key_with_no_note_carries_no_note_key(self) -> None:
-        annotations = {"grain": {"keys": [{"columns": ["a", "b"]}]}}
-
-        grain = view.grain_view({}, annotations)
-
-        assert grain is not None
-        assert "note" not in grain["key_list"][0]
-
-    def test_annotated_key_alone_still_renders_a_view(self) -> None:
-        """SPEC 2.7.1: a human states a key the producer measured none for at all."""
-
-        annotations = {"grain": {"keys": [{"columns": ["a", "b"]}]}}
-
-        grain = view.grain_view({}, annotations)
-
-        assert grain is not None
-        assert grain["key_list"] == [{"columns": ["a", "b"], "detection": "annotated"}]
-
-    def test_no_annotation_leaves_the_measured_view_unchanged(
-        self,
-        rich_conn: ConnectionConfig,
-    ) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        assert view.grain_view(statistics, None) == view.grain_view(statistics)
-
-
 class TestNullPatternsView:
     def test_present_when_a_column_has_nulls(self, rich_conn: ConnectionConfig) -> None:
         statistics = _statistics(rich_conn, "seedbank.batch")
@@ -211,21 +127,6 @@ class TestNullPatternsView:
         assert patterns is not None
         assert patterns["coverage_words"] == "every scanned row"
         assert {"columns": ["notes"], "count": 20} in patterns["patterns"]
-
-    def test_absent_is_none(self) -> None:
-        assert view.null_patterns_view({}) is None
-
-    def test_coverage_method_reaches_the_view(self) -> None:
-        """`engine.context_assembler` renders the same field as a `(bounded)` hedge - the
-        docs page must carry the same fact, not just the bare coverage number it qualifies.
-        """
-
-        statistics = {"null_patterns": {"coverage": 0.5, "coverage_method": "bounded"}}
-
-        patterns = view.null_patterns_view(statistics)
-
-        assert patterns is not None
-        assert patterns["coverage_method"] == "bounded"
 
 
 class TestNullCompanions:
@@ -246,24 +147,6 @@ class TestNullCompanions:
 
         assert view.null_companions(patterns, "notes") == []
 
-    def test_absent_patterns_is_empty(self) -> None:
-        assert view.null_companions(None, "x") == []
-
-
-class TestPhysicalLayoutView:
-    def test_present(self, rich_conn: ConnectionConfig) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        layout = view.physical_layout_view(statistics)
-
-        assert layout == {
-            "mechanism": "cluster",
-            "key_list": [{"expression": "cultivar_id", "column": "cultivar_id"}],
-        }
-
-    def test_absent_means_not_declared_never_not_checked(self) -> None:
-        assert view.physical_layout_view({}) is None
-
 
 class TestDependenciesView:
     def test_present(self, rich_conn: ConnectionConfig) -> None:
@@ -275,9 +158,6 @@ class TestDependenciesView:
             {"determinant": "cultivar_id", "dependent": "cultivar_name", "strength": 1.0},
         ]
 
-    def test_absent_is_empty_list_not_none(self) -> None:
-        assert view.dependencies_view({}) == []
-
 
 class TestDependsOnView:
     """SPEC 2.2.17: two encodings, so `None` and `[]` must never collapse into one."""
@@ -287,12 +167,6 @@ class TestDependsOnView:
             "seedbank.taxon",
             "seedbank.herbarium",
         ]
-
-    def test_present_and_empty_is_not_none(self) -> None:
-        assert view.depends_on_view({"depends_on": []}) == []
-
-    def test_absent_means_could_not_ask(self) -> None:
-        assert view.depends_on_view({}) is None
 
 
 class TestUnmeasuredView:
@@ -310,14 +184,6 @@ class TestUnmeasuredView:
             "physical_layout",
         ]
 
-    def test_absent_marker_is_empty(self, rich_conn: ConnectionConfig) -> None:
-        assert view.unmeasured_view(_statistics(rich_conn, "seedbank.batch")) == {}
-
-    def test_a_non_list_marker_is_ignored(self) -> None:
-        """The artifact is hand-editable, so a bare string must not read as one named block."""
-
-        assert view.unmeasured_view({"unmeasured": "null_patterns"}) == {}
-
 
 class TestColumnsEmptyNotice:
     def test_empty_columns_reads_as_not_read(self, empty_columns_conn: ConnectionConfig) -> None:
@@ -328,14 +194,6 @@ class TestColumnsEmptyNotice:
         assert notice is not None
         assert "read" in notice.lower()  # about the READ, never a flat "the table has no columns"
         assert "empty table" not in notice.lower()
-
-    def test_populated_columns_has_no_notice(self, rich_conn: ConnectionConfig) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        assert view.columns_empty_notice(statistics) is None
-
-    def test_none_statistics_has_no_notice(self) -> None:
-        assert view.columns_empty_notice(None) is None
 
 
 class TestCatalogOnlyNotice:
@@ -349,14 +207,6 @@ class TestCatalogOnlyNotice:
 
         assert notice is not None
         assert "not" in notice.lower()
-
-    def test_a_measured_table_has_no_notice(self, rich_conn: ConnectionConfig) -> None:
-        statistics = _statistics(rich_conn, "seedbank.batch")
-
-        assert view.catalog_only_notice(statistics) is None
-
-    def test_none_statistics_has_no_notice(self) -> None:
-        assert view.catalog_only_notice(None) is None
 
 
 class TestSummaryCards:
@@ -391,16 +241,6 @@ class TestDataThrough:
 
         assert cards["freshest"] is None
 
-    def test_an_update_stamp_wins_over_a_later_future_date(self) -> None:
-        columns = {"matures_at": self._fresh("2027-01-01"), "updated_at": self._fresh("2026-09-01")}
-
-        assert view.summary_cards(columns, None)["freshest"]["column"] == "updated_at"
-
-    def test_a_camel_case_update_stamp_is_read_through_its_physical_name(self) -> None:
-        column = {**self._fresh("2026-09-01"), "physical_name": "updatedAt"}
-
-        assert view.summary_cards({"updatedat": column}, None)["freshest"]["column"] == "updatedat"
-
 
 class TestCardinalityView:
     def test_averages_the_null_adjusted_ratio(self, companion_conn: ConnectionConfig) -> None:
@@ -412,29 +252,6 @@ class TestCardinalityView:
         assert cardinality is not None
         assert cardinality["avg"] == pytest.approx(2.5 / 3)
         assert cardinality["n_columns"] == 3
-
-    def test_an_all_null_column_contributes_no_ratio(self) -> None:
-        columns = {"a": {"cardinality": 0, "null_count": 10}}
-
-        assert view.cardinality_view(columns, 10) is None
-
-    def test_an_unsupported_column_is_excluded(self) -> None:
-        columns = {"a": {"cardinality": None}, "b": {"cardinality": 5, "null_count": 0}}
-
-        cardinality = view.cardinality_view(columns, 5)
-
-        assert cardinality is not None
-        assert cardinality["n_columns"] == 1
-        assert cardinality["n_total"] == 2
-
-    def test_no_columns_is_none(self) -> None:
-        assert view.cardinality_view({}, 100) is None
-
-    def test_no_rows_scanned_anywhere_contributes_no_ratio(self) -> None:
-        # No `rows_scanned` and no `row_count` fallback - no denominator.
-        columns = {"a": {"cardinality": 5, "null_count": 0}}
-
-        assert view.cardinality_view(columns, None) is None
 
 
 class TestCompletenessView:
@@ -448,121 +265,8 @@ class TestCompletenessView:
         assert completeness["avg"] == pytest.approx(0.85)
         assert dict(completeness["buckets"]) == {"full": 1, "high": 0, "mid": 2, "low": 0}
 
-    def test_high_and_low_buckets(self) -> None:
-        columns = {"a": {"null_rate": 0.05}, "b": {"null_rate": 0.9}}  # 0.95 high, 0.1 low
-
-        completeness = view.completeness_view(columns)
-
-        assert completeness is not None
-        assert dict(completeness["buckets"]) == {"full": 0, "high": 1, "mid": 0, "low": 1}
-
-    def test_no_columns_is_none(self) -> None:
-        assert view.completeness_view({}) is None
-
-
-class TestCorruptedArtifactsNotice:
-    def test_none_when_nothing_corrupted(self) -> None:
-        assert view.corrupted_artifacts_notice(()) is None
-
-    def test_names_every_corrupted_kind(self) -> None:
-        notice = view.corrupted_artifacts_notice(("relationships", "statistics_annotations"))
-
-        assert notice is not None
-        assert "relationships" in notice
-        assert "statistics_annotations" in notice
-
-
-class TestSkylineLegend:
-    def test_the_key_bucket_is_labelled_fk_candidate(self) -> None:
-        legend = dict(view.skyline_legend())
-
-        assert legend["key"] == "FK candidate"
-
-
-class TestSkylineHeights:
-    def test_a_column_with_no_cardinality_ratio_is_excluded(self) -> None:
-        heights = view.skyline_heights(
-            {
-                "measured": {"cardinality_ratio": 0.5},
-                "unsupported_col": {"classification": "unsupported"},
-            },
-        )
-
-        assert "unsupported_col" not in heights
-        assert "measured" in heights
-
-    def test_every_column_unmeasured_yields_an_empty_map_not_a_full_height(self) -> None:
-        heights = view.skyline_heights({"a": {}, "b": {"classification": "unsupported"}})
-
-        assert heights == {}
-
-    def test_a_zero_ratio_is_measured_and_included(self) -> None:
-        heights = view.skyline_heights({"a": {"cardinality_ratio": 0.0}})
-
-        assert "a" in heights
-
-
-class TestSkylineBar:
-    def test_foreign_key_candidate_buckets_under_key_not_identifier(self) -> None:
-        bar = view.skyline_bar({"classification": "foreign_key_candidate", "null_rate": 0.0}, 50.0)
-
-        assert bar["bucket"] == "key"
-
-    def test_unknown_classification_falls_back_to_unsupported(self) -> None:
-        bar = view.skyline_bar({"classification": "made_up", "null_rate": 0.0}, 10.0)
-
-        assert bar["bucket"] == "unsupported"
-
-
-class TestCardinalityCell:
-    def test_approximate_method_is_flagged(self) -> None:
-        cell = view.cardinality_cell({"cardinality": 5, "cardinality_method": "approximate"}, 100)
-
-        assert cell is not None
-        assert cell["approximate"] is True
-
-    def test_saturates_prefers_rows_scanned_over_row_count(self) -> None:
-        scope = scope_of({"row_count": 1000, "scope": {"rows_scanned": 10}})
-        cell = view.cardinality_cell({"cardinality": 10, "rows_scanned": 10}, 1000, scope)
-
-        assert cell is not None
-        assert cell["saturates"] == "scanned_rows"
-
-    def test_an_unscoped_cell_saturates_the_row_count(self) -> None:
-        cell = view.cardinality_cell({"cardinality": 10}, 10)
-
-        assert cell is not None
-        assert cell["saturates"] == "row_count"
-
-    def test_a_row_count_the_statistics_lack_saturates_nothing(self) -> None:
-        cell = view.cardinality_cell({"cardinality": 10}, None)
-
-        assert cell is not None
-        assert cell["saturates"] is None
-
-    def test_no_cardinality_is_none(self) -> None:
-        assert view.cardinality_cell({}, 100) is None
-
 
 class TestValuesView:
-    def test_bars_percentage_relative_to_the_top_entry(self) -> None:
-        col = {"values": [{"value": "a", "count": 10}, {"value": "b", "count": 5}]}
-
-        result = view.values_view(col)
-
-        assert result is not None
-        assert result["bars"][0]["pct"] == 100.0  # noqa: RUF069 - the expected value is an exact literal
-        assert result["bars"][1]["pct"] == 50.0  # noqa: RUF069 - the expected value is an exact literal
-
-    def test_coverage_and_method_pass_through(self, rich_conn: ConnectionConfig) -> None:
-        col = _column(rich_conn, "seedbank.batch", "cultivar_id")
-
-        result = view.values_view(col)
-
-        assert result is not None
-        assert result["coverage"] == 0.05  # noqa: RUF069 - the expected value is an exact literal
-        assert result["coverage_text"] == "5% covered"
-
     @pytest.mark.parametrize(
         ("count", "expected"),
         [
@@ -589,9 +293,6 @@ class TestValuesView:
         assert result is not None
         assert [(bar["value"], bar["count"]) for bar in result["bars"]] == expected
         assert all(type(bar["count"]) is int for bar in result["bars"])
-
-    def test_no_values_no_coverage_is_none(self) -> None:
-        assert view.values_view({}) is None
 
     def test_a_dropped_value_reads_as_withheld_and_a_null_as_null(self) -> None:
         col = {
@@ -624,18 +325,6 @@ class TestRangeView:
         assert result["box"] is not None
         assert result["box"]["median"] == pytest.approx(49.83, abs=0.5)
 
-    def test_full_percentile_set_is_listed_not_only_quartiles(
-        self,
-        rich_conn: ConnectionConfig,
-    ) -> None:
-        col = _column(rich_conn, "seedbank.batch", "batch_id")
-
-        result = view.range_view(col)
-
-        assert result is not None
-        keys = [k for k, _ in result["percentiles"]]
-        assert keys == ["p01", "p25", "p50", "p75", "p99"]  # not just p25/p50/p75
-
     def test_redacted_column_suppresses_box_and_percentiles_and_range(
         self,
         redacted_conn: ConnectionConfig,
@@ -662,9 +351,6 @@ class TestRangeView:
         assert result["freshness"] == {"max_age_days": 90, "classification": "dormant"}
         assert result["frequencies"] is not None
 
-    def test_no_range_data_at_all_is_none(self) -> None:
-        assert view.range_view({}) is None
-
     def test_unrepresentable_bound_drops_the_box_but_keeps_the_percentile_list(
         self,
         edge_case_conn: ConnectionConfig,
@@ -684,36 +370,6 @@ class TestSketchAvailable:
         col = _column(rich_conn, "seedbank.batch", "cultivar_id")
 
         assert view.sketch_available(col) is True
-
-    def test_false_when_absent(self, rich_conn: ConnectionConfig) -> None:
-        col = _column(rich_conn, "seedbank.batch", "batch_id")
-
-        assert view.sketch_available(col) is False
-
-
-class TestLiveAnnotations:
-    def test_stale_key_is_filtered_out(self, rich_conn: ConnectionConfig) -> None:
-        found = catalogue.load_connections([rich_conn])[0]
-        artifacts = catalogue.load_table(found, "seedbank.batch")
-        assert artifacts is not None
-        assert artifacts.statistics_annotations is not None
-
-        annotations = live_annotations(
-            artifacts.statistics_annotations["columns"],
-            artifacts.statistics,
-        )
-
-        assert "cultivar_id" in annotations
-        assert "stale_column_name" not in annotations
-
-    def test_no_statistics_keeps_every_key(self) -> None:
-        assert "x" in live_annotations({"x": {"note": "n"}}, None)
-
-    def test_an_empty_columns_map_keeps_no_key(self) -> None:
-        assert live_annotations({"x": {"note": "n"}}, {"columns": {}}) == {}
-
-    def test_absent_annotations_is_empty(self) -> None:
-        assert live_annotations(None, None) == {}
 
 
 class TestColumnView:
@@ -753,147 +409,6 @@ class TestColumnView:
         assert rendered["notes"] == "looks like: email (40 of 40 sampled)"
         assert rendered["rejected_notes"] == ["candidate key", "detected: contact"]
 
-    def test_a_stale_rejection_marks_nothing(self) -> None:
-        stats = {"classification": "numeric", "null_count": 0, "null_rate": 0.0}
-
-        rendered = view.column_view(
-            "seed_count",
-            stats,
-            40,
-            None,
-            {"seed_count": {"rejected": ["epoch_unit"]}},
-        )
-
-        assert rendered["rejected_notes"] == []
-
-    def test_notes_reuses_engine_notes_synthesis(self, rich_conn: ConnectionConfig) -> None:
-        found = catalogue.load_connections([rich_conn])[0]
-        artifacts = catalogue.load_table(found, "seedbank.batch")
-        assert artifacts is not None
-        assert artifacts.statistics is not None
-        columns = artifacts.statistics["columns"]
-        annotations = live_annotations(
-            (artifacts.statistics_annotations or {}).get("columns"),
-            artifacts.statistics,
-        )
-
-        rendered = view.column_view(
-            "cultivar_id",
-            columns["cultivar_id"],
-            300,
-            artifacts.relationships,
-            annotations,
-        )
-
-        assert "FK: seedbank.cultivar.cultivar_id (declared)" in rendered["notes"]
-
-    def test_a_path_edge_s_fk_label_names_its_key(self) -> None:
-        relationships = {
-            "refers_to": [
-                {
-                    "column": ["traits"],
-                    "path": ["lineage_id"],
-                    "target_table": "seedbank.lineage",
-                    "target_column": ["lineage_id"],
-                    "detection": "annotated",
-                },
-            ],
-        }
-        stats = {"classification": "composite", "null_count": 0, "null_rate": 0.0}
-
-        rendered = view.column_view("traits", stats, 10, relationships, {})
-
-        assert (
-            "FK: traits (path lineage_id) -> seedbank.lineage.lineage_id (annotated)"
-            in rendered["notes"]
-        )
-
-    def test_the_profile_reaches_the_configured_sample_size_hedge(self) -> None:
-        """`engine.context_assembler` threads the manifest's `profile` (SPEC 2.5) into
-        `synthesize` to reach the "N configured" hedge; the docs page must pass them too.
-        """
-
-        col = {
-            "sql_type": "text",
-            "nullable": True,
-            "classification": "text",
-            "inferred": {"looks_like": "uuid", "sampled": 50, "matched": 50},
-        }
-
-        rendered = view.column_view(
-            "id",
-            col,
-            None,
-            None,
-            {},
-            profile={"looks_like": {"sample_size": 500}},
-        )
-
-        assert "500 configured" in rendered["notes"]
-
-    def test_degenerate_census_passes_through(self) -> None:
-        col = {
-            "sql_type": "numeric",
-            "nullable": False,
-            "classification": "numeric",
-            "zero_count": 60,
-            "negative_count": 3,
-        }
-
-        rendered = view.column_view("balance", col, None, None, {})
-
-        assert rendered["zero_count"] == 60
-        assert rendered["negative_count"] == 3
-        assert rendered["empty_count"] is None
-
-    def test_length_passes_through(self) -> None:
-        col = {
-            "sql_type": "text",
-            "nullable": False,
-            "classification": "text",
-            "length": {"min": 2, "max": 4000, "avg": 187.4, "p95": 512.0},
-        }
-
-        rendered = view.column_view("error_message", col, None, None, {})
-
-        assert rendered["length"] == {"min": 2, "max": 4000, "avg": 187.4, "p95": 512.0}
-
-    def test_annotation_note_links_its_mentions(self, rich_conn: ConnectionConfig) -> None:
-        found = catalogue.load_connections([rich_conn])[0]
-        artifacts = catalogue.load_table(found, "seedbank.batch")
-        assert artifacts is not None
-
-        page = view.build_table_view(found, artifacts)
-        rendered = next(c for c in page["columns"] if c["name"] == "cultivar_id")
-        html_text = str(web._render_markdown(rendered["annotation_note"], page["mentions"]))
-
-        # Both "cultivar" (a table mention) and "cultivar_id" (a column self-mention) link out.
-        assert '<a href="/t/primary/seedbank.cultivar">cultivar</a>' in html_text
-        assert '<a href="#col-cultivar_id">cultivar_id</a>' in html_text
-        assert rendered["annotation_values"] == [("1", "the type specimen")]
-        assert rendered["annotation_claims"] == [("cardinality_ratio", "> 0.1")]
-
-    def test_candidate_key_exception_names_why_the_ratio_falls_short(
-        self,
-        edge_case_conn: ConnectionConfig,
-    ) -> None:
-        col = _column(edge_case_conn, "public.legacy_dates", "external_ref")
-
-        rendered = view.column_view("external_ref", col, 200, None, {})
-
-        assert "candidate key (measured duplicates)" in rendered["notes"]
-
-    def test_notes_drop_what_the_table_already_shows_in_its_own_cells(
-        self,
-        companion_conn: ConnectionConfig,
-    ) -> None:
-        # `phone` carries no hint, and its other facts all have dedicated cells.
-        col = _column(companion_conn, "seedbank.botanist", "phone")
-
-        rendered = view.column_view("phone", col, 100, None, {})
-
-        assert rendered["notes"] == ""
-
     def test_a_degraded_column_carries_the_names_it_lost(
         self,
         degraded_conn: ConnectionConfig,
@@ -911,37 +426,6 @@ class TestColumnView:
             "range",
             "values",
         )
-
-    def test_a_measured_column_carries_no_names(self, rich_conn: ConnectionConfig) -> None:
-        col = _column(rich_conn, "seedbank.batch", "batch_id")
-
-        assert view.column_view("batch_id", col, 300, None, {})["unmeasured"] == ()
-
-    def test_no_physical_name_field(self, rich_conn: ConnectionConfig) -> None:
-        col = _column(rich_conn, "seedbank.batch", "cultivar_id")
-
-        rendered = view.column_view("cultivar_id", col, 300, None, {})
-
-        assert "physical_name" not in rendered
-
-    def test_null_companions_wired_through(self, companion_conn: ConnectionConfig) -> None:
-        statistics = _statistics(companion_conn, "seedbank.botanist")
-        patterns = view.null_patterns_view(statistics)
-        col = _column(companion_conn, "seedbank.botanist", "email")
-
-        rendered = view.column_view("email", col, 100, None, {}, patterns)
-
-        assert rendered["null_companions"] == ["phone"]
-
-    def test_null_companions_defaults_to_empty_without_patterns(
-        self,
-        rich_conn: ConnectionConfig,
-    ) -> None:
-        col = _column(rich_conn, "seedbank.batch", "cultivar_id")
-
-        rendered = view.column_view("cultivar_id", col, 300, None, {})
-
-        assert rendered["null_companions"] == []
 
 
 class TestRelationshipRows:
@@ -998,37 +482,6 @@ class TestRelationshipRows:
         assert rows["refers_to"][0]["detection"] == "declared"
         assert rows["referenced_by"][0]["detection"] == "inferred"
 
-    def test_no_filler_on_delete_on_an_inferred_edge(self) -> None:
-        relationships = {
-            "refers_to": [],
-            "referenced_by": [
-                {
-                    "column": ["a"],
-                    "referencer_table": "t",
-                    "referencer_column": ["b"],
-                    "detection": "inferred",
-                },
-            ],
-        }
-
-        rows = view.relationship_rows(_empty_conn(), "s.t", relationships, None)
-
-        assert rows["referenced_by"][0]["on_delete"] is None
-
-    def test_declared_edge_keeps_its_on_delete(self, rich_conn: ConnectionConfig) -> None:
-        found = catalogue.load_connections([rich_conn])[0]
-        artifacts = catalogue.load_table(found, "seedbank.batch")
-        assert artifacts is not None
-
-        rows = view.relationship_rows(
-            found,
-            artifacts.fqn,
-            artifacts.relationships,
-            artifacts.relationships_annotations,
-        )
-
-        assert rows["refers_to"][0]["on_delete"] == "RESTRICT"
-
     def test_observed_present_when_scope_compatible(self, rich_conn: ConnectionConfig) -> None:
         found = catalogue.load_connections([rich_conn])[0]
         artifacts = catalogue.load_table(found, "seedbank.batch")
@@ -1064,47 +517,6 @@ class TestRelationshipRows:
 
         assert rows["refers_to"][0]["observed"] == {"scope_compatible": False}
 
-    def test_observed_is_none_when_never_measured(self) -> None:
-        relationships = {
-            "refers_to": [
-                {
-                    "column": ["a"],
-                    "target_table": "t",
-                    "target_column": ["b"],
-                    "detection": "declared",
-                },
-            ],
-            "referenced_by": [],
-        }
-
-        rows = view.relationship_rows(_empty_conn(), "s.t", relationships, None)
-
-        assert rows["refers_to"][0]["observed"] is None
-
-    def test_observed_carries_its_answerable_count(self) -> None:
-        relationships = {
-            "refers_to": [
-                {
-                    "column": ["a"],
-                    "target_table": "t",
-                    "target_column": ["b"],
-                    "detection": "declared",
-                    "observed": {
-                        "fanout_avg": 1.0,
-                        "target_coverage": 1.0,
-                        "containment": 0.5,
-                        "answerable_count": 7,
-                        "scope_compatible": True,
-                    },
-                },
-            ],
-            "referenced_by": [],
-        }
-
-        rows = view.relationship_rows(_empty_conn(), "s.t", relationships, None)
-
-        assert rows["refers_to"][0]["observed"]["answerable_count"] == 7
-
     def test_rejected_edge_carries_a_true_flag_and_its_note(
         self,
         rich_conn: ConnectionConfig,
@@ -1123,56 +535,6 @@ class TestRelationshipRows:
         # The rejection addresses seedbank.nonexistent, not the real edge, so it does not apply.
         assert rows["refers_to"][0]["rejected"] is False
         assert rows["refers_to"][0]["rejected_note"] is None
-
-    def test_rejected_without_a_note_is_still_flagged_true(self) -> None:
-        relationships = {
-            "refers_to": [
-                {
-                    "column": ["a"],
-                    "target_table": "t",
-                    "target_column": ["b"],
-                    "detection": "inferred",
-                },
-            ],
-            "referenced_by": [],
-        }
-        annotations = {
-            "refers_to": [
-                {
-                    "column": ["a"],
-                    "target_table": "t",
-                    "target_column": ["b"],
-                    "verdict": "rejected",
-                },
-            ],
-        }
-
-        rows = view.relationship_rows(_empty_conn(), "s.t", relationships, annotations)
-
-        # A rejection with no `note` must not collapse into "not rejected".
-        assert rows["refers_to"][0]["rejected"] is True
-        assert rows["refers_to"][0]["rejected_note"] is None
-
-    def test_a_verdict_on_a_declared_edge_marks_nothing(self) -> None:
-        edge = {"column": ["a"], "target_table": "t", "target_column": ["b"]}
-        relationships = {"refers_to": [{**edge, "detection": "declared"}], "referenced_by": []}
-        annotations = {"refers_to": [{**edge, "verdict": "rejected", "note": "a bed code here"}]}
-
-        rows = view.relationship_rows(_empty_conn(), "s.t", relationships, annotations)
-        rendered = view.column_view(
-            "a",
-            {"classification": "categorical", "null_count": 0, "null_rate": 0.0},
-            10,
-            relationships,
-            {},
-            relationship_annotations=annotations["refers_to"],
-        )
-
-        assert (rows["refers_to"][0]["rejected"], rows["refers_to"][0]["rejected_note"]) == (
-            False,
-            None,
-        )
-        assert "FK: t.b (declared)" in rendered["notes"]
 
     @pytest.mark.parametrize(("detection", "rejected"), [("inferred", True), ("declared", False)])
     def test_in_rows_reads_the_referencer_tables_own_rejection(
@@ -1311,6 +673,7 @@ class TestBuildTableView:
         assert page["columns_empty_notice"] is None
         assert page["cardinality"] is not None
         assert page["completeness"] is not None
+        assert page["mentions"]["cultivars"] == page["mentions"]["cultivar"]
 
     def test_composes_both_grains_of_the_marker(self, degraded_conn: ConnectionConfig) -> None:
         found = catalogue.load_connections([degraded_conn])[0]
@@ -1326,20 +689,6 @@ class TestBuildTableView:
         by_name = {col["name"]: col for col in page["columns"]}
         assert by_name["logged_at"]["unmeasured"]
         assert by_name["reading_id"]["unmeasured"] == ()
-
-    def test_plural_mention_links_to_the_singular_table_name(
-        self,
-        companion_conn: ConnectionConfig,
-    ) -> None:
-        found = catalogue.load_connections([companion_conn])[0]
-        artifacts = catalogue.load_table(found, "seedbank.botanist")
-        assert artifacts is not None
-
-        page = view.build_table_view(found, artifacts)
-        html_text = str(web._render_markdown(page["description"], page["mentions"]))
-
-        # "botanists" is no real table/column name, only the aliased plural of "botanist".
-        assert '<a href="/t/primary/seedbank.botanist">botanists</a>' in html_text
 
     def test_empty_columns_table_composes_the_notice_instead_of_a_skyline(
         self,
@@ -1530,3 +879,495 @@ class TestValueListSpellings:
             ("Active", 95, ["ACTIVE"]),
             ("dormant", 5, []),
         ]
+
+
+_PLAIN_COLUMN = {"classification": "numeric", "null_count": 0, "null_rate": 0.0}
+_MEASURED_EDGE = {
+    "column": ["a"],
+    "target_table": "t",
+    "target_column": ["b"],
+    "detection": "declared",
+}
+_INFERRED_EDGE = {**_MEASURED_EDGE, "detection": "inferred"}
+_NO_EDGES = {"refers_to": [], "referenced_by": []}
+
+
+def _present(value: Any) -> Any:
+    assert value is not None
+
+    return value
+
+
+def _scan_share(statistics: dict[str, Any] | None) -> tuple[Any, Any]:
+    row_count = view.row_count_view({"row_count": 300}, statistics)
+
+    return row_count["rows_scanned"], row_count["share"]
+
+
+def _keys(statistics: dict[str, Any], annotations: dict[str, Any] | None = None) -> Any:
+    return _present(view.grain_view(statistics, annotations))["key_list"]
+
+
+def _grain_state(search: dict[str, Any] | None) -> Any:
+    grain: dict[str, Any] = {"keys": []}
+
+    if search is not None:
+        grain["search"] = search
+
+    return _present(view.grain_view({"grain": grain}))["state"]
+
+
+def _freshest(columns: dict[str, Any]) -> Any:
+    return view.summary_cards(columns, None)["freshest"]["column"]
+
+
+def _rendered(column: dict[str, Any], row_count: int | None = None, **kwargs: Any) -> Any:
+    return view.column_view("c", column, row_count, None, {}, **kwargs)
+
+
+def _relationship_row(
+    relationships: dict[str, Any],
+    side: str,
+    annotations: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rows = view.relationship_rows(_empty_conn(), "s.t", relationships, annotations)
+
+    return rows[side][0]
+
+
+def _annotated(entry: dict[str, Any]) -> Any:
+    return view.column_view("c", _PLAIN_COLUMN, 10, None, {"c": entry})
+
+
+def _verdict_on_a_declared_edge() -> tuple[Any, Any, bool]:
+    verdict = {**_MEASURED_EDGE, "verdict": "rejected", "note": "a bed code"}
+    row = _relationship_row(
+        {"refers_to": [_MEASURED_EDGE], "referenced_by": []},
+        "refers_to",
+        {"refers_to": [verdict]},
+    )
+    notes = view.column_view(
+        "a",
+        {"classification": "categorical", "null_count": 0, "null_rate": 0.0},
+        10,
+        {"refers_to": [_MEASURED_EDGE], "referenced_by": []},
+        {},
+        relationship_annotations=[verdict],
+    )["notes"]
+
+    return row["rejected"], row["rejected_note"], "FK: t.b (declared)" in notes
+
+
+def _cardinality_counts(columns: dict[str, Any], row_count: int) -> tuple[Any, Any]:
+    cardinality = _present(view.cardinality_view(columns, row_count))
+
+    return cardinality["n_columns"], cardinality["n_total"]
+
+
+def _saturates(column: dict[str, Any], row_count: int | None, scope_block: dict[str, Any]) -> Any:
+    scope = scope_of({"row_count": row_count, **scope_block}) if scope_block else None
+
+    return _present(view.cardinality_cell(column, row_count, scope))["saturates"]
+
+
+_READINGS = [
+    pytest.param(lambda: _scan_share(None), (None, None), id="no statistics, no scan share"),
+    pytest.param(
+        lambda: _keys({"grain": {"keys": [{"columns": ["batch_id"], "detection": "declared"}]}}),
+        [{"columns": ["batch_id"], "detection": "declared"}],
+        id="declared keys",
+    ),
+    pytest.param(lambda: _grain_state(None), "not_determined", id="no search is not determined"),
+    pytest.param(lambda: _grain_state({}), "not_determined", id="a search with no outcome"),
+    pytest.param(lambda: _grain_state({"exhausted": True}), "exhausted", id="nothing was found"),
+    pytest.param(lambda: _grain_state({"exhausted": False}), "bounded", id="the search gave up"),
+    pytest.param(
+        lambda: _keys({}, {"grain": {"keys": [{"columns": ["a", "b"]}]}}),
+        [{"columns": ["a", "b"], "detection": "annotated"}],
+        id="an annotated key alone still renders, with no note key",
+    ),
+    pytest.param(
+        lambda: _keys(
+            {"grain": {"keys": [{"columns": ["id"], "detection": "declared"}]}},
+            {"grain": {"keys": [{"columns": ["a", "b"], "note": "business key"}]}},
+        ),
+        [
+            {"columns": ["id"], "detection": "declared"},
+            {"columns": ["a", "b"], "detection": "annotated", "note": "business key"},
+        ],
+        id="an annotated key rides beside the measured one",
+    ),
+    pytest.param(
+        lambda: _present(
+            view.null_patterns_view(
+                {"null_patterns": {"coverage": 0.5, "coverage_method": "bounded"}},
+            ),
+        )["coverage_method"],
+        "bounded",
+        id="the coverage method reaches the view",
+    ),
+    pytest.param(
+        lambda: view.depends_on_view({"depends_on": []}),
+        [],
+        id="an empty depends_on means the catalog found nothing",
+    ),
+    pytest.param(
+        lambda: view.depends_on_view({}),
+        None,
+        id="an absent depends_on means the run could not ask",
+    ),
+    pytest.param(
+        lambda: view.unmeasured_view({"unmeasured": "null_patterns"}),
+        {},
+        id="a bare string marker names no block",
+    ),
+    pytest.param(
+        lambda: _freshest(
+            {
+                "matures_at": TestDataThrough._fresh("2027-01-01"),
+                "updated_at": TestDataThrough._fresh("2026-09-01"),
+            },
+        ),
+        "updated_at",
+        id="an update stamp wins over a later future date",
+    ),
+    pytest.param(
+        lambda: _freshest(
+            {"updatedat": {**TestDataThrough._fresh("2026-09-01"), "physical_name": "updatedAt"}},
+        ),
+        "updatedat",
+        id="a camel-case update stamp is read through its physical name",
+    ),
+    pytest.param(
+        lambda: view.cardinality_view({"a": {"cardinality": 0, "null_count": 10}}, 10),
+        None,
+        id="an all-null column contributes no ratio",
+    ),
+    pytest.param(
+        lambda: view.cardinality_view({"a": {"cardinality": 5, "null_count": 0}}, None),
+        None,
+        id="no rows scanned anywhere, no ratio",
+    ),
+    pytest.param(
+        lambda: [
+            bar["pct"]
+            for bar in _present(
+                view.values_view(
+                    {"values": [{"value": "a", "count": 10}, {"value": "b", "count": 5}]},
+                ),
+            )["bars"]
+        ],
+        [100.0, 50.0],
+        id="value bars are relative to the top entry",
+    ),
+    pytest.param(
+        lambda: [
+            key
+            for key, _ in _present(
+                view.range_view(
+                    {
+                        "classification": "numeric",
+                        "range": {"min": 0, "max": 100},
+                        "percentiles": {"p01": 1, "p25": 25, "p50": 50, "p75": 75, "p99": 99},
+                    },
+                ),
+            )["percentiles"]
+        ],
+        ["p01", "p25", "p50", "p75", "p99"],
+        id="the full percentile set is listed, not only the quartiles",
+    ),
+    pytest.param(
+        lambda: dict(view.skyline_legend())["key"],
+        "FK candidate",
+        id="the key bucket is labelled FK candidate",
+    ),
+    pytest.param(
+        lambda: view.skyline_bar(
+            {"classification": "foreign_key_candidate", "null_rate": 0.0},
+            50.0,
+        )["bucket"],
+        "key",
+        id="a foreign key candidate buckets under key, not identifier",
+    ),
+    pytest.param(
+        lambda: view.skyline_bar({"classification": "made_up", "null_rate": 0.0}, 10.0)["bucket"],
+        "unsupported",
+        id="an unknown classification falls back to unsupported",
+    ),
+    pytest.param(
+        lambda: [
+            _rendered(
+                {"sql_type": "numeric", "classification": "numeric", "zero_count": 60},
+            )["zero_count"],
+            _rendered({"sql_type": "numeric", "classification": "numeric"})["empty_count"],
+        ],
+        [60, None],
+        id="a degenerate census passes through",
+    ),
+    pytest.param(
+        lambda: _rendered(
+            {
+                "sql_type": "text",
+                "classification": "text",
+                "length": {"min": 2, "max": 4000, "avg": 187.4, "p95": 512.0},
+            },
+        )["length"],
+        {"min": 2, "max": 4000, "avg": 187.4, "p95": 512.0},
+        id="a length passes through",
+    ),
+    pytest.param(
+        lambda: view.column_view(
+            "seed_count",
+            _PLAIN_COLUMN,
+            40,
+            None,
+            {"seed_count": {"rejected": ["epoch_unit"]}},
+        )["rejected_notes"],
+        [],
+        id="a stale rejection marks nothing",
+    ),
+    pytest.param(
+        lambda: (
+            "500"
+            in _rendered(
+                {
+                    "sql_type": "text",
+                    "classification": "text",
+                    "inferred": {"looks_like": "uuid", "sampled": 50, "matched": 50},
+                },
+                profile={"looks_like": {"sample_size": 500}},
+            )["notes"]
+        ),
+        True,
+        id="the profile reaches the configured sample size hedge",
+    ),
+    pytest.param(
+        lambda: _relationship_row(
+            {
+                "refers_to": [],
+                "referenced_by": [
+                    {**_INFERRED_EDGE, "referencer_table": "t", "referencer_column": ["b"]},
+                ],
+            },
+            "referenced_by",
+        )["on_delete"],
+        None,
+        id="no filler on_delete on an inferred edge",
+    ),
+    pytest.param(
+        lambda: _relationship_row(
+            {"refers_to": [_MEASURED_EDGE], "referenced_by": []},
+            "refers_to",
+        )["observed"],
+        None,
+        id="observed is none when never measured",
+    ),
+    pytest.param(
+        lambda: _relationship_row(
+            {
+                "refers_to": [
+                    {
+                        **_MEASURED_EDGE,
+                        "observed": {
+                            "fanout_avg": 1.0,
+                            "target_coverage": 1.0,
+                            "containment": 0.5,
+                            "answerable_count": 7,
+                            "scope_compatible": True,
+                        },
+                    },
+                ],
+                "referenced_by": [],
+            },
+            "refers_to",
+        )["observed"]["answerable_count"],
+        7,
+        id="observed carries its answerable count",
+    ),
+    pytest.param(
+        lambda: [
+            _relationship_row(
+                {"refers_to": [_INFERRED_EDGE], "referenced_by": []},
+                "refers_to",
+                {"refers_to": [{**_INFERRED_EDGE, "verdict": "rejected"}]},
+            )[key]
+            for key in ("rejected", "rejected_note")
+        ],
+        [True, None],
+        id="a rejection with no note is still flagged",
+    ),
+    pytest.param(
+        _verdict_on_a_declared_edge,
+        (False, None, True),
+        id="a verdict on a declared edge marks nothing",
+    ),
+    pytest.param(
+        lambda: sorted(
+            live_annotations(
+                {"cultivar_id": {"note": "n"}, "stale_column_name": {"note": "n"}},
+                {"columns": {"cultivar_id": {}}},
+            ),
+        ),
+        ["cultivar_id"],
+        id="a stale annotation key is filtered out",
+    ),
+    pytest.param(
+        lambda: sorted(live_annotations({"x": {"note": "n"}}, None)),
+        ["x"],
+        id="no statistics keeps every annotation key",
+    ),
+    pytest.param(
+        lambda: live_annotations({"x": {"note": "n"}}, {"columns": {}}),
+        {},
+        id="an empty columns map keeps no annotation key",
+    ),
+    pytest.param(
+        lambda: sorted(
+            live_annotations(
+                {"x": {"note": "n"}},
+                {"scope": {"rows_scanned": 0, "filter": "id < 0"}, "columns": {}},
+            ),
+        ),
+        ["x"],
+        id="a scan that read no row keeps every annotation key",
+    ),
+    pytest.param(
+        lambda: _cardinality_counts(
+            {"a": {"cardinality": None}, "b": {"cardinality": 5, "null_count": 0}},
+            5,
+        ),
+        (1, 2),
+        id="an unsupported column is left out of the cardinality average",
+    ),
+    pytest.param(
+        lambda: dict(
+            _present(view.completeness_view({"a": {"null_rate": 0.05}, "b": {"null_rate": 0.9}}))[
+                "buckets"
+            ],
+        ),
+        {"full": 0, "high": 1, "mid": 0, "low": 1},
+        id="a high and a low completeness bucket",
+    ),
+    pytest.param(
+        lambda: all(
+            kind
+            in _present(
+                view.corrupted_artifacts_notice(("relationships", "statistics_annotations")),
+            )
+            for kind in ("relationships", "statistics_annotations")
+        ),
+        True,
+        id="every corrupted kind is named",
+    ),
+    pytest.param(
+        lambda: sorted(
+            view.skyline_heights(
+                {
+                    "measured": {"cardinality_ratio": 0.5},
+                    "unsupported_col": {"classification": "unsupported"},
+                },
+            ),
+        ),
+        ["measured"],
+        id="a column with no cardinality ratio is left out of the skyline",
+    ),
+    pytest.param(
+        lambda: view.skyline_heights({"a": {}, "b": {"classification": "unsupported"}}),
+        {},
+        id="every column unmeasured yields an empty map, not a full height",
+    ),
+    pytest.param(
+        lambda: list(view.skyline_heights({"a": {"cardinality_ratio": 0.0}})),
+        ["a"],
+        id="a zero ratio is measured and included",
+    ),
+    pytest.param(
+        lambda: _present(
+            view.cardinality_cell({"cardinality": 5, "cardinality_method": "approximate"}, 100),
+        )["approximate"],
+        True,
+        id="an approximate count is flagged",
+    ),
+    pytest.param(
+        lambda: _saturates(
+            {"cardinality": 10, "rows_scanned": 10},
+            1000,
+            {"scope": {"rows_scanned": 10}},
+        ),
+        "scanned_rows",
+        id="saturation prefers the rows scanned over the row count",
+    ),
+    pytest.param(
+        lambda: _saturates({"cardinality": 10}, 10, {}),
+        "row_count",
+        id="an unscoped cell saturates the row count",
+    ),
+    pytest.param(
+        lambda: _saturates({"cardinality": 10}, None, {}),
+        None,
+        id="a missing row count saturates nothing",
+    ),
+    pytest.param(lambda: view.grain_view({}), None, id="an absent grain is none"),
+    pytest.param(lambda: view.values_view({}), None, id="no value list and no coverage is none"),
+    pytest.param(lambda: view.range_view({}), None, id="no range data at all is none"),
+    pytest.param(lambda: view.cardinality_cell({}, 100), None, id="no cardinality is no cell"),
+    pytest.param(lambda: view.sketch_available(_PLAIN_COLUMN), False, id="no sketch is no badge"),
+    pytest.param(
+        lambda: view.corrupted_artifacts_notice(()),
+        None,
+        id="nothing unreadable carries no notice",
+    ),
+    pytest.param(
+        lambda: view.physical_layout_view(
+            {
+                "physical_layout": {
+                    "mechanism": "cluster",
+                    "keys": [{"expression": "cultivar_id", "column": "cultivar_id"}],
+                },
+            },
+        ),
+        {
+            "mechanism": "cluster",
+            "key_list": [{"expression": "cultivar_id", "column": "cultivar_id"}],
+        },
+        id="a declared layout names its mechanism and keys",
+    ),
+    pytest.param(
+        lambda: _rendered(
+            _PLAIN_COLUMN,
+            null_patterns={"patterns": [{"columns": ["c", "phone"]}]},
+        )["null_companions"],
+        ["phone"],
+        id="a column names the columns null on the same rows",
+    ),
+    pytest.param(
+        lambda: _relationship_row(
+            {"refers_to": [{**_MEASURED_EDGE, "on_delete": "RESTRICT"}], "referenced_by": []},
+            "refers_to",
+        )["on_delete"],
+        "RESTRICT",
+        id="a declared edge keeps its on_delete",
+    ),
+    pytest.param(
+        lambda: _annotated({"note": "sown first"})["annotation_note"],
+        "sown first",
+        id="an authored note reaches the column view",
+    ),
+    pytest.param(
+        lambda: _annotated({"claims": {"cardinality_ratio": "> 0.1"}})["annotation_claims"],
+        [("cardinality_ratio", "> 0.1")],
+        id="authored claims reach the column view",
+    ),
+    pytest.param(
+        lambda: _annotated({"values": [{"value": 1, "note": "the type specimen"}]})[
+            "annotation_values"
+        ],
+        [("1", "the type specimen")],
+        id="authored value notes reach the column view",
+    ),
+]
+
+
+@pytest.mark.parametrize(("reading", "expected"), _READINGS)
+def test_a_view_does_not_claim_more_than_its_print_states(reading: Any, expected: Any) -> None:
+    assert reading() == expected

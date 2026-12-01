@@ -58,8 +58,6 @@ def test_adapter_commands_resolve_the_project_before_failing_on_credentials(
 
 @pytest.mark.parametrize("subcommand", ["serve", "build"])
 def test_docs_subcommands_resolve_the_project(subcommand: str, project_dir: Path) -> None:
-    pytest.importorskip("dbprint.docs")
-
     args = ["docs", subcommand, "--project", str(project_dir), "--all"]
 
     if subcommand == "serve":

@@ -1,0 +1,10 @@
+# The test, mutation and browser-suite limits the node recipes pass to run-capped.sh.
+NODE_TEST_MINUTES := "10"
+NODE_TEST_MEMORY_MB := "4096"
+NODE_TEST_PROCESS_MB := "32768"
+NODE_MUTATE_MINUTES := "110"
+NODE_MUTATE_MEMORY_MB := "12288"
+NODE_MUTATE_PROCESS_MB := "131072"
+NODE_E2E_MINUTES := "30"
+NODE_E2E_MEMORY_MB := "16384"
+NODE_E2E_PROCESS_MB := "131072"

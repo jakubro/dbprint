@@ -49,6 +49,29 @@ class TestDuckdb:
         assert element["classification"] == "categorical"
         assert element["values"] == [{"value": "sale", "count": 2}, {"value": "gift", "count": 1}]
 
+    @pytest.mark.parametrize(
+        ("repeated", "exception"),
+        [
+            pytest.param(True, "measured_duplicates", id="one repeated array names its duplicates"),
+            pytest.param(False, None, id="every array distinct names no exception"),
+        ],
+    )
+    def test_an_array_that_is_a_candidate_key_states_whether_it_is_exact(
+        self,
+        tmp_path: Path,
+        repeated: bool,
+        exception: str | None,
+    ) -> None:
+        second = "[1]" if repeated else "[2]"
+        tags = duckdb_print(
+            tmp_path,
+            f"CREATE TABLE seed_lot AS SELECT CASE WHEN i = 2 THEN {second} ELSE [i] END AS tags "
+            "FROM range(1, 10001) t(i)",
+        )["seed_lot"]["tags"]
+
+        assert tags["inferred"].get("candidate_key") is True
+        assert tags["inferred"].get("candidate_key_exception") == exception
+
     def test_a_nested_array_reaches_its_inner_elements_unless_the_depth_stops_it(
         self,
         tmp_path: Path,

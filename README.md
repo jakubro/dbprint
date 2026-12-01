@@ -14,7 +14,7 @@ What dbprint does, and what an agent adds:
 - **An agent writes down what the numbers mean.** `dbprint annotate` hands an agent one table's measurements and the questions they leave open — what a code means, what a sentinel date stands for, which rows a report leaves out — and the agent answers them from the project's code and read-only queries, into files dbprint never overwrites. `dbprint annotate --check` flags a note the data contradicts.
 - **Every later session reads it offline.** Through an MCP server, a packaged skill or `dbprint context`, with no database connection and no credentials at the agent. Because it is text in git, a schema or data change shows up in review, and `dbprint check` gates it in CI.
 
-> **With dbprint, agents get more answers right, for less.** In our tests across multiple codebases, coding agents reading an annotated print got 80% fewer answers wrong than without one, at 17% lower cost per correct answer, and 90% fewer on questions whose catch only the print stated.
+> In our tests across multiple codebases, coding agents reading an annotated print got 80% fewer answers wrong than without one, at 17% lower cost per correct answer, and 90% fewer on questions whose catch only the print stated.
 
 ## Example
 
@@ -204,7 +204,7 @@ refers_to:
   target_column:
   - collector_id
   on_delete: RESTRICT
-  detection: declared      # or `inferred`, when dbprint guessed the edge from naming
+  detection: declared      # or `inferred` (from a column name) or `measured` (from value containment)
   observed:
     fanout_avg: 6.25
     target_coverage: 1.0
@@ -311,7 +311,7 @@ dbprint clones it and asks for no credentials of its own — the existing SSH ag
 
 ### Further features
 
-- **Semantic inference.** Every column gets a classification (`categorical`, `numeric`, `temporal`, `foreign_key_candidate`, `json`, ...). Text, categorical and foreign-key columns are matched against a closed set of shape patterns (`uuid`, `email`, `phone`, `ip`, `country_code`, ...), published with the sample size and match count behind the verdict. Columns that hold data that must not leave the database get a `sensitivity` axis (`personal_name`, `postal_address`, `national_id`, `credential`, ...). Columns effectively unique (cardinality ratio >= 0.9999) are marked `candidate_key`, with a `candidate_key_exception` alongside whenever that threshold admits measured or estimated duplicates rather than true uniqueness. Foreign keys the schema never declares are inferred from naming and stamped `detection: inferred`. Each of these is published as a guess, and a wrong one can be withdrawn in the annotations so agents stop seeing it.
+- **Semantic inference.** Every column gets a classification (`categorical`, `numeric`, `temporal`, `foreign_key_candidate`, `json`, ...). Text, categorical and foreign-key columns are matched against a closed set of shape patterns (`uuid`, `email`, `phone`, `ip`, `country_code`, ...), published with the sample size and match count behind the verdict. Columns that hold data that must not leave the database get a `sensitivity` axis (`personal_name`, `postal_address`, `national_id`, `credential`, ...). Columns effectively unique (cardinality ratio >= 0.9999) are marked `candidate_key`, with a `candidate_key_exception` alongside unless an exact count found every non-null value distinct. Foreign keys the schema never declares are inferred from naming (`detection: inferred`) or measured from how much of one column's values the other holds (`detection: measured`). Each of these is published as a guess, and a wrong one can be withdrawn in the annotations so agents stop seeing it.
 - **Redaction.** Withhold cell values with `mask`, `drop`, or `hash` (salted), targeting columns by glob *or* by inferred sensitivity *or* by shape — so a rule written now also covers a `personal_name` column added later. Counts, cardinality and distributions survive intact; only literals are withheld. The salt lives with the credentials, never in the committed config.
 - **Assertions.** Write data-quality checks in YAML against any statistic, or as raw SQL. Statistic assertions are evaluated against the committed print by plain `dbprint check`, with no database in reach; SQL assertions need `dbprint check --online`. See [`docs/ASSERTIONS.md`](https://github.com/jakubro/dbprint/blob/main/docs/ASSERTIONS.md).
 - **CI exit codes.** `0` ok, `1` malformed print or unusable config, `2` stale, `3` drift, `4` connection failure, `5` partial run, `6` assertion failure, `7` total failure. `diff`, `check` and `context` all speak `--format json|yaml`.

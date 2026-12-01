@@ -1674,3 +1674,247 @@ def test_a_cell_states_and_withholds_of_a_qualifier(
 
     assert all(fragment in cell for fragment in says)
     assert not [fragment for fragment in withholds if fragment in cell]
+
+
+_READ_IN_PART = scope_of({"scope": {"rows_scanned": 900, "filter": "id <= 900"}})
+_EMPTY_ARRAYS = {"classification": "composite", "parts_found": 0, "parts": {}, "empty_count": 900}
+
+
+@pytest.mark.parametrize(
+    ("column", "in_part", "whole"),
+    [
+        pytest.param(
+            _stats("boolean", values=[{"value": False, "count": 900}], values_coverage=1.0),
+            "true: 0 over the rows scanned; false: 900",
+            "true: 0; false: 900",
+            id="a_true_side_the_rows_read_lack",
+        ),
+        pytest.param(
+            _stats("boolean", values=[{"value": True, "count": 900}], values_coverage=1.0),
+            "true: 900; false: 0 over the rows scanned",
+            "true: 900; false: 0",
+            id="a_false_side_the_rows_read_lack",
+        ),
+        pytest.param(
+            _stats(
+                "boolean",
+                values=[{"value": True, "count": 897}, {"value": False, "count": 3}],
+                values_coverage=1.0,
+            ),
+            "true: 897; false: 3",
+            "true: 897; false: 3",
+            id="both_sides_read_are_counts",
+        ),
+        pytest.param(
+            _stats(
+                "boolean",
+                nullable=True,
+                null_count=900,
+                null_rate=1.0,
+                values=[],
+                values_coverage=1.0,
+            ),
+            "true: 0 over the rows scanned; false: 0 over the rows scanned; "
+            "nulls: 100% over the rows scanned",
+            "true: 0; false: 0; nulls: 100%",
+            id="a_scan_holding_no_value_lacks_both_sides",
+        ),
+        pytest.param(
+            _stats("boolean", values=[{"value": False, "count": 900}], values_coverage=0.9),
+            "false: 900",
+            "false: 900",
+            id="a_truncated_list_prints_only_the_side_it_carries",
+        ),
+        pytest.param(
+            _stats("boolean", values=[{"value": False, "count": 900}]),
+            "false: 900",
+            "false: 900",
+            id="a_list_with_no_coverage_prints_only_the_side_it_carries",
+        ),
+        pytest.param(
+            _stats("boolean", values=[], values_coverage=0.5),
+            "boolean",
+            "boolean",
+            id="a_truncated_list_carrying_no_side_reads_boolean",
+        ),
+        pytest.param(
+            _stats("boolean", redacted="mask", values=[{"count": 900}], values_coverage=1.0),
+            "redacted: mask; values: withheld (900) over the rows scanned",
+            "redacted: mask; values: withheld (900)",
+            id="a_redacted_complete_list_of_one_group",
+        ),
+        pytest.param(
+            _stats(
+                "boolean",
+                redacted="mask",
+                values=[{"count": 897}, {"count": 3}],
+                values_coverage=1.0,
+            ),
+            "redacted: mask; values: withheld (897), withheld (3)",
+            "redacted: mask; values: withheld (897), withheld (3)",
+            id="a_redacted_list_of_two_groups_is_counts",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=True, null_count=900, null_rate=1.0),
+            "numeric; nulls: 100% over the rows scanned",
+            "numeric; nulls: 100%",
+            id="a_nullable_column_all_null",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=True, null_count=810, null_rate=0.9),
+            "numeric; nulls: 90%",
+            "numeric; nulls: 90%",
+            id="a_share_below_every_row_is_a_measurement",
+        ),
+        pytest.param(
+            _stats("numeric", nullable=False, null_count=900, null_rate=1.0),
+            "numeric; nulls: 100%",
+            "numeric; nulls: 100%",
+            id="a_not_null_column_measuring_every_row_null_is_shown_as_measured",
+        ),
+        pytest.param(
+            {
+                "classification": "categorical",
+                "occurrences": 50,
+                "null_count": 50,
+                "null_rate": 1.0,
+            },
+            "nulls: 100%",
+            "nulls: 100%",
+            id="a_parts_own_null_share_is_never_qualified",
+        ),
+        pytest.param(
+            _stats("temporal", null_count=0, quantized_count=900),
+            "at midnight: 100% over the rows scanned",
+            "at midnight: 100%",
+            id="a_census_member_on_every_row_read",
+        ),
+        pytest.param(
+            _stats("temporal", null_count=0, quantized_count=90),
+            "at midnight: 10%",
+            "at midnight: 10%",
+            id="a_census_member_on_some_rows_is_a_measurement",
+        ),
+        pytest.param(
+            _stats("numeric", sql_type="double precision", null_count=0, zero_count=900),
+            "zeros: 100% over the rows scanned",
+            "zeros: 100%",
+            id="a_numeric_census_member_on_every_row_read",
+        ),
+        pytest.param(
+            _EMPTY_ARRAYS,
+            "composite; parts: 0 over the rows scanned; empty arrays: 100% over the rows scanned",
+            "composite; parts: 0; empty arrays: 100%",
+            id="a_composite_with_no_part_and_every_array_empty",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=1,
+                values=[{"value": "a", "count": 900}],
+                values_coverage=1.0,
+                distribution="dominant_value",
+            ),
+            "values (complete over the rows scanned): 'a' (100%); "
+            "distribution: dominant value 'a' (100%) over the rows scanned",
+            "values (complete): 'a' (100%); distribution: dominant value 'a' (100%)",
+            id="a_dominant_value_holding_every_row_read",
+        ),
+        pytest.param(
+            _stats(
+                "categorical",
+                cardinality=2,
+                values=[{"value": "a", "count": 864}, {"value": "b", "count": 36}],
+                values_coverage=1.0,
+                distribution="dominant_value",
+            ),
+            "values (complete over the rows scanned): 'a' (96%), 'b' (4%); "
+            "distribution: dominant value 'a' (96%)",
+            "values (complete): 'a' (96%), 'b' (4%); distribution: dominant value 'a' (96%)",
+            id="a_dominant_value_short_of_every_row_is_a_measurement",
+        ),
+        pytest.param(
+            _stats("categorical", cardinality=0, unmeasured=["values", "values_coverage"]),
+            "distinct: 0 over the rows scanned; unmeasured: values, values_coverage",
+            "distinct: 0; unmeasured: values, values_coverage",
+            id="no_distinct_value_in_the_rows_read",
+        ),
+        pytest.param(
+            _stats("json", parts_found=0, parts={}),
+            "json; parts: 0 over the rows scanned",
+            "json; parts: 0",
+            id="a_document_holding_no_key",
+        ),
+        pytest.param(
+            _stats("json", parts_found=5, parts={".a": {}, ".b": {}, ".c": {}}),
+            "json; parts: 3 of 5 profiled",
+            "json; parts: 3 of 5 profiled",
+            id="a_part_count_short_of_those_found_is_a_measurement",
+        ),
+        pytest.param(
+            _stats(
+                "json",
+                types={"OBJECT": 850, "ARRAY": 50},
+                parts_found=2,
+                parts={".a": {}, ".b": {}},
+            ),
+            "json; OBJECT: 850 over the rows scanned; ARRAY: 50 over the rows scanned; parts: 2",
+            "json; OBJECT: 850; ARRAY: 50; parts: 2",
+            id="every_json_type_listed_is_a_member_of_a_closed_list",
+        ),
+        pytest.param(
+            _stats(
+                "vector",
+                sql_type="vector(768)",
+                dimension={"min": 768, "max": 768},
+                norm={"min": 0.999999, "max": 1.000001},
+                zero_count=0,
+            ),
+            "vector; dimension: 768 over the rows scanned; unit-normalized over the rows scanned",
+            "vector; dimension: 768; unit-normalized",
+            id="a_property_of_every_vector_read",
+        ),
+        pytest.param(
+            _stats(
+                "vector",
+                sql_type="vector",
+                dimension={"min": 384, "max": 1536},
+                norm={"min": 0.4, "max": 12.0},
+                zero_count=3,
+            ),
+            "vector; mixed dimension: 384 -> 1536; zero vectors: 3",
+            "vector; mixed dimension: 384 -> 1536; zero vectors: 3",
+            id="a_span_and_a_count_are_measurements",
+        ),
+        pytest.param(
+            _stats(
+                "spatial",
+                sql_type="geometry",
+                geometry={
+                    "kinds": [{"kind": "point", "count": 39}, {"kind": "polygon", "count": 6}],
+                    "srids": [{"srid": 4326, "count": 45}],
+                    "dimensions": [{"dimensions": "xy", "count": 45}],
+                    "empty_count": 1,
+                },
+                extent={"min_x": 16.601, "min_y": 49.2, "max_x": 16.649, "max_y": 49.206},
+            ),
+            "spatial; point: 39 over the rows scanned; polygon: 6 over the rows scanned; "
+            "srid: 4326 over the rows scanned; extent x: 16.601 -> 16.649; extent y: 49.2 -> 49.206",
+            "spatial; point: 39; polygon: 6; srid: 4326; extent x: 16.601 -> 16.649; "
+            "extent y: 49.2 -> 49.206",
+            id="every_geometry_kind_and_srid_is_a_member_of_a_closed_list",
+        ),
+    ],
+)
+def test_a_column_read_in_part_qualifies_what_one_unread_row_could_falsify(
+    column: dict[str, Any],
+    in_part: str,
+    whole: str,
+) -> None:
+    scoped = notes_synthesis.synthesize(column, scope=_READ_IN_PART, row_count=900)
+
+    assert scoped.text == in_part
+    assert synthesize(column, row_count=900) == whole
+    qualified = any(fact.endswith(" over the rows scanned") for fact in in_part.split("; "))
+
+    assert ("over_the_rows_scanned" in scoped.terms) == qualified

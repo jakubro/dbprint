@@ -21,6 +21,7 @@ from tests.fixtures.adversarial import (
     DELIMITER_COLUMN,
     DELIMITER_TABLE,
     DELIMITER_VALUE,
+    EMPTY_COLUMNS_NOTE,
     EMPTY_COLUMNS_TABLE,
     EMPTY_JOIN_COLUMN,
     EMPTY_JOIN_TABLE,
@@ -98,6 +99,7 @@ def test_empty_columns_map_says_the_scan_read_nothing(adversarial_print: Adversa
 
     assert view.columns_empty_notice(statistics)
     assert view.columns_empty_notice(_statistics(adversarial_print, SCOPED_TABLE)) is None
+    assert EMPTY_COLUMNS_NOTE in _page_text(adversarial_print, EMPTY_COLUMNS_TABLE)
 
 
 def test_catalog_only_table_renders_no_dependency_or_layout_claim(
@@ -155,6 +157,9 @@ def test_a_scoped_page_carries_the_scanned_set_clause_beside_each_claim(
     assert "candidate key over the rows scanned" in columns[SCOPED_KEY_COLUMN]["notes"]
     assert page["cards"]["freshest"]["clause"] == "over the rows scanned"
     assert columns[SCOPED_LATEST_COLUMN]["range"]["freshness_clause"] == "over the rows scanned"
+
+    assert "true: 0 over the rows scanned; false: 250" in page["context"]["profile"]
+    assert "nulls: 100% over the rows scanned" in page["context"]["profile"]
 
 
 def test_an_unscoped_page_carries_no_clause(adversarial_print: AdversarialPrint) -> None:

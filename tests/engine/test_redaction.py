@@ -23,6 +23,7 @@ from dbprint.adapters import (
 )
 from dbprint.config import (
     ConfigError,
+    LooksLikeProfile,
     ProfileConfig,
     SketchesProfile,
     StatisticsProfile,
@@ -388,6 +389,134 @@ class TestACredentialRuleReachesEveryCredentialRoute:
         assert payload["remember_token"]["redacted"] == "mask"
         assert payload["payload"]["redacted"] == "mask"
         assert [v for v in planted if v in written.read_text(encoding="utf-8")] == []
+        assert conformance_errors(tmp_path / "primary") == []
+
+
+def _published_key_fixture(key: str) -> dict[str, MockTable]:
+    ordinary = [f"acct-{i:03d}" for i in range(40)]
+
+    def stats(values: tuple[ValueCount, ...], coverage: float) -> ColumnStats:
+        return ColumnStats(
+            sql_type="text",
+            nullable=False,
+            null_count=0,
+            null_rate=0.0,
+            cardinality=300,
+            cardinality_ratio=0.333333,
+            cardinality_method="exact",
+            values=values,
+            values_coverage=coverage,
+            distribution="long_tail",
+            empty_count=0,
+            length=Length(min=8, max=60, avg=9.0, p95=12.0),
+        )
+
+    listed = (ValueCount(value=key, count=300), *(ValueCount(value=v, count=1) for v in ordinary))
+    names = ("ref", "full_name", "plain")
+    kinds = {
+        "ref": stats(listed, 0.377778),
+        "full_name": stats(listed, 0.377778),
+        "plain": stats(tuple(ValueCount(value=v, count=1) for v in ordinary), 0.044444),
+    }
+
+    return {
+        "fixture.credential_probe": mock_table(
+            "fixture.credential_probe",
+            columns(*((name, "text") for name in names)),
+            kinds,
+            ddl="CREATE TABLE fixture.credential_probe (ref text, full_name text, plain text);\n",
+            samples={
+                "ref": ordinary,
+                "full_name": ordinary,
+                "plain": ordinary,
+            },
+            row_count=900,
+        ),
+    }
+
+
+class TestAPublishedKeyIsACredentialWhateverTheSampleDrew:
+    @staticmethod
+    def _generate(
+        tmp_path: Path,
+        key: str,
+        *,
+        looks_like: bool = True,
+    ) -> tuple[dict[str, Any], str]:
+        conn = conn_config(tmp_path)
+        conn = replace(
+            conn,
+            profile=replace(
+                conn.profile,
+                redact=(RedactRule(sensitivity=("credential",), with_="drop"),),
+                looks_like=LooksLikeProfile(enabled=looks_like),
+            ),
+        )
+        Engine(MockAdapter(_published_key_fixture(key)), conn, tmp_path).generate()
+        written = tmp_path / "primary" / "fixture" / "credential_probe" / "statistics.yaml"
+
+        return yaml.safe_load(written.read_text())["columns"], written.read_text()
+
+    def test_a_key_in_the_value_list_flags_and_withholds_the_column(self, tmp_path: Path) -> None:
+        key = FORMATS["sk_live"]()
+        payload, _ = self._generate(tmp_path, key)
+
+        assert payload["ref"]["inferred"]["sensitivity"] == "credential"
+        assert payload["ref"]["redacted"] == "drop"
+        assert key not in yaml.safe_dump(payload["ref"])
+        assert conformance_errors(tmp_path / "primary") == []
+
+    def test_switching_looks_like_off_leaves_the_route_on(self, tmp_path: Path) -> None:
+        key = FORMATS["ghp"]()
+        payload, _ = self._generate(tmp_path, key, looks_like=False)
+
+        assert payload["ref"]["inferred"]["sensitivity"] == "credential"
+        assert payload["ref"]["redacted"] == "drop"
+        assert key not in yaml.safe_dump(payload["ref"])
+
+    def test_an_earlier_category_keeps_its_column(self, tmp_path: Path) -> None:
+        payload, _ = self._generate(tmp_path, FORMATS["akia"]())
+
+        assert payload["full_name"]["inferred"]["sensitivity"] == "personal_name"
+
+    def test_ordinary_values_stay_unflagged(self, tmp_path: Path) -> None:
+        payload, _ = self._generate(tmp_path, FORMATS["glpat"]())
+
+        assert "inferred" not in payload["plain"]
+        assert "redacted" not in payload["plain"]
+
+    def test_a_suppressed_prose_list_is_never_read(self, tmp_path: Path) -> None:
+        fixture = prose_fixture()
+        table = fixture["public.curator_note"]
+        key = FORMATS["whsec"]()
+        notes = table.stats["field_notes"]
+        values = (ValueCount(value=key, count=9), *(notes.values or ()))
+        stats = {**table.stats, "field_notes": replace(notes, values=values)}
+        fixture["public.curator_note"] = replace(table, stats=stats)
+        Engine(MockAdapter(fixture), conn_config(tmp_path), tmp_path).generate()
+        written = tmp_path / "primary" / "public" / "curator_note" / "statistics.yaml"
+        field_notes = yaml.safe_load(written.read_text())["columns"]["field_notes"]
+
+        assert field_notes["inferred"]["looks_like"] == "prose"
+        assert "sensitivity" not in field_notes["inferred"]
+        assert key not in written.read_text()
+
+    def test_with_no_rule_the_column_is_flagged_and_publishes_as_before(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        key = FORMATS["sk_test"]()
+        Engine(
+            MockAdapter(_published_key_fixture(key)),
+            conn_config(tmp_path),
+            tmp_path,
+        ).generate()
+        written = tmp_path / "primary" / "fixture" / "credential_probe" / "statistics.yaml"
+        ref = yaml.safe_load(written.read_text())["columns"]["ref"]
+
+        assert ref["inferred"]["sensitivity"] == "credential"
+        assert "redacted" not in ref
+        assert ref["values"][0]["value"] == key
         assert conformance_errors(tmp_path / "primary") == []
 
 

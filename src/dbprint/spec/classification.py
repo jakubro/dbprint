@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+from .rounding import bounded_ratio
+
 
 RecordKind = Literal["struct", "union"]
 
@@ -29,29 +31,18 @@ Classification = Literal[
 
 CANDIDATE_KEY_THRESHOLD = 0.9999
 
-# Six-decimal rounding can carry a nonzero ratio to 0.0 or 1.0; these bounds keep a genuine
-# zero distinguishable from "too small to show" (SPEC 2.2.6).
-_RATIO_FLOOR = 0.000001
-_RATIO_CEILING = 0.999999
-
-
-def _floored(rounded: float, numerator: int) -> float:
-    """A nonzero numerator never rounds all the way down to 0.0."""
-
-    return _RATIO_FLOOR if numerator > 0 and rounded == 0.0 else rounded  # noqa: RUF069 - rounding to exactly 0.0 is what the floor replaces
-
 
 def compute_cardinality_ratio(cardinality: int, rows_scanned: int) -> float:
-    """The published `cardinality_ratio` (SPEC 2.2.6), rounded to six places.
+    """The published `cardinality_ratio` (SPEC 2.2.6): a share, floored and ceilinged.
 
     Single definition shared by adapters and the engine, so the 0.9999 candidate-key
-    threshold falls the same way on both. A nonzero cardinality never rounds down to 0.0.
+    threshold falls the same way on both.
     """
 
     if not rows_scanned:
         return 0.0
 
-    return _floored(round(cardinality / rows_scanned, 6), cardinality)
+    return bounded_ratio(cardinality, rows_scanned)
 
 
 def compute_fanout_avg(row_count: int, null_count: int, cardinality: int) -> float:
@@ -77,44 +68,33 @@ CandidateKeyException = Literal["measured_duplicates", "estimated"]
 
 def compute_candidate_key_exception(
     cardinality: int,
-    cardinality_ratio: float,
     cardinality_method: str,
     rows_scanned: int,
     null_count: int,
 ) -> CandidateKeyException | None:
-    """The SPEC 4.2 `candidate_key_exception` marker (only relevant once ratio clears 0.9999).
+    """The SPEC 4.2 `candidate_key_exception` marker, decided from the counts, never the ratio.
 
-    None at ratio 1.0 regardless of method. Below it: `measured_duplicates` when an exact count
-    is short of the non-null scanned set, `estimated` when an estimate's error may straddle it.
+    `estimated` for any count not obtained exactly; for an exact one `measured_duplicates` when it
+    is short of the non-null scanned set, else None.
     """
 
-    if cardinality_ratio >= 1.0:
-        return None
+    if cardinality_method != "exact":
+        return "estimated"
 
-    if cardinality_method == "exact":
-        return "measured_duplicates" if cardinality < rows_scanned - null_count else None
-
-    return "estimated"
+    return "measured_duplicates" if cardinality < rows_scanned - null_count else None
 
 
 def compute_null_rate(null_count: int, rows_scanned: int) -> float:
-    """The published `null_rate` (SPEC 2.2.6), rounded to six places.
+    """The published `null_rate` (SPEC 2.2.6): a share, floored and ceilinged.
 
-    Single definition shared by all three adapters. Neither bound is reachable by rounding: a
-    nonzero `null_count` never rounds down to 0.0, and a nonzero non-null count never rounds
-    up to 1.0, since `null_rate: 1.0` is a defined sentinel (SPEC 2.2.7, 3.3).
+    Single definition shared by all adapters; `null_rate: 1.0` is a defined sentinel
+    (SPEC 2.2.7, 3.3) that rounding never produces.
     """
 
     if not rows_scanned:
         return 0.0
 
-    rounded = round(null_count / rows_scanned, 6)
-    non_null = rows_scanned - null_count
-
-    if non_null > 0 and rounded == 1.0:  # noqa: RUF069 - rounding to exactly 1.0 is what the ceiling replaces
-        return _RATIO_CEILING
-
-    return _floored(rounded, null_count)
+    return bounded_ratio(null_count, rows_scanned)
 
 
 # MySQL has no native BOOLEAN - `BOOLEAN`/`BOOL` is an alias for `TINYINT(1)`, and `base_type()`
@@ -433,6 +413,21 @@ def has_day_resolution(sql_type: str) -> bool:
     base = base_type(sql_type)
 
     return _matches(base, _TEMPORAL_TYPES) and not _matches(base, _NO_DAY_TEMPORAL_TYPES)
+
+
+_TIME_OF_DAY_TYPES = (
+    "time",
+    "time with time zone",
+    "time without time zone",
+    "time_ns",
+    "time64",
+)
+
+
+def is_time_of_day_type(sql_type: str) -> bool:
+    """Whether `sql_type` is a time of day carrying no date (SPEC 2.2.4's date-less types)."""
+
+    return _matches(base_type(sql_type), _TIME_OF_DAY_TYPES)
 
 
 # TIME (with/without time zone) carries no date at all; YEAR carries only a year number.

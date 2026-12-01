@@ -21,7 +21,7 @@ from dbprint.spec.predicate import evaluate as eval_predicate
 from dbprint.spec.predicate import parse as parse_predicate
 from dbprint.spec.predicate import resolve as resolve_stat
 from dbprint.spec.redaction import is_redacted
-from dbprint.spec.scope import ScanScope, list_is_table_domain, scope_of
+from dbprint.spec.scope import ScanScope, list_is_table_domain, scanned_nothing, scope_of
 from .issue import Issue
 from .layout import annotated_tables
 from .progress import TableSink
@@ -29,6 +29,13 @@ from .yaml_utils import load_yaml
 
 
 _ACCOUNTED_FOR = frozenset({Absence.PRESENT, Absence.UNMEASURED, Absence.DISABLED})
+
+
+class _Unlisted:
+    pass
+
+
+_UNLISTED = _Unlisted()
 
 
 def check_entry(data: Any, path: str, tbl_fqn: str) -> list[Issue]:
@@ -66,7 +73,7 @@ def check_stale_keys(
     for ann_path, ann_data, stats_data in tables:
         columns = ann_data.get("columns")
 
-        if not isinstance(columns, dict):
+        if not isinstance(columns, dict) or scanned_nothing(stats_data):
             continue
 
         known = set(stats_data.get("columns") or {})
@@ -93,7 +100,7 @@ def check_derived_from(print_root: Path, manifest_data: dict) -> list[Issue]:
 
     issues: list[Issue] = []
     tables = walkable_tables(manifest_data)
-    known: dict[str, set[str] | None] = {}
+    known: dict[str, set[str] | _Unlisted | None] = {}
 
     for ann_path, ann_data, _ in annotated_tables(
         print_root,
@@ -119,6 +126,9 @@ def check_derived_from(print_root: Path, manifest_data: dict) -> list[Issue]:
                     known[table] = _source_columns(print_root, tables.get(table))
 
                 columns = known[table]
+
+                if isinstance(columns, _Unlisted):
+                    continue
 
                 if columns is None or column not in columns:
                     issues.append(
@@ -158,7 +168,7 @@ def check_grain_annotations(
     for ann_path, ann_data, stats_data in tables:
         grain = ann_data.get("grain")
 
-        if not isinstance(grain, dict):
+        if not isinstance(grain, dict) or scanned_nothing(stats_data):
             continue
 
         keys = grain.get("keys")
@@ -392,7 +402,7 @@ def check_rejections(
     return issues
 
 
-def _source_columns(print_root: Path, entry: Any) -> set[str] | None:
+def _source_columns(print_root: Path, entry: Any) -> set[str] | _Unlisted | None:
     if not isinstance(entry, dict) or "statistics" not in declared_artifacts(entry):
         return None
 
@@ -402,6 +412,9 @@ def _source_columns(print_root: Path, entry: Any) -> set[str] | None:
         data = load_yaml(path) if path.is_file() else None
     except yaml.YAMLError:
         return None
+
+    if scanned_nothing(data):
+        return _UNLISTED
 
     columns = data.get("columns") if isinstance(data, dict) else None
 

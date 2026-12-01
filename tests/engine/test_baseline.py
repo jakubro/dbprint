@@ -439,26 +439,6 @@ class TestAnEntryTheReaderCannotFollow:
         assert states["public.curator"].columns is not None
 
 
-def _print_without_statistics(tmp_path: Path) -> Path:
-    prints = tmp_path / "primary"
-    (prints / "public" / "curator").mkdir(parents=True)
-    manifest = {
-        "format_version": 1,
-        "tables": {
-            "public.curator": {
-                "type": "table",
-                "path": "public/curator",
-                "artifacts": {"statistics": "statistics.yaml"},
-                "columns": 0,
-                "profiled_at": "2026-06-08T00:00:00Z",
-            },
-        },
-    }
-    (prints / "manifest.yaml").write_text(yaml.safe_dump(manifest))
-
-    return prints
-
-
 class TestLinksOutOfThePrint:
     """One walk finds every link below the print root that resolves outside it."""
 

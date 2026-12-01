@@ -18,7 +18,6 @@ from dbprint.spec.sketch import (
 from dbprint.spec.sketch import (
     SketchKind,
     retained_threshold,
-    scaled_intersection,
     sketch_kind,
 )
 
@@ -27,7 +26,7 @@ from dbprint.spec.sketch import (
 _FK_SUFFIX = "_id"
 
 # SPEC 2.2.14's own margin, `1/sqrt(answerable_count)`, falls to 0.05 at 400 - the slack a
-# 0.95 containment floor leaves once both sketches are truncated.
+# 0.95 containment floor leaves once either sketch is truncated.
 _VALUE_DERIVED_MIN_ANSWERABLE = 400
 _VALUE_DERIVED_MIN_CONTAINMENT = 0.95
 
@@ -234,21 +233,15 @@ def _contained(child: _Sketched, parent: _Sketched) -> bool:
         # Both exhaustive: containment is exact, and only 1.0 - every child hash - qualifies.
         return bool(child.ordered) and child.hashes <= parent.hashes
 
-    if not child.candidate.cardinality:
-        return False
-
     theta = min(child.threshold, parent.threshold)
+    compared = bisect_left(child.ordered, theta)
 
-    if bisect_left(child.ordered, theta) < _VALUE_DERIVED_MIN_ANSWERABLE:
+    if compared < _VALUE_DERIVED_MIN_ANSWERABLE:
         return False
 
-    common = len(parent.hashes.intersection(child.distinct[: bisect_left(child.distinct, theta)]))
-    intersection = scaled_intersection(common, theta)
+    matched = len(parent.hashes.intersection(child.distinct[: bisect_left(child.distinct, theta)]))
 
-    return (
-        min(1.0, round(intersection / child.candidate.cardinality, 6))
-        >= _VALUE_DERIVED_MIN_CONTAINMENT
-    )
+    return min(1.0, round(matched / compared, 6)) >= _VALUE_DERIVED_MIN_CONTAINMENT
 
 
 def infer_foreign_keys(

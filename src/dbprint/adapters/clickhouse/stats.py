@@ -341,7 +341,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"toString(JSONType({_json_text(operand)}))",
     null_name="Null",
     general="JSON",
-    object_name="Object",
     array_name="Array",
     key_sql_type="String",
     names=frozenset({"json", "object", "array"}),
@@ -923,7 +922,7 @@ def _fetch_temporal_block(
 
         return empty_range, {}, "uniform", (), summarize_frequencies([]), (), None
 
-    span_days = int(row[2]) if row[2] is not None else 0
+    span_days = int(row[2]) if row[2] is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),

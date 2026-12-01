@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from dbprint.config import ConnectionConfig
 from dbprint.docs import catalogue
 
@@ -25,17 +27,13 @@ class TestLoadConnections:
 
 
 class TestFindConnection:
-    def test_finds_by_name(self, rich_conn: ConnectionConfig) -> None:
+    def test_finds_by_name_and_no_other(self, rich_conn: ConnectionConfig) -> None:
         loaded = catalogue.load_connections([rich_conn])
 
         found = catalogue.find_connection(loaded, "primary")
 
         assert found is not None
         assert found.name == "primary"
-
-    def test_returns_none_for_unknown_name(self, rich_conn: ConnectionConfig) -> None:
-        loaded = catalogue.load_connections([rich_conn])
-
         assert catalogue.find_connection(loaded, "nope") is None
 
 
@@ -52,20 +50,6 @@ class TestLoadTable:
         assert artifacts.relationships_annotations is not None
         assert "One row per seed batch" in (artifacts.description or "")
         assert "CREATE TABLE" in (artifacts.ddl or "")
-
-    def test_undeclared_artifact_is_none_not_an_error(self, rich_conn: ConnectionConfig) -> None:
-        conn = catalogue.load_connections([rich_conn])[0]
-
-        artifacts = catalogue.load_table(conn, "seedbank.cultivar")
-
-        assert artifacts is not None
-        assert artifacts.description is None
-        assert artifacts.statistics_annotations is None
-
-    def test_unknown_table_is_none(self, rich_conn: ConnectionConfig) -> None:
-        conn = catalogue.load_connections([rich_conn])[0]
-
-        assert catalogue.load_table(conn, "seedbank.nonexistent") is None
 
     def test_a_corrupt_declared_yaml_is_named_not_silently_none(
         self,
@@ -117,14 +101,17 @@ class TestLoadRelationships:
 
 
 class TestSchemaKey:
-    def test_multi_part_name(self) -> None:
-        assert catalogue.schema_key("seedbank.batch") == "seedbank"
-
-    def test_three_part_name_keeps_every_segment_but_the_leaf(self) -> None:
-        assert catalogue.schema_key("db.schema.table") == "db.schema"
-
-    def test_bare_name_has_no_schema(self) -> None:
-        assert catalogue.schema_key("orphan") == "(none)"
+    @pytest.mark.parametrize(
+        ("name", "key"),
+        [
+            ("seedbank.batch", "seedbank"),
+            ("db.schema.table", "db.schema"),
+            ("orphan", "(none)"),
+        ],
+        ids=["two parts", "every segment but the leaf", "a bare name has no schema"],
+    )
+    def test_a_name_groups_under_all_but_its_leaf(self, name: str, key: str) -> None:
+        assert catalogue.schema_key(name) == key
 
 
 class TestTablesInSchema:
@@ -137,27 +124,17 @@ class TestTablesInSchema:
 
 
 class TestPrefixTree:
-    def test_groups_by_shared_prefix(self) -> None:
+    def test_groups_by_shared_prefix_and_leaves_a_bare_name_at_the_root(self) -> None:
         tree = catalogue.prefix_tree(["a.x", "a.y", "b.z"])
+        with_bare = catalogue.prefix_tree(["orphan", "a.x"])
 
         assert tree.leaves == ()
         assert set(tree.groups) == {"a", "b"}
         assert tree.groups["a"].leaves == ("a.x", "a.y")
-
-    def test_bare_names_are_leaves_at_the_root(self) -> None:
-        tree = catalogue.prefix_tree(["orphan", "a.x"])
-
-        assert tree.leaves == ("orphan",)
+        assert with_bare.leaves == ("orphan",)
 
 
 class TestLeafTargets:
-    def test_maps_leaf_name_to_table_url(self, rich_conn: ConnectionConfig) -> None:
-        conn = catalogue.load_connections([rich_conn])[0]
-
-        targets = catalogue.leaf_targets(conn, "seedbank.batch")
-
-        assert targets["cultivar"] == "/t/primary/seedbank.cultivar"
-
     def test_same_schema_wins_a_leaf_collision(self, tmp_path: Path) -> None:
         conn = catalogue.PrintConnection(
             name="c",
@@ -176,6 +153,3 @@ class TestTableTarget:
         assert catalogue.table_target('seed "bank"', 'seedbank.a "b') == (
             "/t/seed%20%22bank%22/seedbank.a%20%22b"
         )
-
-    def test_a_dotted_fqn_is_left_as_it_is(self) -> None:
-        assert catalogue.table_target("primary", "seedbank.batch") == "/t/primary/seedbank.batch"

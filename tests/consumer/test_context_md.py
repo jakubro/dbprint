@@ -27,6 +27,7 @@ from tests.fixtures.adversarial import (
     DELIMITER_VALUE,
     DOCUMENTED_COLUMN,
     DOCUMENTED_TABLE,
+    EMPTY_COLUMNS_NOTE,
     EMPTY_COLUMNS_TABLE,
     EMPTY_JOIN_COLUMN,
     EMPTY_JOIN_TABLE,
@@ -62,6 +63,8 @@ from tests.fixtures.adversarial import (
     ROWLESS_NOTE_COLUMN,
     ROWLESS_NOTE_TABLE,
     ROWLESS_NOTE_VALUE,
+    SCOPED_ALL_NULL_COLUMN,
+    SCOPED_BOOLEAN_COLUMN,
     SCOPED_COMPLETE_LIST_COLUMN,
     SCOPED_KEY_COLUMN,
     SCOPED_LATEST_COLUMN,
@@ -175,6 +178,8 @@ def test_empty_columns_map_states_nothing_was_read(adversarial_print: Adversaria
 
     assert "Scanned: 0 of 500 rows (0%)" in text
     assert "no columns" not in text.lower()
+    assert EMPTY_COLUMNS_NOTE in text
+    assert "Meanings: not documented here" not in text
 
 
 def test_incomplete_grain_search_reads_as_bounded_not_resolved(
@@ -247,7 +252,11 @@ def test_a_delimiter_in_a_value_does_not_split_a_row(adversarial_print: Adversar
     """A pipe in a value would open a cell the header never declared."""
 
     fragment = _render(adversarial_print, DELIMITER_TABLE)
-    rows = [l for l in fragment.splitlines() if l.startswith("|") and not set(l) <= set("|- ")]
+    rows = [
+        line
+        for line in fragment.splitlines()
+        if line.startswith("|") and not set(line) <= set("|- ")
+    ]
 
     assert rows, "the fragment drew no table at all"
     assert all(len(_cells(row)) == 3 for row in rows), rows
@@ -286,6 +295,24 @@ def test_scoped_complete_list_carries_the_clause(adversarial_print: AdversarialP
     row = _cardinality_row(_render(adversarial_print, SCOPED_TABLE), SCOPED_COMPLETE_LIST_COLUMN)
 
     assert "values (complete over the rows scanned): " in row
+
+
+def test_a_scoped_boolean_read_on_one_side_qualifies_the_side_it_lacks(
+    adversarial_print: AdversarialPrint,
+) -> None:
+    row = _cardinality_row(_render(adversarial_print, SCOPED_TABLE), SCOPED_BOOLEAN_COLUMN)
+
+    assert "true: 0 over the rows scanned; false: 250" in row
+
+
+def test_a_scoped_all_null_column_qualifies_its_null_share(
+    adversarial_print: AdversarialPrint,
+) -> None:
+    row = _cardinality_row(_render(adversarial_print, SCOPED_TABLE), SCOPED_ALL_NULL_COLUMN)
+    query = _render_query(adversarial_print, SCOPED_TABLE)
+
+    assert "nulls: 100% over the rows scanned" in row
+    assert f"Nulls: {SCOPED_ALL_NULL_COLUMN} (100% over the rows scanned)" in query
 
 
 def test_scoped_candidate_key_carries_the_clause(adversarial_print: AdversarialPrint) -> None:

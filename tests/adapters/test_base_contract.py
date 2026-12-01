@@ -73,10 +73,6 @@ class TestListTables:
     def test_include_filter_applied(self, adapter_factory: Callable[[], Adapter]) -> None:
         adapter = adapter_factory()
         all_tables = adapter.list_tables(include=["*"], exclude=[])
-
-        if len(all_tables) < 2:
-            pytest.skip("Fixture has fewer than 2 tables; nothing to narrow.")
-
         target = all_tables[0]
         filtered = adapter.list_tables(include=[target.fqn], exclude=[])
         assert {t.fqn for t in filtered} == {target.fqn}
@@ -84,10 +80,6 @@ class TestListTables:
     def test_exclude_filter_applied(self, adapter_factory: Callable[[], Adapter]) -> None:
         adapter = adapter_factory()
         all_tables = adapter.list_tables(include=["*"], exclude=[])
-
-        if len(all_tables) < 2:
-            pytest.skip("Fixture has fewer than 2 tables; nothing to exclude.")
-
         target = all_tables[0]
         filtered = adapter.list_tables(include=["*"], exclude=[target.fqn])
         assert target.fqn not in {t.fqn for t in filtered}

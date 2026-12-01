@@ -124,6 +124,32 @@ class TestDuckdb:
     def test_a_zero_row_table_publishes_no_type_mix(self, tmp_path: Path) -> None:
         assert "types" not in _duckdb_documents(tmp_path, [])
 
+    def test_a_key_ranked_past_the_value_list_withholds_the_key_set_under_a_credential_rule(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        key = "sk" + "_test_" + "Qm4Zr8LpT2vXc7NbH5sDw9Ky"
+        rows: list[str | None] = [
+            json.dumps(
+                {
+                    **{f"k{j}": j for j in range(25)},
+                    (key if i % 3 == 0 else f"e{i}"): i,
+                },
+            )
+            for i in range(3000)
+        ]
+        payload = _duckdb_documents(
+            tmp_path,
+            rows,
+            parts=PartsProfile(max=40),
+            redact=(RedactRule(sensitivity=("credential",), with_="drop"),),
+        )
+
+        assert list(payload["parts"]) == ["[keys]"]
+        assert payload["parts"]["[keys]"]["inferred"]["sensitivity"] == "credential"
+        assert payload["parts"]["[keys]"]["redacted"] == "drop"
+        assert key not in "".join(p.read_text() for p in tmp_path.rglob("*.yaml") if p.is_file())
+
     def test_a_prose_member_withholds_its_value_list(self, tmp_path: Path) -> None:
         sentences = (
             "The packet arrived damp and was dried for two days before sowing. ",

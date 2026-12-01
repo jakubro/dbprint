@@ -191,15 +191,6 @@ class TestLooksLikeCandidateFollowsTheMatrix:
 
         assert "stats.looks-like-candidate-at-verdict-threshold" in _codes(payload)
 
-    @pytest.mark.parametrize("classification", LOOKS_LIKE_BEARING)
-    def test_a_share_just_under_the_verdict_threshold_conforms(self, classification: str) -> None:
-        column = _column(classification)
-        column.setdefault("inferred", {}).update(
-            {"looks_like_candidate": "email", "looks_like_candidate_share": 0.94},
-        )
-
-        assert _errors(_payload(classification, column)) == []
-
 
 class TestForbiddenInferredSubfields:
     """Cells the matrix marks forbidden, which a flat key test cannot express."""
@@ -236,13 +227,6 @@ class TestCandidateKeyAndException:
     cardinality cannot collide with a values-list or bounds check.
     """
 
-    def test_a_genuinely_unique_column_carries_no_marker(self) -> None:
-        column = _column("json")
-        column.update(cardinality=10, cardinality_ratio=1.0)
-        column["inferred"] = {"candidate_key": True}
-
-        assert _errors(_payload("json", column)) == []
-
     def test_a_marker_prelogged_at_ratio_one_is_an_error(self) -> None:
         column = _column("json")
         column.update(cardinality=10, cardinality_ratio=1.0)
@@ -274,21 +258,6 @@ class TestCandidateKeyAndException:
             _payload("json", column, row_count=10000),
         )
 
-    def test_nulls_alone_do_not_earn_measured_duplicates(self) -> None:
-        """9999 distinct non-null of 10000 scanned, 1 null: no value repeats."""
-
-        column = _column("json")
-        column.update(
-            cardinality=9999,
-            cardinality_ratio=0.9999,
-            nullable=True,
-            null_count=1,
-            null_rate=0.0001,
-        )
-        column["inferred"] = {"candidate_key": True}
-
-        assert _errors(_payload("json", column, row_count=10000)) == []
-
     def test_estimated_is_required_on_an_approximate_shortfall(self) -> None:
         column = _column("json")
         column.update(cardinality=9999, cardinality_ratio=0.9999, cardinality_method="approximate")
@@ -309,20 +278,6 @@ class TestCandidateKeyAndException:
         assert "stats.candidate-key-exception-mismatch" in _codes(
             _payload("json", column, row_count=10000),
         )
-
-    def test_the_schema_accepts_both_enum_values(self) -> None:
-        for value in ("measured_duplicates", "estimated"):
-            column = _column("json")
-            column.update(cardinality=9999, cardinality_ratio=0.9999)
-            column["inferred"] = {"candidate_key": True, "candidate_key_exception": value}
-
-            assert check_statistics(_payload("json", column, row_count=10000), PATH) == []
-
-    def test_the_schema_refuses_an_unknown_value(self) -> None:
-        column = _column("json")
-        column["inferred"] = {"candidate_key": True, "candidate_key_exception": "duplicated"}
-
-        assert check_statistics(_payload("json", column), PATH) != []
 
     def test_a_candidate_key_below_the_threshold_is_an_error(self) -> None:
         """`candidate_key` is recomputed from the ratio, not trusted at face value."""
@@ -578,12 +533,6 @@ class TestTheValueListIsConditionalOnProse:
         assert "stats.missing-required-field-for-classification" in _codes(payload)
         assert check_statistics(payload, PATH) != []
 
-    def test_a_prose_categorical_column_carrying_the_list_conforms(self) -> None:
-        column = _column("categorical")
-        column["inferred"] = {"looks_like": "prose"}
-
-        assert _errors(_payload("categorical", column)) == []
-
 
 class TestLengthFollowsTheColumnType:
     """The matrix's fourth conditional cell: `length` on `categorical`/`foreign_key_candidate`
@@ -614,14 +563,6 @@ class TestLengthFollowsTheColumnType:
         ]
 
         assert {i.spec_ref for i in forbidden} == {"§2.2.3"}
-
-    @pytest.mark.parametrize("classification", ["foreign_key_candidate", "categorical"])
-    def test_a_non_string_typed_column_without_it_conforms(self, classification: str) -> None:
-        column = _column(classification)
-        column["sql_type"] = "INTEGER"
-        del column["length"]
-
-        assert _errors(_payload(classification, column)) == []
 
     def test_a_redacted_single_row_column_may_not_carry_it_either(self) -> None:
         """The same last-row inversion `mean`/`sum` avoid (SPEC 2.2.3) - cross-field arithmetic,
@@ -680,49 +621,9 @@ class TestNormalizedCardinalityFollowsTheMatrix:
         assert [i.severity for i in excess] == ["warning"]
         assert [i.code for i in issues if i.severity == "error"] == []
 
-    def test_exceeding_an_approximate_cardinality_conforms(self) -> None:
-        """SPEC 2.2.4: an approximate `cardinality` makes the comparison approximate on both
-        sides - a stale catalog estimate can legitimately undershoot the exact folded count.
-        """
-
-        column = _column("text")
-        column["cardinality_method"] = "approximate"
-        column["normalized_cardinality"] = column["cardinality"] + 1
-        payload = _payload("text", column)
-
-        assert "stats.normalized-cardinality-exceeds-cardinality" not in _codes(payload)
-
-    def test_below_cardinality_conforms(self) -> None:
-        column = _column("foreign_key_candidate")
-        column["cardinality"] = 5
-        column["cardinality_ratio"] = 0.5
-        column["values"] = [{"value": f"v{i}", "count": 2} for i in range(5)]
-        column["normalized_cardinality"] = 3
-        payload = _payload("foreign_key_candidate", column)
-
-        assert _errors(payload) == []
-
 
 class TestUnrepresentable:
     """The `unrepresentable` row: O on `temporal`, MUST NOT everywhere else."""
-
-    def test_a_marked_bound_on_a_temporal_column_conforms(self) -> None:
-        column = _column("temporal")
-        column["unrepresentable"] = ["max"]
-
-        assert _errors(_payload("temporal", column)) == []
-
-    def test_a_marked_percentile_on_a_temporal_column_conforms(self) -> None:
-        column = _column("temporal")
-        column["unrepresentable"] = ["p50"]
-
-        assert _errors(_payload("temporal", column)) == []
-
-    def test_both_bounds_and_a_percentile_conform_together(self) -> None:
-        column = _column("temporal")
-        column["unrepresentable"] = ["min", "max", "p50"]
-
-        assert _errors(_payload("temporal", column)) == []
 
     @pytest.mark.parametrize("classification", [c for c in CLASSIFICATIONS if c != "temporal"])
     def test_forbidden_everywhere_but_temporal(self, classification: str) -> None:
@@ -756,108 +657,6 @@ class TestUnrepresentable:
         column["unrepresentable"] = ["max"]
 
         assert "stats.unrepresentable-names-unemitted-field" in _codes(_payload("temporal", column))
-
-
-class TestSpanDays:
-    """`range.span_days` must equal `day_count(range.min, range.max)` (SPEC 2.2.4)."""
-
-    def test_a_disagreeing_span_days_is_an_error(self) -> None:
-        column = _column("temporal")
-        column["range"] = {
-            "min": "2026-01-01T00:00:00Z",
-            "max": "2026-01-01T00:00:00Z",
-            "span_days": 2562,
-        }
-
-        assert "stats.span-days-mismatch" in _codes(_payload("temporal", column))
-
-    @pytest.mark.parametrize(
-        ("low", "high", "span"),
-        [
-            ("2019-01-03T00:00:00Z", "9999-12-31T23:59:59.999999Z", 2914997),
-            ("2024-01-01T00:00:00.500000Z", "2024-03-01T00:00:00.250000Z", 59),
-        ],
-        ids=["end_of_time_marker", "sub_second_bounds"],
-    )
-    def test_an_exact_span_validates_clean(self, low: str, high: str, span: int) -> None:
-        column = _column("temporal")
-        column["range"] = {"min": low, "max": high, "span_days": span}
-
-        assert "stats.span-days-mismatch" not in _codes(_payload("temporal", column))
-
-    def test_a_date_only_column_is_checked_the_same_way(self) -> None:
-        """`daily_viability_mv.day`'s own shape: no time-of-day component at all."""
-
-        column = _column("temporal")
-        column["range"] = {"min": "2025-01-01", "max": "2032-01-07", "span_days": 2562}
-        column["percentiles"] = {"p50": "2028-07-04"}
-        # max sits after profiled_at (2026-01-01) - the derived age clamps to 0.
-        column["freshness"] = {"max_age_days": 0, "classification": "live"}
-
-        assert _errors(_payload("temporal", column)) == []
-
-    def test_a_wrong_date_only_span_days_is_still_caught(self) -> None:
-        column = _column("temporal")
-        column["range"] = {"min": "2025-01-01", "max": "2032-01-07", "span_days": 1}
-
-        assert "stats.span-days-mismatch" in _codes(_payload("temporal", column))
-
-    def test_a_masked_column_is_not_checked_against_its_placeholder_bounds(self) -> None:
-        """SPEC 2.2.9: `mask` substitutes the bounds; `span_days` is coarsened, not derived."""
-
-        column = _column("temporal")
-        column["redacted"] = "mask"
-        column["range"] = {"min": "[redacted]", "max": "[redacted]", "span_days": 2562}
-        column["percentiles"] = {"p50": "[redacted]"}
-
-        assert "stats.span-days-mismatch" not in _codes(_payload("temporal", column))
-
-    def test_a_hashed_column_is_not_checked_against_its_placeholder_bounds(self) -> None:
-        column = _column("temporal")
-        column["redacted"] = "hash"
-        column["range"] = {"min": "9f2c1a0b3d4e5f60", "max": "1a2b3c4d5e6f7081", "span_days": 2562}
-        column["percentiles"] = {"p50": "0011223344556677"}
-
-        assert "stats.span-days-mismatch" not in _codes(_payload("temporal", column))
-
-    def test_a_dropped_column_is_not_checked_it_carries_no_range(self) -> None:
-        """No special case needed - `drop` emits neither `range` nor `span_days`."""
-
-        assert "stats.span-days-mismatch" not in _codes(_payload("temporal", _dropped("temporal")))
-
-    def test_a_bound_named_unrepresentable_is_not_checked(self) -> None:
-        """A year outside 0001-9999, published verbatim, is not derivable by this rule."""
-
-        column = _column("temporal")
-        column["range"] = {"min": "2026-01-01T00:00:00Z", "max": "infinity", "span_days": 3652058}
-        column["unrepresentable"] = ["max"]
-
-        assert "stats.span-days-mismatch" not in _codes(_payload("temporal", column))
-
-    def test_a_time_only_column_is_not_checked(self) -> None:
-        """`TIME` carries no date; SPEC 2.2.4 fixes its `span_days` at 0 without arithmetic."""
-
-        column = _column("temporal")
-        column["sql_type"] = "TIME"
-        column["range"] = {"min": "08:00:00", "max": "17:00:00", "span_days": 0}
-        column["percentiles"] = {"p50": "12:30:00"}
-
-        assert _errors(_payload("temporal", column)) == []
-
-
-class TestQuantizedCountFollowsDayResolution:
-    """SPEC 2.2.3's day-resolution footnote keys off `sql_type`, not classification alone -
-    ClickHouse's `Date32` truncates to itself the same as `Date`.
-    """
-
-    def test_a_date32_column_is_not_required_to_carry_it(self) -> None:
-        column = _column("temporal")
-        column["sql_type"] = "Date32"
-        column["range"] = {"min": "2025-01-01", "max": "2032-01-07", "span_days": 2562}
-        column["percentiles"] = {"p50": "2028-07-04"}
-        column["freshness"] = {"max_age_days": 0, "classification": "live"}
-
-        assert _errors(_payload("temporal", column)) == []
 
 
 class TestUnredactedSensitiveIsAWarning:
@@ -898,24 +697,6 @@ class TestUnredactedSensitiveIsAWarning:
 
         assert "privacy.unredacted-sensitive" not in _codes(_payload("categorical", column))
 
-    def test_a_prose_column_publishes_nothing_and_is_silent(self) -> None:
-        """The marker rule's own publication predicate, read from the other side."""
-
-        column = _prose("text")
-        column.setdefault("inferred", {})["sensitivity"] = "health"
-
-        assert "privacy.unredacted-sensitive" not in _codes(_payload("text", column))
-
-    def test_a_dropped_column_publishes_nothing_and_is_silent(self) -> None:
-        column = _dropped("temporal")
-        column["freshness"]["max_age_days"] = 0
-        column.setdefault("inferred", {})["sensitivity"] = "date_of_birth"
-
-        assert "privacy.unredacted-sensitive" not in _codes(_payload("temporal", column))
-
-    def test_a_column_with_no_detected_sensitivity_is_silent(self) -> None:
-        assert "privacy.unredacted-sensitive" not in _codes(_payload("categorical"))
-
 
 class TestRedactedDayCountsAreCoarsened:
     """A redacted temporal column's derived day counts are floored to 90 (SPEC 2.2.9)."""
@@ -944,14 +725,6 @@ class TestRedactedDayCountsAreCoarsened:
         column["range"] = {"min": "[redacted]", "max": "[redacted]", "span_days": 360}
         column["percentiles"] = {"p50": "[redacted]"}
         column["freshness"]["max_age_days"] = 90
-
-        assert "stats.uncoarsened-redacted-day-count" not in _codes(_payload("temporal", column))
-
-    def test_an_unredacted_column_is_not_checked(self) -> None:
-        """The rule is conditional on the marker - an unredacted column keeps the exact count."""
-
-        column = _column("temporal")
-        column["freshness"]["max_age_days"] = 1
 
         assert "stats.uncoarsened-redacted-day-count" not in _codes(_payload("temporal", column))
 

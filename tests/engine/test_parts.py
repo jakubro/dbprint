@@ -22,14 +22,18 @@ from dbprint.engine.carried import CommittedPrint, redaction_mismatches
 from dbprint.engine.context_assembler import AssemblyOptions, assemble
 from dbprint.mcp.server import ServedConnections
 from dbprint.mcp.tools import _tool_resolve_value, _tool_search_columns
+from tests._engine_run import conformance_errors
+from tests._secrets import FORMATS
 from tests.engine._parts import (
     attrs_parts,
+    attrs_publishing_a_key,
     attrs_with_contact,
     attrs_with_mostly_contact,
     attrs_with_vault_address,
     fieldwork,
     items_with_home_address,
     labels_keyed_by_email,
+    labels_spelling_a_key,
     many_parts,
 )
 
@@ -81,6 +85,38 @@ def test_a_withheld_key_set_drops_its_members_before_they_are_read(tmp_path: Pat
     assert list(labels["parts"]) == ["[keys]"]
     assert labels["parts"]["[keys]"]["redacted"] == "hash"
     assert labels["parts_found"] == 3
+
+
+def test_a_part_publishing_a_key_is_a_credential_whatever_its_sample_drew(tmp_path: Path) -> None:
+    key = FORMATS["sk_live"]()
+    columns = _columns(
+        tmp_path,
+        fieldwork(attrs=attrs_publishing_a_key(key)),
+        redact=(RedactRule(sensitivity=("credential",), with_="drop"),),
+    )
+    part = columns["attrs"]["parts"][".ref"]
+
+    assert part["inferred"]["sensitivity"] == "credential"
+    assert part["redacted"] == "drop"
+    assert key not in next((tmp_path / "primary").rglob("statistics.yaml")).read_text()
+    assert conformance_errors(tmp_path / "primary") == []
+
+
+def test_a_key_set_beside_a_member_spelling_a_key_is_a_credential_and_drops_its_members(
+    tmp_path: Path,
+) -> None:
+    key = FORMATS["ghp"]()
+    labels = _columns(
+        tmp_path,
+        fieldwork(labels=labels_spelling_a_key(key)),
+        redact=(RedactRule(sensitivity=("credential",), with_="drop"),),
+    )["labels"]
+
+    assert list(labels["parts"]) == ["[keys]"]
+    assert labels["parts"]["[keys]"]["inferred"]["sensitivity"] == "credential"
+    assert labels["parts"]["[keys]"]["redacted"] == "drop"
+    assert key not in next((tmp_path / "primary").rglob("statistics.yaml")).read_text()
+    assert conformance_errors(tmp_path / "primary") == []
 
 
 def test_the_cap_keeps_the_most_frequent_parts_and_counts_every_one(tmp_path: Path) -> None:

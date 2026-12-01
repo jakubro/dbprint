@@ -126,8 +126,7 @@ def _recompute_freshness(print_root: Path, profiled_at: str) -> None:
     already coarsened by the run.
     """
 
-    from dbprint.spec.temporal_age import freshness_classification
-    from dbprint.spec.temporal_age import max_age_days as compute_max_age_days
+    from dbprint.spec.temporal_age import age_days, freshness_classification
 
     for path in sorted(print_root.rglob("statistics.yaml")):
         text = path.read_text()
@@ -146,7 +145,11 @@ def _recompute_freshness(print_root: Path, profiled_at: str) -> None:
 
             range_block = column.get("range")
             range_max = range_block.get("max") if isinstance(range_block, dict) else None
-            age = compute_max_age_days(range_max, profiled_at)
+            age = age_days(range_max, profiled_at, column["sql_type"])
+
+            if age is None:
+                raise ValueError(f"{path}: range.max {range_max!r} has no age")
+
             corrections.append((age, freshness_classification(age)))
 
         if not corrections:

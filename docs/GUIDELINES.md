@@ -12,7 +12,7 @@ Conventions here reflect patterns **actually in the codebase**. Focus is on what
 
 **No ephemeral coordination identifiers in source.** Issue numbers, dates, and tracker tags do not belong in code, comments, docstrings, or test names — a reader of this repository cannot resolve them. Code describes what is true now.
 
-**Python prose is ASCII; string literals are not policed.** Docstrings and comments stay inside `\x00-\x7F` — `just lint` fails otherwise, naming the file, line and code point. Spec citations are written `SPEC 2.2.3` / `MCP.md 3.1`, never with a section sign. Prose dashes are the ASCII hyphen.
+**Python prose is ASCII; string literals are not policed.** Docstrings and comments stay inside `\x00-\x7F` — `just lint` fails otherwise, naming the file and line. Spec citations are written `SPEC 2.2.3` / `MCP.md 3.1`, never with a section sign. Prose dashes are the ASCII hyphen.
 
 String literals are exempt as a **category**, not per line, and the boundary is drawn from the AST rather than from `noqa` markers: a string that is the first statement of a module, class or function is a docstring and is policed; every other string constant is data and is not. The exemption is deliberate — `spec_ref` values are written to the terminal by `check` and the format specification illustrates that field with a section sign, so rewriting them would both change what users see and diverge from the normative document. Error-message literals reach stderr for the same reason. This file and the rest of `docs/` are Markdown and out of scope.
 
@@ -27,22 +27,28 @@ Ruff's `RUF001`-`RUF003` are enabled but are **not** this gate: they flag only c
 All commands run from the repository root via [just](https://github.com/casey/just). `just` (no args) lists them.
 
 ```bash
-just check       # full pre-commit gate: lint + coverage-gated test. Run before every commit.
-just fix         # auto-fix: ruff check --fix + ruff format + ty check --fix
-just lint        # ruff check + ruff format --check + ty check + deptry + lint-imports
+just check       # full pre-commit gate: lint, the coverage-gated suite, then just e2e. Run before every commit.
+just fix         # auto-fix: ruff check --fix + ruff format + ty check --fix, then Biome's fixes over site/ and e2e/
+just lint        # ruff check + ruff format --check + ty check + deptry + lint-imports + vulture
+                 # + Biome, tsc and knip over site/ and e2e/
+                 # + the ASCII prose check over every Python and JavaScript file
                  # + the number-spelling, identifier, rendering-rule, exact-numerics and SQL-style checks
+                 # + the doc-shape, FQN and artifact-name checks
+                 # + ruff's ban on a PyYAML loader outside spec/artifact_yaml.py and config/
                  # + jscpd
                  # jscpd fails on a clone missing from .jscpd-baseline.json, naming both sides,
-                 # and on an accepted clone with no reason in .jscpd-reasons.json, or a stale reason
-just dupes       # refresh .jscpd-baseline.json, print every clone, list accepted ones lacking a reason;
+                 # on an accepted clone with no reason in .jscpd-reasons.json, on a reason with no clone,
+                 # and on an accepted clone the scan finds less often than accepted
+just dupes       # refresh .jscpd-baseline.json, then print each accepted clone with its reason and both sides;
                  # write each reason under its fingerprint and commit both files together
-just mutate PKG  # mutation-test spec, assertions or conformance against its own tests, in a /tmp copy
+just mutate-python PKG # mutation-test spec, assertions or conformance against its own tests, in a /tmp copy
                  # by hand, never in check; prints each surviving mutant as a diff
-just test [ARGS] # pytest, no coverage; ARGS narrows (just test tests/engine -k diff)
+just test-python [ARGS] # pytest, no coverage; ARGS narrows (just test-python tests/engine -k diff)
+                 # just test and just test-cov take no arguments: the repository runs Python and node
                  # prints one SKIPPED line per distinct skip reason, with its count
                  # stops at a 45-minute wall clock or 80 GiB total memory in use (PSS), naming the cap
 just test-cov    # pytest with coverage (term-missing); what `check` runs
-just test-fast   # every test needing no database server, container or JVM; parallel, no coverage
+just test-fast   # every test needing no database server or JVM; parallel, no coverage
                  # the inner loop while editing - never the commit gate, which is `check`
 just docs        # regenerate every generated document: CLI.md, MCP.md's tool schemas,
                  # reference/conformance.md, reference/statistics-matrix.md, the reading guide,
@@ -52,14 +58,18 @@ just example-vocabulary  # regenerate the vocabulary example the same way
 just demo        # regenerate the landing page's terminal recording; golden-tested
 just site        # build the documentation site: npm ci, astro build, then a dead-link check
 just preview     # serve docs/ with live reload
-just install     # uv sync --extra dev --extra mcp --extra docs, then resolve Delta's jars for the Spark suite
+just e2e         # browser journeys over the site `dbprint docs build` writes for the reference example, with image
+                 # goldens drawn inside Playwright's image; `just e2e --update-snapshots` re-records them
+                 # check runs it last
+just install     # uv sync --locked --extra dev --extra mcp --extra docs; npm ci in site/ and e2e/, Playwright's
+                 # Chromium and the site's Astro types; then resolve Delta's jars for the Spark suite
 ```
 
-- **No gate prints a warning, and a warning fails the step that prints it.** pytest runs with `filterwarnings = ["error", ...]`, so a warning fails the test that raises it; `install`, `lint` and `site` pass their output through `scripts/warning_lines.py`, which fails on a warning line, as the release workflow's `uv build` does; `npm run build` runs the site's own `scripts/build.mjs`, which does the same for `astro build`, the Pages workflow included. A warning dbprint cannot remove at its cause is dropped by name with the reason it cannot — an `ignore` in `filterwarnings` or in one test's `filterwarnings` mark, an entry in either script's `KNOWN`, Vite's chunk-size limit sized to Mermaid's own chunks — so any other warning from the same tool still fails.
+- **No gate prints a warning, and a warning fails the step that prints it.** pytest runs with `filterwarnings = ["error"]`, so a warning fails the test that raises it; `install`, `lint` and `site` pass their output through `harness/warnings.py`, which fails on a warning line, as the release workflow's `uv build` does; `site` pipes `npm run build` through it too, and the site's logger fails the build on a warning Astro reports itself, the Pages workflow included. A warning dbprint cannot remove at its cause is dropped by name with the reason it cannot — an `ignore` in one test's `filterwarnings` mark, the Spark launcher lines `install` drops by name, Vite's chunk-size limit sized to Mermaid's own chunks — so any other warning from the same tool still fails.
 
 - **Python 3.13+.** Linting and formatting: `ruff` (line length 100, isort enabled). Type checking: `ty`. Tests: `pytest`.
 - **No upper bound on the lint/type-check toolchain.** `ruff` and `ty` track their latest release deliberately — `ruff.toml` enables `default + extend-select`, never an enumerated rule list, so a version bump adopts whatever the new default is rather than freezing the set this project started with. A rule that turns out not to fit gets a stated per-site suppression (see §1 Error handling), never a config-level opt-out that silently re-narrows the set.
-- **Coverage is gated at `check`, not at `test`.** `check` runs `test-cov`, which enforces `fail_under` in `pyproject.toml`, the one place the number lives. The floor sits 10 points under the last full-suite measurement of `src/`, rounded down to a multiple of 5, and moves only when the suite is re-measured; no test is written to hold it, and a line reached only through a private helper's test is not covered. `just test` deliberately skips coverage so a scoped run (`just test tests/cli`) measures nothing and fails nothing — coverage of the whole package is only meaningful for the whole suite.
+- **Coverage is gated at `check`, not at `test-python`.** `check` runs `test-cov`, which enforces `fail_under` in `pyproject.toml`, the one place the number lives. The floor is 65; no test is written to hold it, and a line reached only through a private helper's test is not covered. `just test-python` deliberately skips coverage so a scoped run (`just test-python tests/cli`) measures nothing and fails nothing — coverage of the whole package is only meaningful for the whole suite.
 - **A per-file coverage percentage disagreeing between two runs of an unchanged tree is worth a second run before it is trusted as a regression.** Re-run `test-cov` once more on the same tree; only a repeat disagreement is real. A single run's number is not self-certifying — coverage.py's own run-to-run stability on this suite has not been proven.
 - **`-n auto` is sized by memory, not by cores.** `tests/conftest.py` divides the smallest of a 32 GiB ceiling, the cgroup limit and `MemAvailable` by a per-worker allowance; `DBPRINT_TEST_MEMORY_MB` overrides the ceiling.
 - **Postgres and MariaDB are one server per run, shared by every worker.** The first worker to need one starts it; each test takes its own database, and the run's controller stops the server at session end. A Spark session and the BigQuery emulator cannot be shared that way, so `--dist loadgroup` spreads their tests over a few xdist groups, one instance each (`_GROUPED_SUBSTRATES` in `tests/conftest.py`).
@@ -252,7 +262,7 @@ Each package's runtime role is documented in [ARCHITECTURE.md](ARCHITECTURE.md);
 
 ## 3. Testing
 
-The pytest tree under `tests/` mirrors the source layout. `just check` enforces the coverage floor (§0) over the whole suite; `just test` runs without coverage.
+The pytest tree under `tests/` mirrors the source layout. `just check` enforces the coverage floor (§0) over the whole suite; `just test-python` runs without coverage.
 
 ### Principles
 
@@ -270,7 +280,7 @@ The pytest tree under `tests/` mirrors the source layout. `just check` enforces 
 - **A property test states the helper's contract, never its implementation.** A pure helper whose docstring promises something for every input — a round trip, a spelling that never takes an exponent, a share that never reads as `0%` — gets a Hypothesis `@given` test asserting that promise, its expected value from the contract or an independent parser (`yaml.safe_load`, `float()`, `Decimal()`), never the helper's own arithmetic; a counterexample is pinned with `@example` beside its fix. `just check` runs the derandomized `check` profile; `DBPRINT_HYPOTHESIS_PROFILE=local` searches wider.
 - **A change adds a test only for a new or changed public contract no test covers.** A fix's fails-before proof is a one-off run of the failing case against the unfixed code, not a test; it keeps a regression test only for a silent failure that can recur (a race, data loss, a leak), folded into the contract test it extends and named for the contract. A precondition is an assert inside the test that needs it.
 
-The acid test is two-sided: a test fails on a wrong implementation and passes on a correct rewrite — a rewording, a restyle, a refactor that keeps the contract. `just mutate <package>` locates untested contracts in `spec`, `assertions` and `conformance` and is never a quota: a surviving mutant in a string literal, or one a test outside `tests/<package>` kills, is no gap. An equivalent mutant is recorded with its reason in `[tool.mutmut]`'s `do_not_mutate_patterns`.
+The acid test is two-sided: a test fails on a wrong implementation and passes on a correct rewrite — a rewording, a restyle, a refactor that keeps the contract. `just mutate-python <package>` locates untested contracts in `spec`, `assertions` and `conformance` and is never a quota: a surviving mutant in a string literal, or one a test outside `tests/<package>` kills, is no gap. An equivalent mutant is recorded with its reason in `[tool.mutmut]`'s `do_not_mutate_patterns`.
 
 ### Structure
 
@@ -283,10 +293,11 @@ The acid test is two-sided: a test fails on a wrong implementation and passes on
 - **A pluralized object name is a divergence everywhere except where the plural is the subject.** Fixtures are singular (`seedbank.taxon`, `seedbank.botanist`), because a plural reads as a different object from the one the vocabulary sanctions. The one exception is `tests/engine/test_inference.py`'s `public.curators`, where the foreign-key stem rule under test is what strips the `s` — renaming it would delete the case.
 - **A column is named by the role a fixture needs it to play**, so a rename cannot silently move a test's subject: a foreign-key-shaped id is `herbarium_id`; a low-cardinality categorical is `rank`; a nullable integer is `seed_count`; a nullable timestamp is `withdrawn_at`; a non-nullable future-dated timestamp is `matures_at`; a row's last-update stamp, the one column a page may read as the data's currency, is `updated_at`; a self-referential FK is `mentor_id`; an id column carrying no constraint is `recorded_by`; a binary blob is `field_photo`; a free-text column is `field_notes`; a numeric measure is `viability_pct`; `herbarium`'s own climate categorical is `biome`; a digit-shaped numeric identifier carrying no sensitivity token of its own is `accession_number`; a column existing only as an annotation, with no statistics of its own, is `shelf_location`; a free-typed column with no role beyond filling out a shape (a composite-key member, a column outside a declared key) is `condition`, `cohort` or `plot`; a personal-data column is one of `seedbank.collector`'s own — `full_name`, `email`, `phone`, `institution`, `street_address`, `postal_code`, `country_code`. `tests/spec/test_sensitivity.py`'s corpus is not fixture vocabulary: its names are the classifier's own input and stay real-world PII, finance, health, HR and telecom words; a shipped example needing a materialized sensitivity case already has one in `vocabulary_schema.sql`.
 - **A fixture name implies a shape.** A test may use a real seed-bank object's name only with that object's real columns; a fixture needing a different shape invents a different object rather than borrowing a name it does not honour.
+- **The suite opens no network socket.** pytest runs with `--disable-socket --allow-unix-socket`, so a test reaching a TCP address fails. A test against a loopback server carries `allow_hosts(["127.0.0.1", "::1"])`, which the collection hook adds to every `live_server` item; a live-warehouse module carries `enable_socket`.
 - **Writes go to an ephemeral scratch tree** (pytest tmp paths) — never the working tree. The live clusters build under the first system temp directory their own account can write to, and a session-scoped guard fails the run if anything the suite named appears outside it.
 - **The suite sandboxes itself outside a container.** `pytest_configure` re-execs under `bwrap` with the host bound read-only, only the scratch tree writable and a private PID space, so a fixture writing to an unexpected path fails instead of reaching the machine, and no server the run starts outlives it. Inside a container it is skipped deliberately — the blast radius is already the container, and namespace creation is usually unavailable there. A missing `bwrap` outside one raises rather than falling back: a sandbox that quietly does not run is worse than none, because it is trusted. CI gains nothing from this, since the workflow itself runs in a container.
 - **A run reclaims what an interrupted run left behind, by owner, never by name.** Every live substrate is recorded in `dbprint--substrates/` under the scratch root before it starts; the next session's start stops each one whose recording process is provably dead and leaves a live or unjudgeable owner's alone, so two suites can share a machine.
-- **A skip total means nothing without its reasons.** Every skip is a declared capability or credential gate — no container runtime, no JVM, a live tier's credentials. A substrate that is present but cannot start fails its tests, naming what held the port or the memory, so a starved run cannot pass as a green one with tests silently unrun. Compare skips per reason line, never as a bare count.
+- **A skip total means nothing without its reasons.** Every skip is a declared capability or credential gate — a vendor lacking the primitive a test exercises, or a live tier's credentials. A substrate that is present but cannot start fails its tests, naming what held the port or the memory, so a starved run cannot pass as a green one with tests silently unrun. Compare skips per reason line, never as a bare count.
 
 ---
 

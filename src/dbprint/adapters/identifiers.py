@@ -207,12 +207,16 @@ def reject_column_collisions(fqn: str, columns: Sequence[ColumnMeta]) -> None:
 
 @dataclass(frozen=True)
 class Identity:
-    """One table's physical spelling, and its columns', as the catalog reported them."""
+    """One table's physical spelling, and its columns', as the catalog reported them.
+
+    `rowid` is the name a statement reads each row's rowid through; None where the object has none.
+    """
 
     fqn: str
     parts: tuple[str, ...]
     dialect: Dialect
     columns: Mapping[str, str] = field(default_factory=dict)
+    rowid: str | None = None
 
     @classmethod
     def of(
@@ -293,11 +297,17 @@ class IdentityRegistry:
                 meta.fqn: Identity.of(physical, self._dialect) for meta, physical in selected
             }
 
-    def attach(self, fqn: str, columns: Sequence[ColumnMeta]) -> Identity:
-        """Record `columns` on the table `fqn` and return its identity carrying them."""
+    def attach(
+        self,
+        fqn: str,
+        columns: Sequence[ColumnMeta],
+        *,
+        rowid: str | None = None,
+    ) -> Identity:
+        """Record `columns` and the `rowid` name on the table `fqn` and return its identity."""
 
         with self._lock:
-            identity = self._get(fqn).with_columns(columns)
+            identity = replace(self._get(fqn).with_columns(columns), rowid=rowid)
             self._identities[fqn] = identity
 
         return identity

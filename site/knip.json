@@ -1,0 +1,6 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": ["src/components/*.astro", "scripts/*.mjs"],
+  "ignore": ["harness/**"],
+  "ignoreDependencies": ["@biomejs/biome"]
+}

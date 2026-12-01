@@ -1,0 +1,73 @@
+{
+  "root": false,
+  "$schema": "../node_modules/@biomejs/biome/configuration_schema.json",
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        "useBlockStatements": "error",
+        "noRestrictedGlobals": {
+          "level": "error",
+          "options": {
+            "deniedGlobals": {
+              "after": "Import it from the test framework that provides it.",
+              "afterAll": "Import it from the test framework that provides it.",
+              "afterEach": "Import it from the test framework that provides it.",
+              "before": "Import it from the test framework that provides it.",
+              "beforeAll": "Import it from the test framework that provides it.",
+              "beforeEach": "Import it from the test framework that provides it.",
+              "context": "Import it from the test framework that provides it.",
+              "describe": "Import it from the test framework that provides it.",
+              "expect": "Import it from the test framework that provides it.",
+              "it": "Import it from the test framework that provides it.",
+              "run": "Import it from the test framework that provides it.",
+              "setup": "Import it from the test framework that provides it.",
+              "specify": "Import it from the test framework that provides it.",
+              "suite": "Import it from the test framework that provides it.",
+              "suiteSetup": "Import it from the test framework that provides it.",
+              "suiteTeardown": "Import it from the test framework that provides it.",
+              "teardown": "Import it from the test framework that provides it.",
+              "test": "Import it from the test framework that provides it.",
+              "xcontext": "Import it from the test framework that provides it.",
+              "xdescribe": "Import it from the test framework that provides it.",
+              "xit": "Import it from the test framework that provides it.",
+              "xspecify": "Import it from the test framework that provides it."
+            }
+          }
+        }
+      },
+      "complexity": {
+        "noExcessiveCognitiveComplexity": {
+          "level": "warn",
+          "options": {
+            "maxAllowedComplexity": 60
+          }
+        },
+        "noForEach": "warn",
+        "useSimplifiedLogicExpression": "warn"
+      }
+    }
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "asNeeded",
+      "arrowParentheses": "asNeeded",
+      "bracketSameLine": true
+    }
+  }
+}

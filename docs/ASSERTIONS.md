@@ -93,7 +93,7 @@ Each key under `tables:` is a fully-qualified table name matching the FQN conven
 
 If an assertion references an FQN whose committed statistics the evaluator cannot read, it MUST emit `assertion.unknown-table` as a warning and skip every predicate under that FQN. Four distinct causes reach this code: the FQN is absent from the manifest; it is present but declares no `statistics` artifact; the declared file is missing from disk; or the file does not parse as YAML. Only the first is literally "unknown table", so the detail string is a starting point rather than a diagnosis.
 
-If a predicate references a column not present in the table's `statistics.yaml`, evaluators MUST emit `assertion.unknown-column` as a warning and skip that column's predicates.
+If a predicate references a column not present in the table's `statistics.yaml`, evaluators MUST emit `assertion.unknown-column` as a warning and skip that column's predicates. A file with an empty scanned set (`scope.rows_scanned: 0`, format spec §2.2.7) lists no column because nothing was read. Every predicate under any column of that table emits `assertion.inapplicable-stat` (warning) instead, its detail saying the scoped read scanned no row, since the file cannot tell a column the table has from one it lacks. Its `row_count` predicate is evaluated as usual.
 
 Warnings do NOT drive non-zero exit codes; the assertion is treated as inapplicable, not failed.
 
@@ -205,9 +205,11 @@ The predicate form is identical in both modes. Only the source of evidence diffe
 |---|---|
 | Predicate references a stat the column doesn't expose for its classification | `assertion.inapplicable-stat` warning; skip the predicate |
 | Predicate references an unknown stat name | `assertion.unknown-stat` error |
+| Any column predicate on a table whose print has an empty scanned set (`scope.rows_scanned: 0`) | `assertion.inapplicable-stat` warning, one per predicate; the detail says the scoped read scanned no row. Never `assertion.unknown-column`; `assertion.unknown-stat` and `assertion.malformed-predicate` still report first |
 | Empty table (`row_count == 0`) asserted with `cardinality_ratio: {min: 0.999}` | Evaluator computes `cardinality_ratio == 0`; emits `assertion.cardinality-ratio-mismatch` per the predicate |
 | A nonzero `null_count`/`cardinality` asserted with `null_rate: 0` / `cardinality_ratio: 0` | FAIL — SPEC 2.2.6's floor means a nonzero numerator never publishes exactly `0.0`; use `{max: 0.000001}` for an effectively-zero tolerance |
-| A nonzero non-null count asserted with `null_rate: 1` | FAIL — `null_rate: 1.0` is a defined sentinel (SPEC 2.2.7) and a nonzero non-null count never publishes it; use `{min: 0.999999}` for an effectively-all-null tolerance. `cardinality_ratio` carries no such ceiling |
+| A nonzero non-null count asserted with `null_rate: 1` | FAIL — `null_rate: 1.0` is a defined sentinel (SPEC 2.2.7) and a nonzero non-null count never publishes it; use `{min: 0.999999}` for an effectively-all-null tolerance. |
+| A cardinality short of `rows_scanned` asserted with `cardinality_ratio: 1` | FAIL — `cardinality_ratio` carries the same ceiling (SPEC 2.2.6): a column with a null or a repeated value never publishes `1.0`; use `{min: 0.999999}` for an effectively-unique tolerance |
 | `accepted_values` asserts a superset of what the table contains | PASS — the set predicate requires the table's values to be a subset, not equal |
 | `accepted_values` on a column whose `values` list is truncated | `assertion.inapplicable-stat` warning — a capped list is the frequent slice of a domain, not the domain, so a subset check over it would both miss real violations and invent others |
 | `accepted_values` on a table whose print carries `scope` | `assertion.inapplicable-stat` warning; the detail names the scope — a list complete over the rows scanned is not the table's domain, for the same reason as a truncated one |
@@ -216,6 +218,7 @@ The predicate form is identical in both modes. Only the source of evidence diffe
 | `accepted_values` of YAML-native dates on a categorical date column | Compared by instant: `[2024-03-01]` matches a listed `'2024-03-01'` |
 | `null_count: {max: false}`, `row_count: {min: true}`, or any boolean range bound | `assertion.malformed-predicate`; a boolean has no order |
 | `accepted_values` and the table has values outside the asserted set | FAIL — `assertion.accepted-values-violated`; the offending values listed in the Issue detail |
+| `range.min`/`range.max` on a `numeric` column whose extreme value carries more than six decimals | Compared against the published bound, which SPEC §2.2.6 rounds outward. With a bound of six or fewer decimals, `range.min: {min: 0.5}` passes exactly when every scanned value is at least `0.5`, and `range.max: {max: 100}` exactly when none exceeds `100`. The reverse forms, `range.min: {max: X}` and `range.max: {min: X}`, can pass against a value up to one unit of the published bound's last digit past `X` |
 | Numeric range bound is a string, or a string range bound is numeric | `assertion.malformed-predicate` error; a temporal bound with no ISO 8601 reading (`'next tuesday'`), or of the other kind (a date against a time of day), is malformed too |
 | An offset-less value against an offset-bearing bound, or the reverse | The offset-less side is read as UTC (SPEC §2.2.4) |
 | A date against a datetime bound | The date is its midnight UTC: `'2024-03-02'` fails `{min: '2024-03-02T12:00:00'}` |
@@ -362,7 +365,7 @@ class Issue:
 | `assertion.unknown-table` | warning | FQN not in the manifest |
 | `assertion.unknown-column` | warning | Column not in the table's statistics |
 | `assertion.unknown-stat` | error | Stat name not in the §2.4 vocabulary |
-| `assertion.inapplicable-stat` | warning | The artifact carries no measurement the predicate can be read against — forbidden for the classification, never queried, or not measured this run (§2.4, §2.6) |
+| `assertion.inapplicable-stat` | warning | The artifact carries no measurement the predicate can be read against — forbidden for the classification, never queried, nothing scanned, or not measured this run (§1.4, §2.4, §2.6) |
 | `assertion.redacted-stat` | warning | Predicate over cell values on a column whose values were redacted |
 | `assertion.malformed-predicate` | error | Predicate form invalid or incompatible value type |
 | `assertion.malformed-block` | error | The `assertions:` block, or one table/column/query entry within it, does not match §1.2's shape, or names a key §1.2 does not define |

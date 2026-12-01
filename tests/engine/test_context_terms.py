@@ -36,7 +36,11 @@ from tests._grammar import split_outside_literals
 _EDGE = {"column": ["herbarium_id"], "target_table": "public.herbarium", "target_column": ["id"]}
 
 _COLUMNS: list[dict[str, Any]] = [
-    {"classification": "boolean", "values": [{"value": True, "count": 3}]},
+    {
+        "classification": "boolean",
+        "values": [{"value": True, "count": 3}],
+        "values_coverage": 1.0,
+    },
     {"classification": "boolean"},
     {"classification": "boolean", "redacted": "mask", "values": [{"count": 3}]},
     {"classification": "boolean", "redacted": "drop", "values": [{"count": 3}]},

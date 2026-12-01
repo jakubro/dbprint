@@ -223,59 +223,28 @@ def retained_threshold(sketch: Sequence[int]) -> int:
     return max(sketch) if len(sketch) >= K else _HASH_SPACE
 
 
-def scaled_intersection(common: int, theta: int) -> int:
-    """`estimate_intersection`'s estimate from `common` shared hashes below `theta`."""
-
-    if theta >= _HASH_SPACE:
-        return common
-
-    return round(common * _HASH_SPACE / theta)
-
-
 def _theta(child_sketch: Sequence[int], parent_sketch: Sequence[int]) -> int:
     return min(retained_threshold(child_sketch), retained_threshold(parent_sketch))
-
-
-def estimate_intersection(child_sketch: Sequence[int], parent_sketch: Sequence[int]) -> int:
-    """Bottom-k intersection estimator (SPEC 2.3.10) - `|A n B|`, unscaled when exact."""
-
-    theta = _theta(child_sketch, parent_sketch)
-    common = sum(1 for h in set(child_sketch) & set(parent_sketch) if h < theta)
-
-    return scaled_intersection(common, theta)
-
-
-def answerable_count(child_sketch: Sequence[int], parent_sketch: Sequence[int]) -> int:
-    """SPEC 2.2.14's `answerable count`, paired with `estimate_intersection`.
-
-    The child's own retained hashes below the shared `theta` - the denominator the
-    `1/sqrt(answerable count)` margin is sized against, not the match count.
-    """
-
-    theta = _theta(child_sketch, parent_sketch)
-
-    return sum(1 for h in child_sketch if h < theta)
 
 
 def answerable_subset_containment(
     child_sketch: Sequence[int],
     parent_sketch: Sequence[int],
 ) -> tuple[float, int] | None:
-    """SPEC 2.2.14: an exhaustive child's match rate over its own answerable subset.
+    """SPEC 2.3.10: the child's match rate over its compared hashes, at any child size.
 
-    Caller guarantees `child_sketch` is exhaustive and states whether the rate is exact or
-    carries SPEC 2.2.14's margin (SPEC 2.3.10); `parent_sketch` may be either. Keys off the
-    parent's own threshold alone, never `_theta`. Returns `(match rate, answerable count)`, or
-    None when no child hash falls below the threshold - zero evidence, not zero overlap.
+    The compared hashes are the child's own retained hashes below `_theta`. The rate is exact only
+    where both sketches are exhaustive, else it carries SPEC 2.2.14's margin over the count. Returns
+    `(match rate, compared count)`, or None when nothing is compared - no evidence, not no overlap.
     """
 
-    theta_parent = retained_threshold(parent_sketch)
+    theta = _theta(child_sketch, parent_sketch)
     parent_set = set(parent_sketch)
-    answerable = [h for h in child_sketch if h < theta_parent]
+    compared = [h for h in child_sketch if h < theta]
 
-    if not answerable:
+    if not compared:
         return None
 
-    matched = sum(1 for h in answerable if h in parent_set)
+    matched = sum(1 for h in compared if h in parent_set)
 
-    return matched / len(answerable), len(answerable)
+    return matched / len(compared), len(compared)

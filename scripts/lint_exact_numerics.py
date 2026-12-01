@@ -1,7 +1,8 @@
 """Fail on a statistic cell an adapter publishes by its own rule instead of `spec.rounding`.
 
-Every cell is rendered through `measured_value` or `round_statistic`; a text bound is read through
-`measured_text`. Catalog estimates are the one place a `float` is allowed, by function name.
+Every cell is rendered through `measured_value` or `round_statistic`, a range bound through
+`measured_value` or `round_bound`, a text bound through `measured_text`. Catalog estimates are the
+one place a `float` is allowed, by function name.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ FLOAT_ALLOWLIST = {
     ("shared", "scoped_estimate"): "a scaled row estimate, never a cell",
 }
 CELL_RULES = frozenset({"measured_value", "round_statistic"})
+BOUND_RULES = frozenset({"measured_value", "round_bound"})
 ALLOWED_SOURCES = frozenset({"dbprint.spec.rounding", "dbprint.spec", "rendering", ".rendering"})
 TEXT_BOUNDS = frozenset(
     {"probe_timeline", "compute_populated_windows", "timeline", "windows_from_row"},
@@ -30,6 +32,7 @@ OWN_RULE_NAMES = frozenset(
         "_round_numeric",
         "measured_value",
         "round_statistic",
+        "round_bound",
         "render_text",
     },
 )
@@ -67,7 +70,7 @@ def cell_violations(tree: ast.AST, vendor: str) -> list[tuple[int, str]]:
                 out += [
                     (node.lineno, f"Range {bound} bypasses measured_value in {function.name}")
                     for bound in ("min", "max")
-                    if not is_ruled(keyword(node, bound))
+                    if not is_ruled(keyword(node, bound), BOUND_RULES)
                 ]
 
         out += [
@@ -112,11 +115,11 @@ def bound_names(node: ast.AST) -> list[str]:
     return []
 
 
-def is_ruled(value: ast.expr | None) -> bool:
+def is_ruled(value: ast.expr | None, rules: frozenset[str] = CELL_RULES) -> bool:
     if value is None or isinstance(value, ast.Constant) and value.value is None:
         return True
 
-    return isinstance(value, ast.Call) and callee_of(value) in CELL_RULES
+    return isinstance(value, ast.Call) and callee_of(value) in rules
 
 
 def callees(function: ast.FunctionDef) -> set[str | None]:
@@ -211,7 +214,7 @@ for module in ("base.py", "statements.py"):
 
 if problems:
     print(
-        "a statistic cell bypasses spec.rounding; use measured_value or round_statistic:",
+        "a statistic cell bypasses spec.rounding; use measured_value, round_statistic or round_bound:",
         file=sys.stderr,
     )
     print("\n".join(problems), file=sys.stderr)

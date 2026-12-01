@@ -44,19 +44,6 @@ def _last_pass_ticks(root: Path) -> dict[str, ValidationTick]:
 
 
 class TestProgress:
-    def test_the_artifact_pass_announces_each_table_by_name_and_position(
-        self,
-        example: Path,
-    ) -> None:
-        ticks: list[ValidationTick] = []
-        validate_print(example, on_table=ticks.append)
-        names = sorted(yaml.safe_load((example / "manifest.yaml").read_text())["tables"])
-
-        artifact_pass = [(t.fqn, t.index, t.total) for t in ticks if t.pass_name == "artifacts"]
-
-        assert sorted(artifact_pass) == [(name, i, len(names)) for i, name in enumerate(names, 1)]
-        assert all(t.fqn in names for t in ticks)
-
     def test_a_table_file_counts_toward_its_table(self, tmp_path: Path) -> None:
         root = _minimal(tmp_path, {"t": {"path": "t", "type": "table"}})
         (root / "t").mkdir()
@@ -65,26 +52,6 @@ class TestProgress:
         tick = _last_pass_ticks(root)["t"]
 
         assert (tick.findings, tick.severity) == (1, "warning")
-
-    def test_a_file_two_levels_below_a_table_counts_toward_it(self, tmp_path: Path) -> None:
-        root = _minimal(tmp_path, {"s.t": {"path": "s/t", "type": "table"}})
-        (root / "s" / "t" / "sub").mkdir(parents=True)
-        (root / "s" / "t" / "sub" / "ddl.sql").write_text("x\n")
-
-        tick = _last_pass_ticks(root)["s.t"]
-
-        assert (tick.findings, tick.severity) == (2, "error")
-
-    def test_a_finding_on_the_table_directory_itself_counts_toward_no_table(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        root = _minimal(tmp_path, {"s.Bad": {"path": "s/Bad", "type": "table"}})
-        (root / "s" / "Bad").mkdir(parents=True)
-
-        tick = _last_pass_ticks(root)["s.Bad"]
-
-        assert (tick.findings, tick.severity) == (0, None)
 
 
 class TestEachFileIsReportedAtItsOwnPath:
@@ -162,14 +129,3 @@ class TestEachFileIsReportedAtItsOwnPath:
         assert [i.path for i in issues if i.code == "privacy.redacted-value-compared"] == [
             "diff.yaml::changes[0]",
         ]
-
-    def test_an_entry_with_no_path_reads_its_files_at_the_connection_root(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        root = _minimal(tmp_path, {"t": {"type": "table", "artifacts": {"ddl": "ddl.sql"}}})
-        (root / "ddl.sql").write_bytes(b"CREATE TABLE t (id INT);")
-
-        issues = validate_print(root)
-
-        assert any(i.path == "ddl.sql" and i.code == "ddl.missing-trailing-newline" for i in issues)

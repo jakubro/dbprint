@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from dbprint.engine.diff import (
     merging_from_block,
 )
 from dbprint.spec import drift
+from tests._secrets import FORMATS
 
 
 SELECTORS = DiffSelectors(include=("*",), exclude=())
@@ -1257,6 +1259,66 @@ class TestPopulationSuppression:
         stats_changed = {c["stat"] for c in diff["changes"] if c["kind"] == "statistic_changed"}
 
         assert stats_changed == {"mean", "length.max"}
+
+
+class TestASecretLiteralIsNeverCompared:
+    @staticmethod
+    def _changes(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+        sides = [
+            _table(
+                columns={"ref": ColumnState("ref", "text", True, None)},
+                statistics={"ref": payload},
+            )
+            for payload in (before, after)
+        ]
+
+        return _compute({"public.t": sides[0]}, {"public.t": sides[1]})["changes"]
+
+    @pytest.mark.parametrize("secret_side", ["before", "after"])
+    @pytest.mark.parametrize(
+        ("field", "plain", "secret"),
+        [
+            ("values", [{"value": "acct-1", "count": 5}], [{"value": "{key}", "count": 5}]),
+            ("range", {"min": "aaa", "max": "zzz"}, {"min": "aaa", "max": "{key}"}),
+            ("percentiles", {"p50": "aaa"}, {"p50": "{key}"}),
+        ],
+    )
+    def test_no_literal_event_is_emitted_where_either_side_holds_a_secret(
+        self,
+        secret_side: str,
+        field: str,
+        plain: Any,
+        secret: Any,
+    ) -> None:
+        key = FORMATS["sk_live"]()
+        keyed = json.loads(json.dumps(secret).replace("{key}", key))
+        sides = {
+            "before": {field: plain, "null_count": 1},
+            "after": {field: plain, "null_count": 2},
+        }
+        sides[secret_side][field] = keyed
+        changes = self._changes(sides["before"], sides["after"])
+
+        assert {c["stat"].split(".")[0] for c in changes} == {"null_count"}
+        assert key not in repr(changes)
+
+    def test_ordinary_literals_still_compare(self) -> None:
+        changes = self._changes(
+            {"values": [{"value": "acct-1", "count": 5}]},
+            {"values": [{"value": "acct-2", "count": 5}]},
+        )
+
+        assert {c["stat"] for c in changes} == {"values"}
+
+    def test_a_part_holding_a_secret_is_held_to_the_same_rule(self) -> None:
+        key = FORMATS["ghp"]()
+        changes = self._changes(
+            {"parts": {".ref": {"values": [{"value": key, "count": 5}], "null_count": 1}}},
+            {"parts": {".ref": {"values": [{"value": "acct-2", "count": 5}], "null_count": 2}}},
+        )
+
+        assert {(c["part"], c["stat"]) for c in changes} == {(".ref", "null_count")}
+        assert key not in repr(changes)
 
 
 class TestRedactedValueSuppression:

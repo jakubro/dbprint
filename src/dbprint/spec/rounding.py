@@ -6,14 +6,20 @@ One definition for every adapter and the conformance validator, so they cannot r
 from __future__ import annotations
 
 import datetime
+import math
 import uuid
-from decimal import ROUND_HALF_EVEN, Decimal, localcontext
-from typing import Any
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal, localcontext
+from typing import Any, Literal
 
 from . import value_text
 
 
+BoundEdge = Literal["min", "max"]
+
 DECIMAL_PLACES = 6
+
+RATIO_FLOOR = 0.000001
+RATIO_CEILING = 0.999999
 
 # Without this floor a column of measurements below half of one decimal publishes as zeros.
 FLOOR_SIGNIFICANT_FIGURES = 6
@@ -139,20 +145,70 @@ def round_statistic(value: Any, *, exact_int: bool = False) -> Any:
     return rounded
 
 
+def round_bound(value: Any, edge: BoundEdge) -> Any:
+    """`value` as SPEC 2.2.6 emits a range bound: rounded outward, so it never lies inside it.
+
+    A `min` rounds toward negative infinity and a `max` toward positive infinity, at
+    `round_statistic`'s precision. An integral number is returned as it stands.
+    """
+
+    if value is None or isinstance(value, int):
+        return value
+
+    rounding = ROUND_FLOOR if edge == "min" else ROUND_CEILING
+
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return round_statistic(value)
+
+        if value == value.to_integral_value():
+            return int(value)
+
+        return _round_decimal(value, rounding)
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+
+    if not math.isfinite(number) or number.is_integer():
+        return number
+
+    return float(_round_decimal(Decimal(repr(number)), rounding))
+
+
+def bounded_ratio(numerator: float, denominator: float) -> float:
+    """A share as SPEC 2.2.6 emits it: six decimals, never `0.0` for a nonzero numerator, never
+    `1.0` for one short of its denominator. `denominator` is positive; a quotient above 1.0 passes.
+    """
+
+    rounded = round(numerator / denominator, DECIMAL_PLACES)
+
+    if rounded == 0.0 and numerator > 0:  # noqa: RUF069 - rounding to exactly 0.0 is what the floor replaces
+        return RATIO_FLOOR
+
+    if rounded == 1.0 and numerator < denominator:  # noqa: RUF069 - rounding to exactly 1.0 is what the ceiling replaces
+        return RATIO_CEILING
+
+    return rounded
+
+
 def is_rounded(value: float) -> bool:
     """Whether `value` is already what `round_statistic` would have emitted for it."""
 
     return round_statistic(value) == value
 
 
-def _round_decimal(value: Decimal) -> Decimal:
+def _round_decimal(value: Decimal, rounding: str = ROUND_HALF_EVEN) -> Decimal:
     with localcontext() as context:
         context.prec = max(context.prec, len(value.as_tuple().digits) + DECIMAL_PLACES)
-        rounded = value.quantize(Decimal(1).scaleb(-DECIMAL_PLACES), rounding=ROUND_HALF_EVEN)
+        places = Decimal(1).scaleb(-DECIMAL_PLACES)
+        rounded = value.quantize(places, rounding=rounding)
 
-        if rounded == 0 and value != 0:
+        # A bound falls back wherever nearest rounding does, so it stays on its percentiles' grid.
+        if value != 0 and (rounded == 0 or value.quantize(places, rounding=ROUND_HALF_EVEN) == 0):
             exponent = value.adjusted() - FLOOR_SIGNIFICANT_FIGURES + 1
-            rounded = value.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_EVEN)
+            rounded = value.quantize(Decimal(1).scaleb(exponent), rounding=rounding)
 
     return rounded
 

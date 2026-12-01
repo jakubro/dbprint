@@ -7,17 +7,22 @@ import math
 import uuid
 from decimal import Decimal
 from fractions import Fraction
+from typing import Any
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from dbprint.spec.rounding import (
+    RATIO_CEILING,
+    RATIO_FLOOR,
     UnrepresentableValue,
+    bounded_ratio,
     is_rounded,
     measured_text,
     measured_value,
     number_text,
+    round_bound,
     round_statistic,
 )
 
@@ -40,6 +45,82 @@ class TestRoundStatisticProperties:
     @given(st.decimals(allow_nan=False, allow_infinity=False).filter(bool))
     def test_a_nonzero_decimal_never_rounds_to_zero(self, value: Decimal) -> None:
         assert round_statistic(value) != 0
+
+
+_FINITE_DECIMALS = st.decimals(allow_nan=False, allow_infinity=False)
+_FINITE_FLOATS = st.floats(allow_nan=False, allow_infinity=False)
+
+
+class TestRoundBoundProperties:
+    @given(_FINITE_FLOATS | _FINITE_DECIMALS)
+    def test_a_bound_never_lies_inside_its_value(self, value: float | Decimal) -> None:
+        assert round_bound(value, "min") <= value <= round_bound(value, "max")
+
+    @given((_FINITE_FLOATS | _FINITE_DECIMALS).filter(bool))
+    def test_a_nonzero_bound_keeps_its_sign_and_is_never_zero(self, value: float | Decimal) -> None:
+        for edge in ("min", "max"):
+            bound = round_bound(value, edge)
+
+            assert bound != 0
+            assert (bound > 0) == (value > 0)
+
+    @given(_FINITE_FLOATS | _FINITE_DECIMALS)
+    def test_rounding_a_bound_again_changes_nothing(self, value: float | Decimal) -> None:
+        for edge in ("min", "max"):
+            once = round_bound(value, edge)
+
+            assert round_bound(once, edge) == once
+
+    @given(_FINITE_FLOATS | _FINITE_DECIMALS)
+    def test_a_nearest_rounded_statistic_is_already_a_bound(self, value: float | Decimal) -> None:
+        nearest = round_statistic(value)
+
+        assert round_bound(nearest, "min") == nearest
+        assert round_bound(nearest, "max") == nearest
+
+    @given(
+        st.floats(min_value=-1e9, max_value=1e9, allow_nan=False),
+        st.floats(min_value=0, max_value=1e9, allow_nan=False),
+        st.floats(min_value=0, max_value=1, allow_nan=False),
+    )
+    def test_a_rounded_statistic_between_two_values_stays_within_their_bounds(
+        self,
+        low: float,
+        spread: float,
+        position: float,
+    ) -> None:
+        high = low + spread
+        inside = min(max(low + spread * position, low), high)
+
+        assert round_bound(low, "min") <= round_statistic(inside) <= round_bound(high, "max")
+
+
+@pytest.mark.parametrize(
+    ("value", "floor", "ceiling"),
+    [
+        (1.12345678, 1.123456, 1.123457),
+        (Decimal("1.12345678"), Decimal("1.123456"), Decimal("1.123457")),
+        (Decimal("1.00000001"), Decimal("1.000000"), Decimal("1.000001")),
+        (7.1234567e-07, 7.12345e-07, 0.000001),
+        (-7.1234567e-07, -0.000001, -7.12345e-07),
+        (1.23456789e-07, 1.23456e-07, 1.23457e-07),
+        (Decimal("-20.0"), -20, -20),
+        (None, None, None),
+        (7, 7, 7),
+        (3.0, 3.0, 3.0),
+        (2.0**60, 2.0**60, 2.0**60),
+        (1e300, 1e300, 1e300),
+    ],
+)
+def test_round_bound_rounds_outward_at_the_statistic_precision(
+    value: object,
+    floor: object,
+    ceiling: object,
+) -> None:
+    for edge, expected in (("min", floor), ("max", ceiling)):
+        got = round_bound(value, edge)
+
+        assert (type(got), got) == (type(expected), expected)
 
 
 @pytest.mark.parametrize(
@@ -147,11 +228,50 @@ def test_an_unrepresentable_value_names_where_it_was_found() -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"),
-    [(Decimal("2.50"), "2.5"), (Decimal(10), "10.0"), (1e22, "10000000000000000000000.0")],
+    ("numerator", "denominator", "expected"),
+    [
+        pytest.param(1, 3_000_000, RATIO_FLOOR, id="a_nonzero_numerator_never_reads_zero"),
+        pytest.param(2_999_999, 3_000_000, RATIO_CEILING, id="one_short_never_reads_one"),
+        pytest.param(
+            1_999_999,
+            2_000_000,
+            RATIO_CEILING,
+            id="the_smallest_denominator_that_rounds_onto_one",
+        ),
+        pytest.param(0, 3_000_000, 0.0, id="zero_stays_zero"),
+        pytest.param(3_000_000, 3_000_000, 1.0, id="a_whole_stays_one"),
+        pytest.param(1, 3, 0.333333, id="an_ordinary_share_rounds_to_six_places"),
+        pytest.param(5, 4, 1.25, id="a_numerator_above_its_denominator_passes_unclamped"),
+        pytest.param(2.5, 5, 0.5, id="a_float_numerator"),
+    ],
 )
-def test_number_text_is_positional_with_a_decimal_point(
-    value: Decimal | float,
-    expected: str,
+def test_bounded_ratio_keeps_a_bound_for_the_counts_that_sit_on_it(
+    numerator: float,
+    denominator: float,
+    expected: float,
 ) -> None:
-    assert number_text(value) == expected
+    assert bounded_ratio(numerator, denominator) == expected
+
+
+_EQUALS = [
+    pytest.param(
+        lambda: number_text(Decimal("2.50")),
+        "2.5",
+        id="test_number_text_is_positional_with_a_decimal_point",
+    ),
+    pytest.param(
+        lambda: number_text(Decimal(10)),
+        "10.0",
+        id="test_number_text_is_positional_with_a_decimal_point",
+    ),
+    pytest.param(
+        lambda: number_text(1e22),
+        "10000000000000000000000.0",
+        id="test_number_text_is_positional_with_a_decimal_point",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

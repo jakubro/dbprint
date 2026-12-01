@@ -1,4 +1,4 @@
-name: release
+name: Release
 
 on:
   push:
@@ -10,11 +10,13 @@ permissions:
 
 jobs:
   publish:
-    if: github.event.repository.private == false
+    if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
       id-token: write
+
     steps:
       - uses: actions/checkout@v7
 
@@ -22,21 +24,27 @@ jobs:
 
       - name: Build the wheel and sdist
         shell: bash
-        run: uv build 2>&1 | uv run --no-project python scripts/warning_lines.py
+        run: uv build 2>&1 | python3 -I harness/warnings.py
 
-      - name: Fail if the tag and the built version disagree
+      - name: Fail if the tag and a file stating the version disagree
         run: |
-          built=$(ls dist/*.whl | head -1 | sed -E 's/.*dbprint-([^-]+)-.*/\1/')
-          tagged=${GITHUB_REF_NAME#v}
-          test "$built" = "$tagged" || {
+          version=${GITHUB_REF_NAME#v}
+          built=$(ls dist/*.whl | head -1 | sed -E 's/.*\/[^-]+-([^-]+)-.*/\1/')
+          if [ "$built" != "$version" ]; then
             echo "tag $GITHUB_REF_NAME builds version $built"
             exit 1
-          }
+          fi
+          for file in plugin/.claude-plugin/plugin.json server.json; do
+            [ -f "$file" ] || continue
+            jq -e --arg v "$version" '[.version, (.packages[0].version // empty)] | all(. == $v)' "$file" > /dev/null \
+              || { echo "tag $GITHUB_REF_NAME, $file states another version"; exit 1; }
+          done
 
       - name: Publish
         run: uv publish --trusted-publishing always
 
       - name: Install mcp-publisher
+        if: ${{ hashFiles('server.json') != '' }}
         run: |
           curl -fsSLo mcp-publisher.tar.gz \
             https://github.com/modelcontextprotocol/registry/releases/download/v1.8.6/mcp-publisher_linux_amd64.tar.gz
@@ -44,21 +52,20 @@ jobs:
             | sha256sum -c -
           tar xzf mcp-publisher.tar.gz mcp-publisher
 
-      - name: Stamp the tagged version into server.json
+      # The registry verifies ownership against PyPI.
+      # PyPI serves a just-uploaded version only once it has processed it, minutes later.
+      - name: Wait until PyPI serves the tagged version
+        if: ${{ hashFiles('server.json') != '' }}
         run: |
-          version=${GITHUB_REF_NAME#v}
-          jq --arg v "$version" \
-            '.version = $v | .packages[0].version = $v
-             | (.packages[0].runtimeArguments[] | select(.name == "--with") | .value) = "dbprint[mcp]==\($v)"' \
-            server.json > server.json.tmp
-          mv server.json.tmp server.json
-
-      - name: Publish to the MCP Registry
-        run: |
-          ./mcp-publisher login github-oidc
-          # The registry verifies ownership against PyPI, which can lag a just-uploaded version.
-          for attempt in 1 2 3 4 5; do
-            ./mcp-publisher publish && exit 0
+          name=$(ls dist/*.whl | head -1 | sed -E 's/.*\/([^-]+)-.*/\1/')
+          for _ in $(seq 60); do
+            curl -fsSo /dev/null "https://pypi.org/pypi/${name}/${GITHUB_REF_NAME#v}/json" && exit 0
             sleep 30
           done
           exit 1
+
+      - name: Publish to the MCP Registry
+        if: ${{ hashFiles('server.json') != '' }}
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

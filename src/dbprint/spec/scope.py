@@ -78,6 +78,22 @@ def scope_of(statistics: Mapping[str, Any] | None) -> ScanScope | None:
     )
 
 
+def scanned_nothing(statistics: Mapping[str, Any] | None) -> bool:
+    """Whether the file's `scope` block says no row was read, so `columns` is empty (SPEC 2.2.7)."""
+
+    if not statistics:
+        return False
+
+    reading = read_table_block(statistics, "scope")
+
+    return (
+        reading.state is Absence.PRESENT
+        and isinstance(reading.value, Mapping)
+        and _is_int(reading.value.get("rows_scanned"))
+        and reading.value["rows_scanned"] == 0
+    )
+
+
 def rows_scanned(column: Mapping[str, Any], scope: ScanScope | None) -> int | None:
     """Rows a scoped column was measured over - its own echo, else the file's; None unscoped."""
 

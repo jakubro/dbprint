@@ -29,6 +29,7 @@ from .rendering import (
     mean_expression,
     render_binary,
     render_domain,
+    render_temporal,
     render_text,
     sum_expression,
     temporal_shape,
@@ -244,7 +245,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"JSON_TYPE({operand})",
     null_name="NULL",
     general="JSON",
-    object_name="OBJECT",
     array_name="ARRAY",
     key_sql_type="VARCHAR",
     names=frozenset({"json", "object", "array"}),
@@ -335,12 +335,19 @@ def _timeline_bucket_expr(cn: str, sql_type: str, unit: str) -> str:
 
     is_date_only = temporal_shape(sql_type) == "date"
 
+    day = f"CAST({cn} AS DATE)"
+
     if unit == "day":
-        truncated = f"CAST({cn} AS DATE)"
-    elif unit == "week":
-        truncated = f"DATE_SUB(CAST({cn} AS DATE), INTERVAL WEEKDAY({cn}) DAY)"
+        truncated = day
     else:
-        truncated = f"DATE_SUB(CAST({cn} AS DATE), INTERVAL (DAYOFMONTH({cn}) - 1) DAY)"
+        shift = f"WEEKDAY({cn})" if unit == "week" else f"(DAYOFMONTH({cn}) - 1)"
+        # `DATE_SUB` is NULL for a zero month or day: such a value is its own bucket.
+        truncated = f"""
+            CASE
+              WHEN MONTH({cn}) = 0 OR DAYOFMONTH({cn}) = 0 THEN {day}
+              ELSE DATE_SUB({day}, INTERVAL {shift} DAY)
+            END
+            """
 
     return truncated if is_date_only else f"CAST({truncated} AS DATETIME)"
 
@@ -555,7 +562,7 @@ def _fetch_value_list(
 ) -> ValueList:
     """Ordered value list, its coverage, and whether it enumerates the column.
 
-    A TIMESTAMP renders through the same renderer as `range`, in the UTC session.
+    A temporal value renders through the same renderer as `range`, in the UTC session.
     """
 
     cn = source_column(col, DIALECT)
@@ -563,8 +570,8 @@ def _fetch_value_list(
 
     if is_binary_type(col.classified_type):
         select_expr = render_binary(cn)
-    elif temporal_shape(col.classified_type) == "timestamp_tz":
-        select_expr = render_domain(cn, col.classified_type)
+    elif temporal_shape(col.classified_type) is not None:
+        select_expr = render_temporal(cn, col.classified_type)
     elif is_string_like(col.classified_type, _is_unsupported):
         select_expr = render_text(cn, col.classified_type)
 
@@ -687,7 +694,7 @@ def _fetch_native_temporal_block(
     # Floored in SQL per SPEC 2.2.4; this only narrows the type.
     span_raw = 0 if time_only else row[2]
     percentile_values = row[2:] if time_only else row[3:]
-    span_days = int(span_raw) if span_raw is not None else 0
+    span_days = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),
@@ -773,7 +780,7 @@ def _fetch_calendar_temporal_block(
     quantized_count = int(row[3 + n_pct]) if day_aligned else None
 
     # Floored in SQL per SPEC 2.2.4; this only narrows the type.
-    span_days = int(span_raw) if span_raw is not None else 0
+    span_days = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),

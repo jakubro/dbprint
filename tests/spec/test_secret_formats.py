@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import uuid
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -52,42 +53,6 @@ class TestNearMisses:
         assert not holds_secret(value)
 
 
-class TestPrivateKeys:
-    def test_the_span_runs_from_begin_through_end(self) -> None:
-        key = pem()
-        text = f"keyfile: {key}\nnext: line"
-
-        assert secret_spans(text) == ((9, 9 + len(key)),)
-
-    def test_a_header_with_no_footer_spans_its_body(self) -> None:
-        key = pem().split("\n-----END")[0]
-
-        assert secret_spans(key) == ((0, len(key)),)
-
-
-class TestJwt:
-    def test_one_inside_an_authorization_header(self) -> None:
-        token = jwt()
-        text = f"Authorization: Bearer {token}"
-
-        assert secret_spans(text) == ((22, 22 + len(token)),)
-
-    @pytest.mark.parametrize(
-        "value",
-        [
-            pytest.param(jwt({"kid": "seedbank"}), id="header without alg"),
-            pytest.param(
-                "eyJ" + b64url({"alg": "HS256"})[3:] + "x." + b64url({"a": 1}) + ".sig",
-                id="header not json",
-            ),
-            pytest.param(jwt() + ".extra", id="a fourth segment"),
-            pytest.param("x" + jwt(), id="after a letter"),
-        ],
-    )
-    def test_a_dotted_token_that_is_no_jwt(self, value: str) -> None:
-        assert secret_spans(value) == ()
-
-
 @given(st.text(alphabet=ALNUM + "$_-./=+ :\n", max_size=200), st.sampled_from(sorted(FORMATS)))
 def test_spans_lie_inside_the_text_and_never_overlap(noise: str, name: str) -> None:
     text = noise + " " + FORMATS[name]() + " " + noise
@@ -97,3 +62,49 @@ def test_spans_lie_inside_the_text_and_never_overlap(noise: str, name: str) -> N
     assert all(0 <= start < end <= len(text) for start, end in spans)
     assert all(left[1] <= right[0] for left, right in itertools.pairwise(spans))
     assert holds_secret(text) == bool(spans)
+
+
+_EQUALS = [
+    pytest.param(
+        lambda: secret_spans(f"keyfile: {pem()}\nnext: line"),
+        ((9, 9 + len(pem())),),
+        id="TestPrivateKeys.test_the_span_runs_from_begin_through_end",
+    ),
+    pytest.param(
+        lambda: secret_spans(pem().split("\n-----END")[0]),
+        ((0, len(pem().split("\n-----END")[0])),),
+        id="TestPrivateKeys.test_a_header_with_no_footer_spans_its_body",
+    ),
+    pytest.param(
+        lambda: secret_spans(f"Authorization: Bearer {jwt()}"),
+        ((22, 22 + len(jwt())),),
+        id="TestJwt.test_one_inside_an_authorization_header",
+    ),
+    pytest.param(
+        lambda: secret_spans(jwt({"kid": "seedbank"})),
+        (),
+        id="TestJwt.test_a_dotted_token_that_is_no_jwt",
+    ),
+    pytest.param(
+        lambda: secret_spans(
+            "eyJ" + b64url({"alg": "HS256"})[3:] + "x." + b64url({"a": 1}) + ".sig",
+        ),
+        (),
+        id="TestJwt.test_a_dotted_token_that_is_no_jwt",
+    ),
+    pytest.param(
+        lambda: secret_spans(jwt() + ".extra"),
+        (),
+        id="TestJwt.test_a_dotted_token_that_is_no_jwt",
+    ),
+    pytest.param(
+        lambda: secret_spans("x" + jwt()),
+        (),
+        id="TestJwt.test_a_dotted_token_that_is_no_jwt",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

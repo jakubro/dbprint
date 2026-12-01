@@ -29,6 +29,7 @@ from .rendering import (
     published_instant,
     render_binary,
     render_domain,
+    render_temporal,
     render_text,
     stores_below_microsecond,
     sum_expression,
@@ -288,7 +289,6 @@ DOCUMENTS = DocumentReads(
     type_of=lambda operand: f"JSON_TYPE({operand})",
     null_name="NULL",
     general="JSON",
-    object_name="OBJECT",
     array_name="ARRAY",
     key_sql_type="VARCHAR",
     names=frozenset({"json", "object", "array"}),
@@ -747,7 +747,7 @@ def _fetch_clock_temporal_block(
 
     cn = source_column(col, DIALECT)
     percentile_keys = config.percentiles
-    published = partial(_clock_bound, sql_type=col.classified_type)
+    published = partial(render_temporal, sql_type=col.classified_type)
     pct_select = _ranked_percentiles(percentile_keys, published)
     row = exec_query(
         cursor,
@@ -884,7 +884,7 @@ def _fetch_calendar_temporal_block(
     percentile_texts = row[3 : 3 + n_pct]
     quantized_count = int(row[3 + n_pct]) if day_aligned else None
 
-    span_days = int(span_raw) if span_raw is not None else 0
+    span_days = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),
@@ -943,20 +943,15 @@ def _value_select_and_group(cn: str, sql_type: str) -> tuple[str, str]:
     if is_binary_type(sql_type):
         return render_binary(cn), cn
 
-    if temporal_shape(sql_type) == "timestamp_tz":
-        rendered = render_domain(cn, sql_type)
+    if temporal_shape(sql_type) is not None:
+        rendered = render_temporal(cn, sql_type)
 
         return rendered, rendered if stores_below_microsecond(sql_type) else cn
 
     if is_string_like(sql_type, _is_unsupported):
         return render_text(cn, sql_type), cn
 
-    if not stores_below_microsecond(sql_type):
-        return cn, cn
-
-    rendered = render_domain(cn, sql_type)
-
-    return rendered, rendered
+    return cn, cn
 
 
 def _span_days(low: str, high: str, sql_type: str) -> str:
@@ -1003,11 +998,6 @@ def _ranked_percentiles(
         + f" AS p_{p:02d}"
         for p in keys
     ]
-
-
-def _clock_bound(expr: str, sql_type: str) -> str:
-    # A driver's time of day holds microseconds at most, so a finer one is rendered in SQL.
-    return render_domain(expr, sql_type) if stores_below_microsecond(sql_type) else expr
 
 
 def _utc_reading(expr: str, sql_type: str) -> str:

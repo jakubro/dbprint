@@ -12,7 +12,6 @@ from . import connection as connection_module
 from . import ddl as ddl_module
 from . import introspect as introspect_module
 from . import looks_like as looks_like_module
-from . import normalization as normalization_module
 from . import sketch as sketch_module
 from . import stats as stats_module
 from .connection import (
@@ -46,7 +45,6 @@ class SqliteAdapter(SqlAdapter):
     _stats = stats_module
     _looks_like = looks_like_module
     _sketch = sketch_module
-    _normalization = normalization_module
     _not_connected = SqliteConnectionError
 
     def __init__(
@@ -63,13 +61,24 @@ class SqliteAdapter(SqlAdapter):
         self._connection = Connection(self._params, cursor_factory)
         self._identities = IdentityRegistry(DIALECT)
         self._views: tuple[str, ...] = ()
+        self._rowidless: frozenset[str] = frozenset()
 
     def list_tables(self, include: list[str], exclude: list[str]) -> list[TableMeta]:
         selected = introspect_module.list_tables(self._cursor, include, exclude)
         listed = self._register(selected)
         self._views = tuple(meta.fqn for meta in listed if meta.type == "view")
+        self._rowidless = frozenset(self._views) | introspect_module.without_rowid(self._cursor)
 
         return listed
+
+    def introspect_columns(self, fqn: str) -> list[ColumnMeta]:
+        cursor = self._handle(fqn)
+        identity = self._identity(fqn)
+        columns = introspect_module.columns(cursor, identity)
+        rowid = None if fqn in self._rowidless else introspect_module.rowid_name(cursor, identity)
+        self._identities.attach(fqn, columns, rowid=rowid)
+
+        return columns
 
     def read_columns(self, fqn: str, columns: list[ColumnMeta]) -> list[ColumnMeta]:
         return introspect_module.read_columns(self._handle(fqn), self._identity(fqn), columns)

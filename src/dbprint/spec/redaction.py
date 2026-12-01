@@ -80,6 +80,8 @@ FIELD_ROLES: Mapping[str, RedactionRole] = MappingProxyType(
 
 WITHHELD_UNDER_REDACTION = frozenset(f for f, role in FIELD_ROLES.items() if role == "withheld")
 
+GOVERNED_LITERAL_FIELDS = frozenset(f for f, role in FIELD_ROLES.items() if role == "literal")
+
 # What a diff must never compare across a marker: the literals and everything computed from them.
 NOT_COMPARED_UNDER_REDACTION = frozenset(
     f for f, role in FIELD_ROLES.items() if role in {"literal", "withheld"}
@@ -99,6 +101,26 @@ def is_redacted(column: Mapping[str, Any]) -> bool:
     """Whether a column carries any `redacted` marker (SPEC 2.2.9)."""
 
     return column.get("redacted") is not None
+
+
+def governed_literals(block: Mapping[str, Any]) -> dict[str, list[Any]]:
+    """The literals `block` publishes per governed field (SPEC 2.2.9); an absent field maps to []."""
+
+    values = block.get("values")
+    bounds = block.get("range")
+    percentiles = block.get("percentiles")
+
+    return {
+        "values": [
+            entry["value"] for entry in values or () if isinstance(entry, dict) and "value" in entry
+        ]
+        if isinstance(values, list)
+        else [],
+        "range": [bounds[end] for end in ("min", "max") if end in bounds]
+        if isinstance(bounds, dict)
+        else [],
+        "percentiles": list(percentiles.values()) if isinstance(percentiles, dict) else [],
+    }
 
 
 def apply_redaction_rule(column: dict[str, Any]) -> None:

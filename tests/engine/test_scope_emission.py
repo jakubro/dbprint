@@ -9,10 +9,12 @@ import pytest
 import yaml
 
 from dbprint.adapters import (
+    ColumnMeta,
     ColumnStats,
     MockAdapter,
     MockTable,
     TableScope,
+    UniqueKeyMeta,
     ValueCount,
 )
 from dbprint.adapters.base import RowCountMethod, TableCounts
@@ -30,7 +32,7 @@ from dbprint.engine.orchestrator import (
 )
 from dbprint.engine.yaml_dumper import dump_yaml
 from tests._engine_run import artifact
-from tests._prints import connection_config, quarter_scanned_table
+from tests._prints import connection_config, exact_stats, mock_table, quarter_scanned_table
 
 
 def _enriched() -> dict[str, _EnrichedColumnStats]:
@@ -248,3 +250,128 @@ class TestResolution:
             if scope
             else (filter_, sample) == (None, None)
         )
+
+
+_NO_ROW_FILTER = RuleConfig(
+    profile={"read": {"tables": {"mode": "filter", "filter": "bucket = 99"}}},
+)
+
+
+def _spelled_table(*, scanned: bool, extra_column: bool = False) -> dict[str, MockTable]:
+    table_columns = [
+        ColumnMeta(name="bucket", sql_type="integer", nullable=False, default=None, ordinal=1),
+        ColumnMeta(
+            name="cohort",
+            sql_type="text",
+            nullable=False,
+            default=None,
+            ordinal=2,
+            physical_name="Cohort",
+            collation="und-x-icu",
+        ),
+    ]
+
+    if extra_column:
+        table_columns.append(
+            ColumnMeta(name="plot", sql_type="integer", nullable=True, default=None, ordinal=3),
+        )
+
+    measured = {
+        name: exact_stats(
+            sql_type,
+            10,
+            0.01,
+            values=tuple(ValueCount(value=str(i), count=100) for i in range(10)),
+            values_coverage=1.0,
+            distribution="uniform",
+        )
+        for name, sql_type in (("bucket", "integer"), ("cohort", "text"))
+    }
+
+    return {
+        "public.t": mock_table(
+            "public.t",
+            tuple(table_columns),
+            measured if scanned else {},
+            unique_keys=[UniqueKeyMeta(columns=("bucket",), primary=True)],
+            row_count=1000,
+            rows_scanned=1000 if scanned else 0,
+        ),
+    }
+
+
+def _diff_after(
+    tmp_path: Path,
+    *,
+    baseline_scanned: bool,
+    live_scanned: bool,
+    extra_column: bool = False,
+) -> dict[str, Any]:
+    def engine(scanned: bool, extra: bool) -> Engine:
+        conn = connection_config(
+            output=tmp_path,
+            auto=True,
+            rules=() if scanned else (_NO_ROW_FILTER,),
+        )
+
+        return Engine(
+            MockAdapter(_spelled_table(scanned=scanned, extra_column=extra)),
+            conn,
+            tmp_path,
+        )
+
+    engine(baseline_scanned, False).generate()
+
+    return engine(live_scanned, extra_column).compute_diff().diff
+
+
+def _column_or_statistic_events(diff: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        c
+        for c in diff["changes"]
+        if c["kind"].startswith("column_") or c["kind"] == "statistic_changed"
+    ]
+
+
+class TestAScanThatReadNoRowIsNotATableWithoutColumns:
+    @pytest.mark.parametrize(
+        ("baseline_scanned", "live_scanned"),
+        [
+            pytest.param(False, False, id="empty baseline, empty read"),
+            pytest.param(False, True, id="empty baseline, full read"),
+            pytest.param(True, False, id="full baseline, empty read"),
+        ],
+    )
+    def test_no_column_or_statistic_event_comes_from_the_side_that_read_nothing(
+        self,
+        tmp_path: Path,
+        baseline_scanned: bool,
+        live_scanned: bool,
+    ) -> None:
+        diff = _diff_after(tmp_path, baseline_scanned=baseline_scanned, live_scanned=live_scanned)
+
+        assert _column_or_statistic_events(diff) == []
+
+    def test_an_empty_baseline_and_an_empty_read_leave_the_table_unevaluated(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        diff = _diff_after(tmp_path, baseline_scanned=False, live_scanned=False)
+
+        assert diff["changes"] == []
+        assert (diff["summary"]["unevaluated_tables"], diff["summary"]["tables_modified"]) == (1, 0)
+
+    def test_a_column_added_while_the_live_read_matches_nothing_is_still_reported(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        diff = _diff_after(
+            tmp_path,
+            baseline_scanned=True,
+            live_scanned=False,
+            extra_column=True,
+        )
+
+        assert [(c["kind"], c["column"]) for c in _column_or_statistic_events(diff)] == [
+            ("column_added", "plot"),
+        ]

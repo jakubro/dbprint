@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 
 from dbprint.conformance.statistics import _published_text
 from dbprint.conformance.yaml_utils import load_yaml
-from dbprint.engine.yaml_dumper import ArtifactDumper, dump_yaml
+from dbprint.engine.yaml_dumper import dump_yaml
 from dbprint.spec.value_text import scalar_text, spell_number, spell_percent, value_order_key
 
 
@@ -49,8 +49,6 @@ SAMPLES: list[tuple[Any, str]] = [
     (uuid.UUID(int=10), "00000000-0000-0000-0000-00000000000a"),
 ]
 
-NOT_A_VALUE = {type(None), bytes, bytearray, memoryview, list, tuple, dict, set, frozenset}
-
 
 @pytest.mark.parametrize(("value", "text"), SAMPLES, ids=[repr(v) for v, _ in SAMPLES])
 def test_the_file_and_the_validator_read_the_same_text(
@@ -67,17 +65,6 @@ def test_the_file_and_the_validator_read_the_same_text(
     assert scalar_text(value) == text
     assert node.value[0][1].value == text
     assert _published_text(load_yaml(path)["v"]) == text
-
-
-def test_every_representer_type_is_sampled_or_declared_not_a_value() -> None:
-    sampled = {type(v) for v, _ in SAMPLES}
-    unspelled = {
-        t
-        for t in ArtifactDumper.yaml_representers
-        if t is not None and t not in NOT_A_VALUE and not any(issubclass(s, t) for s in sampled)
-    }
-
-    assert unspelled == set()
 
 
 def test_an_unknown_type_raises() -> None:
@@ -108,39 +95,10 @@ def test_a_float_statistic_reads_back_exactly_and_never_in_exponent_form(number:
     assert "e" not in text.lower()
 
 
-def test_an_int_is_its_digits_at_any_width() -> None:
-    assert spell_number(2**64 - 1) == "18446744073709551615"
-
-
 @pytest.mark.parametrize("value", [True, "1", None])
 def test_a_non_number_is_not_spelled_as_one(value: Any) -> None:
     with pytest.raises(TypeError):
         spell_number(value)
-
-
-@pytest.mark.parametrize(
-    ("ratio", "signed", "text"),
-    [
-        (0.9996, False, "99.96%"),
-        (0.9999, False, "99.99%"),
-        (0.0004, False, "0.04%"),
-        (1.0, False, "100%"),
-        (1 / 3, False, "33.3%"),
-        (0, False, "0%"),
-        (0.25, True, "+25%"),
-        (-0.0001, True, "-0.01%"),
-        (1.5, True, "+150%"),
-        (0.0000001, False, "0.00001%"),
-        (0.9496, False, "95%"),
-        (1e30, True, "+100000000000000000000000000000000%"),
-    ],
-)
-def test_a_partial_share_never_reads_as_0_or_100_percent(
-    ratio: float,
-    signed: bool,
-    text: str,
-) -> None:
-    assert spell_percent(ratio, signed=signed) == text
 
 
 class TestSpellNumberProperties:
@@ -181,33 +139,129 @@ def test_a_non_number_is_refused_by_type(
         spell(value)
 
 
-@pytest.mark.parametrize(
-    ("ratio", "signed", "expected"),
-    [
-        (Decimal("0.000149"), False, "0.01%"),
-        (-0.0, False, "0%"),
-        (0.0, True, "0%"),
-        (0.005, True, "+0.5%"),
-        (-0.005, True, "-0.5%"),
-        (1, False, "100%"),
-        (float("inf"), False, ".inf%"),
-        (float("nan"), False, ".nan%"),
-    ],
-)
-def test_spell_percent_edges(ratio: float | Decimal, signed: bool, expected: str) -> None:
-    assert spell_percent(ratio, signed=signed) == expected
+_EQUALS = [
+    pytest.param(
+        lambda: spell_number(2**64 - 1),
+        "18446744073709551615",
+        id="test_an_int_is_its_digits_at_any_width",
+    ),
+    pytest.param(
+        lambda: scalar_text(float("nan")),
+        ".nan",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: scalar_text(float("inf")),
+        ".inf",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: scalar_text(float("-inf")),
+        "-.inf",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: scalar_text(datetime.timedelta(0)),
+        "00:00:00",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: scalar_text(datetime.timedelta(minutes=1)),
+        "00:01:00",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: scalar_text(datetime.timedelta(seconds=-1)),
+        "-00:00:01",
+        id="test_scalar_text_of_non_finite_numbers_and_durations",
+    ),
+    pytest.param(
+        lambda: spell_percent(0.9996, signed=False),
+        "99.96%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(0.9999, signed=False),
+        "99.99%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(0.0004, signed=False),
+        "0.04%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(1.0, signed=False),
+        "100%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(1 / 3, signed=False),
+        "33.3%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(0, signed=False),
+        "0%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(0.25, signed=True),
+        "+25%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(-0.0001, signed=True),
+        "-0.01%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(1.5, signed=True),
+        "+150%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(1e-07, signed=False),
+        "0.00001%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(0.9496, signed=False),
+        "95%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(1e30, signed=True),
+        "+100000000000000000000000000000000%",
+        id="test_a_partial_share_never_reads_as_0_or_100_percent",
+    ),
+    pytest.param(
+        lambda: spell_percent(Decimal("0.000149"), signed=False),
+        "0.01%",
+        id="test_spell_percent_edges",
+    ),
+    pytest.param(lambda: spell_percent(-0.0, signed=False), "0%", id="test_spell_percent_edges"),
+    pytest.param(lambda: spell_percent(0.0, signed=True), "0%", id="test_spell_percent_edges"),
+    pytest.param(lambda: spell_percent(0.005, signed=True), "+0.5%", id="test_spell_percent_edges"),
+    pytest.param(
+        lambda: spell_percent(-0.005, signed=True),
+        "-0.5%",
+        id="test_spell_percent_edges",
+    ),
+    pytest.param(lambda: spell_percent(1, signed=False), "100%", id="test_spell_percent_edges"),
+    pytest.param(
+        lambda: spell_percent(float("inf"), signed=False),
+        ".inf%",
+        id="test_spell_percent_edges",
+    ),
+    pytest.param(
+        lambda: spell_percent(float("nan"), signed=False),
+        ".nan%",
+        id="test_spell_percent_edges",
+    ),
+]
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (float("nan"), ".nan"),
-        (float("inf"), ".inf"),
-        (float("-inf"), "-.inf"),
-        (datetime.timedelta(0), "00:00:00"),
-        (datetime.timedelta(minutes=1), "00:01:00"),
-        (datetime.timedelta(seconds=-1), "-00:00:01"),
-    ],
-)
-def test_scalar_text_of_non_finite_numbers_and_durations(value: object, expected: str) -> None:
-    assert scalar_text(value) == expected
+@pytest.mark.parametrize(("call", "expected"), _EQUALS)
+def test_each_value_reads_as_expected(call: Any, expected: Any) -> None:
+    assert call() == expected

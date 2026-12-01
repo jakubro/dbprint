@@ -32,16 +32,16 @@ from dbprint.adapters import (
 )
 from dbprint.adapters.base import PartStats
 from dbprint.adapters.mock import MockParts
-
-
-# UUIDs render at a fixed width, so every uuid-typed column's length summary is a constant.
-_UUID_LENGTH = Length(min=36, max=36, avg=36.0, p95=36.0)
 from dbprint.cli.main import main
 from dbprint.config import ConnectionConfig
 from dbprint.spec.artifacts import MANIFEST_ANNOTATIONS_FILENAME, MANIFEST_FILENAME
 from tests._cli import credential_env, patch_registry
 from tests._engine_run import conformance_errors
 from tests._prints import columns, mock_table
+
+
+# UUIDs render at a fixed width, so every uuid-typed column's length summary is a constant.
+_UUID_LENGTH = Length(min=36, max=36, avg=36.0, p95=36.0)
 
 
 CONN_NAME = "primary"
@@ -60,6 +60,8 @@ SCOPED_COMPLETE_LIST_COLUMN = "stage"
 SCOPED_PART_COLUMN = "attrs"
 SCOPED_PART_PATH = ".stage"
 SCOPED_LATEST_COLUMN = "updated_at"
+SCOPED_BOOLEAN_COLUMN = "germinated"
+SCOPED_ALL_NULL_COLUMN = "retired_note"
 # Its P1/P99 sit inside its min/max, so labelling them the range would hide both tails.
 PERCENTILE_INSIDE_RANGE_COLUMN = "updated_at"
 TRUNCATED_FK_COLUMN = "cultivar_id"
@@ -67,7 +69,8 @@ TRUNCATED_FK_COVERAGE = 0.4
 FK_TARGET_TABLE = "public.cultivar"
 UNEVALUATED_TABLE = "public.active_curators"
 EMPTY_COLUMNS_TABLE = "public.empty_scan"
-APPROXIMATE_ROW_COUNT_TABLE = "public.batch"
+EMPTY_COLUMNS_NOTE_COLUMN = "rank"
+EMPTY_COLUMNS_NOTE = "the botanical rank the accession was filed under"
 APPROXIMATE_ROW_COUNT = 40_000
 INCOMPLETE_GRAIN_TABLE = "public.wide_lookup"
 DECLARED_MISSING_TABLE = "public.dropped_statistics"
@@ -235,6 +238,8 @@ def _fixture_tables() -> dict[str, MockTable]:
             ("stage", "text"),
             ("updated_at", "timestamp with time zone"),
             ("attrs", "jsonb"),
+            (SCOPED_BOOLEAN_COLUMN, "boolean"),
+            (SCOPED_ALL_NULL_COLUMN, "text", True),
         ),
         {
             "id": ColumnStats(
@@ -345,11 +350,38 @@ def _fixture_tables() -> dict[str, MockTable]:
                 cardinality_ratio=0.008,
                 cardinality_method="exact",
             ),
+            SCOPED_BOOLEAN_COLUMN: ColumnStats(
+                sql_type="boolean",
+                nullable=False,
+                null_count=0,
+                null_rate=0.0,
+                cardinality=1,
+                cardinality_ratio=0.004,
+                cardinality_method="exact",
+                values=(ValueCount(value=False, count=SCOPED_ROWS_SCANNED),),
+                values_coverage=1.0,
+            ),
+            SCOPED_ALL_NULL_COLUMN: ColumnStats(
+                sql_type="text",
+                nullable=True,
+                null_count=SCOPED_ROWS_SCANNED,
+                null_rate=1.0,
+                cardinality=0,
+                cardinality_ratio=0.0,
+                cardinality_method="exact",
+                values=(),
+                values_coverage=1.0,
+            ),
         },
         ddl="CREATE TABLE public.sowing_trial (id uuid PRIMARY KEY, cultivar_id uuid, "
         "email text, matures_at timestamp with time zone, stage text, "
-        "updated_at timestamp with time zone, attrs jsonb);\n",
+        "updated_at timestamp with time zone, attrs jsonb, germinated boolean, "
+        "retired_note text);\n",
         parts={SCOPED_PART_COLUMN: _scoped_stage_part()},
+        null_patterns=NullPatterns(
+            patterns=(NullPattern(columns=(SCOPED_ALL_NULL_COLUMN,), count=SCOPED_ROWS_SCANNED),),
+            coverage=1.0,
+        ),
         relationships=[
             ForeignKeyMeta(
                 column=("cultivar_id",),
@@ -846,6 +878,18 @@ def _write_rejected_field(print_root: Path) -> None:
     )
 
 
+def _write_empty_scan_note(print_root: Path) -> None:
+    table_dir = print_root / Path(*EMPTY_COLUMNS_TABLE.split("."))
+    (table_dir / "statistics.annotations.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "format_version": 1,
+                "columns": {EMPTY_COLUMNS_NOTE_COLUMN: {"note": EMPTY_COLUMNS_NOTE}},
+            },
+        ),
+    )
+
+
 def _write_description(print_root: Path) -> None:
     (print_root / Path(*DOCUMENTED_TABLE.split(".")) / "description.md").write_text(DESCRIPTION)
 
@@ -921,6 +965,7 @@ def build(project_dir: Path) -> AdversarialPrint:
             assert first.exit_code == 3, first.output
             _write_rejected_field(project_dir / "prints" / CONN_NAME)
             _write_unshown_value_note(project_dir / "prints" / CONN_NAME)
+            _write_empty_scan_note(project_dir / "prints" / CONN_NAME)
             _write_description(project_dir / "prints" / CONN_NAME)
 
             second = runner.invoke(main, ["generate", "--no-tui"])

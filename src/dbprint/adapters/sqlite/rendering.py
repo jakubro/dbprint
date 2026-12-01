@@ -51,6 +51,14 @@ def render_value(expr: str, sql_type: str) -> str:
     return f"CASE WHEN TYPEOF({expr}) = 'blob' THEN LOWER(HEX({expr})) ELSE {expr} END"
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` unchanged: SQLite stores a date as the text it is written as."""
+
+    del sql_type
+
+    return expr
+
+
 def render_binary(expr: str) -> str:
     """A binary value as SPEC 2.2.4 spells it: lowercase hex, no prefix."""
 

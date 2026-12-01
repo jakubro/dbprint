@@ -10,10 +10,11 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from dbprint.spec.classification import is_temporal_type
 from . import stats
 from .connection import DIALECT, exec_query
 from .introspect import reltuples_estimate
-from .rendering import render_operand, render_text
+from .rendering import render_operand, render_temporal, render_text
 from .. import statements
 from ..base import TableScope, is_string_like
 from ..identifiers import Identity, quote
@@ -105,6 +106,8 @@ def _distinct(
     selected = (
         render_text(quoted_col, sql_type)
         if sql_type is not None and is_string_like(sql_type, stats._is_unsupported)
+        else render_temporal(quoted_col, sql_type)
+        if sql_type is not None and is_temporal_type(sql_type)
         else render_operand(quoted_col, sql_type)
         if sql_type is not None
         else quoted_col

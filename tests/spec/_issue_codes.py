@@ -1,7 +1,4 @@
-"""Every conformance code the validator can emit, extracted from `conformance/*.py` itself.
-
-Shared by the SPEC 6.3 catalog guard and the conformance index guard, so neither can drift.
-"""
+"""Every conformance code the validator can emit, extracted from `conformance/*.py` itself."""
 
 from __future__ import annotations
 

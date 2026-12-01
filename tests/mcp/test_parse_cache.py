@@ -100,22 +100,6 @@ def test_a_deleted_file_fails_as_an_uncached_server_does(primary_conn: Connectio
     assert (cached.value.code, cached.value.detail) == (fresh.value.code, fresh.value.detail)
 
 
-def test_a_fixed_file_is_read_without_a_restart(primary_conn: ConnectionConfig) -> None:
-    state = _served(primary_conn)
-    path = _statistics(primary_conn)
-    good = path.read_text(encoding="utf-8")
-    path.write_text("columns: [unclosed\n", encoding="utf-8")
-
-    with pytest.raises(McpError) as corrupt:
-        _value_resolution(state)
-
-    path.write_text(good, encoding="utf-8")
-    fixed = _value_resolution(state)
-
-    assert str(path) in corrupt.value.detail
-    assert fixed["column"] == "seed_count"
-
-
 def test_no_tool_or_resource_mutates_a_cached_document(primary_conn: ConnectionConfig) -> None:
     state = _served(primary_conn)
 
@@ -179,3 +163,19 @@ def _replace_keeping_mtime(path: Path, text: str, *, same_size: bool) -> None:
     staged.write_text(text, encoding="utf-8")
     os.replace(staged, path)
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def test_a_fixed_file_is_read_without_a_restart(primary_conn: ConnectionConfig) -> None:
+    state = _served(primary_conn)
+    path = _statistics(primary_conn)
+    good = path.read_text(encoding="utf-8")
+    path.write_text("columns: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(McpError) as corrupt:
+        _value_resolution(state)
+
+    path.write_text(good, encoding="utf-8")
+    fixed = _value_resolution(state)
+
+    assert str(path) in corrupt.value.detail
+    assert fixed["column"] == "seed_count"

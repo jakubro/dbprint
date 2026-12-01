@@ -127,6 +127,15 @@ def render_domain(expr: str, sql_type: str) -> str:
             assert_never(shape)
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` as SPEC 2.2.4 writes a listed temporal value, exactly as `range` writes it."""
+
+    if temporal_shape(sql_type) is None:
+        return expr
+
+    return render_domain(expr, sql_type)
+
+
 def day_span(low: str, high: str, sql_type: str) -> str:
     """Whole days from `low` to `high` (SPEC 2.2.4), to the nanosecond where the type stores one."""
 

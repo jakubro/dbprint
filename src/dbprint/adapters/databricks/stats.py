@@ -30,6 +30,7 @@ from .rendering import (
     render_binary,
     render_domain,
     render_operand,
+    render_temporal,
     render_text,
     stores_below_microsecond,
     sum_expression,
@@ -271,7 +272,6 @@ DOCUMENTS = DocumentReads(
     type_of=_document_kind,
     null_name="VOID",
     general="VARIANT",
-    object_name="OBJECT",
     array_name="ARRAY",
     key_sql_type="STRING",
     names=frozenset({"variant", "object", "array"}),
@@ -583,8 +583,8 @@ def _fetch_value_list(
 
     if is_binary_type(col.classified_type):
         select_expr = render_binary(cn)
-    elif temporal_shape(col.classified_type) == "timestamp_tz" or fine:
-        select_expr = render_domain(cn, col.classified_type)
+    elif temporal_shape(col.classified_type) is not None:
+        select_expr = render_temporal(cn, col.classified_type)
     elif is_string_like(col.classified_type, _is_unsupported):
         select_expr = render_text(cn, col.classified_type)
 
@@ -759,7 +759,7 @@ def _fetch_temporal_block(
     span_raw = row[2]
     quantized_count = int(row[3 + len(keys)]) if day_aligned else None
 
-    span_days = int(span_raw) if span_raw is not None else 0
+    span_days = int(span_raw) if span_raw is not None else None
     rng = Range(
         min=measured_value(row[0], "range.min"),
         max=measured_value(row[1], "range.max"),

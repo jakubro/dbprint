@@ -1445,19 +1445,6 @@ class TestFkTargetMap:
         assert fk_target_map(None) == {}
 
 
-INFERRED_EDGE_RELATIONSHIPS: dict[str, object] = {
-    "refers_to": [
-        {
-            "column": ["garden_id"],
-            "target_table": "public.garden",
-            "target_column": ["garden_code"],
-            "detection": "inferred",
-        },
-    ],
-    "referenced_by": [],
-}
-
-
 class TestStructured:
     def test_json_single_table_is_object(self, tmp_path: Path) -> None:
         print_root = _seed_print(tmp_path)
@@ -2437,24 +2424,6 @@ class TestQueryPurpose:
         assert payload["values"]["rank"]["coverage_statement"] == "the list is the whole domain"
         assert "statistics" not in payload
         assert "relationships" not in payload
-
-
-def _seed_print_with_a_spelling_group(tmp_path: Path) -> Path:
-    """`rank`'s three values become four entries, two of them one category."""
-
-    print_root = _seed_print(tmp_path)
-    stats_path = print_root / "herbarium" / "public" / "collector" / "statistics.yaml"
-    stats = yaml.safe_load(stats_path.read_text())
-    stats["columns"]["rank"]["values"] = [
-        {"value": "trainee", "count": 60},
-        {"value": "certified", "count": 25},
-        {"value": "senior", "count": 10},
-        {"value": "Certified", "count": 5, "spelling_of": "certified"},
-    ]
-    stats["columns"]["rank"]["cardinality"] = 4
-    stats_path.write_text(yaml.safe_dump(stats))
-
-    return print_root
 
 
 def _incoming(table: str, column: str = "herbarium_id", **extra: Any) -> dict[str, Any]:

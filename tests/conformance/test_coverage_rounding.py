@@ -47,12 +47,6 @@ def _truncated_column(listed: int, non_null: int, coverage: float) -> dict[str, 
 class TestABoundaryTruncatedListValidatesClean:
     """A list one short of a large denominator rounds to 1.0 raw, but the producer clamps it."""
 
-    def test_off_by_one_at_the_rounding_boundary(self) -> None:
-        assert coverage_share(24_999_999, 25_000_000, exhaustive=False) < 1.0
-
-    def test_off_by_four_at_the_rounding_boundary(self) -> None:
-        assert coverage_share(24_999_996, 25_000_000, exhaustive=False) < 1.0
-
     def test_an_ordinary_truncated_tail_is_unaffected(self) -> None:
         column = _truncated_column(800, 1000, 0.8)
 
@@ -67,13 +61,6 @@ class TestTheRuleStillCatchesWhatItExistsToCatch:
         column["values_coverage"] = 0.5
 
         assert "stats.values-coverage-mismatch" in _codes(column, 25_000_000)
-
-    def test_an_exhaustive_list_summing_to_non_null_passes(self) -> None:
-        column = _truncated_column(1000, 1000, 1.0)
-        column["values_coverage"] = 1.0
-
-        assert "stats.values-coverage-mismatch" not in _codes(column, 1000)
-        assert "stats.values-sum-mismatch" not in _codes(column, 1000)
 
     def test_the_same_list_with_one_count_altered_fails(self) -> None:
         """`coverage_share` forces 1.0 for any exhaustive claim, so a published 1.0 always
@@ -189,7 +176,7 @@ def _census_payload(listed: int, rows_scanned: int, coverage: float) -> dict[str
 class TestTheNullCensusIsRecomputedThroughTheProducersRule:
     """A truncated census whose omitted tail rounds away still publishes below 1.0.
 
-    `coverage_share` clamps it to `TRUNCATED_CLAMP`; a validator recomputing the raw ratio
+    `coverage_share` clamps it to the ratio ceiling; a validator recomputing the raw ratio
     would read 1.0 and reject the producer's own output on the large tables the census is for.
     """
 

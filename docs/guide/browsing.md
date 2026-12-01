@@ -77,8 +77,8 @@ No query was issued, so the columns carry only catalog facts:
 A table read over part of its rows — a `sample` or a `filter` — describes the rows scanned, not the table:
 
 - The rows card shows the scanned count and its share of the table's row count, with the sample or filter that narrowed it.
-- Every claim one unread row could falsify carries `over the rows scanned`: the data-through card's secondary line, a complete value list's `covered` line, a candidate key, and a freshness verdict.
-- Counts, ratios, percentiles and bounds carry no clause of their own; the rows card already names their population.
+- Every claim one unread row could falsify carries `over the rows scanned`: the data-through card's secondary line, a complete value list's `covered` line, a candidate key, and a freshness verdict. In the context panel and the parts rows it also carries the Notes facts that state a zero, a share of `100%`, a property of every value or a member of a closed list, such as `true: 0`, `nulls: 100%` and `OBJECT: 850`.
+- Counts, ratios, percentiles and bounds carry no clause of their own unless they state a zero or every row; the rows card already names their population.
 
 ## When a route fails to build
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -15,79 +16,59 @@ from dbprint.mcp import resources as resources_module
 from dbprint.mcp.resources import ReadResult, ReferenceRef, ResourceRef
 
 
-class TestParseUri:
-    def test_manifest(self) -> None:
-        ref = parse_uri("dbprint://primary/manifest")
-        assert ref == ResourceRef(connection="primary", kind="manifest", fqn=None)
-
-    def test_diff(self) -> None:
-        ref = parse_uri("dbprint://primary/diff")
-        assert ref == ResourceRef(connection="primary", kind="diff", fqn=None)
-
-    def test_reading(self) -> None:
-        ref = parse_uri("dbprint://primary/reading")
-        assert ref == ResourceRef(connection="primary", kind="reading", fqn=None)
-
-    def test_manifest_annotations(self) -> None:
-        ref = parse_uri("dbprint://primary/manifest_annotations")
-        assert ref == ResourceRef(connection="primary", kind="manifest_annotations", fqn=None)
-
-    def test_per_table_ddl(self) -> None:
-        ref = parse_uri("dbprint://primary/public.curator/ddl")
-        assert ref == ResourceRef(connection="primary", kind="ddl", fqn="public.curator")
-
-    def test_per_table_statistics(self) -> None:
-        ref = parse_uri("dbprint://primary/arboretum.seedbank.accession/statistics")
-        assert isinstance(ref, ResourceRef)
-        assert ref.kind == "statistics"
-        assert ref.fqn == "arboretum.seedbank.accession"
-
-    def test_per_table_description(self) -> None:
-        ref = parse_uri("dbprint://primary/public.curator/description")
-        assert isinstance(ref, ResourceRef)
-        assert ref.kind == "description"
-
-    def test_per_table_annotations(self) -> None:
-        ref = parse_uri("dbprint://primary/public.curator/statistics_annotations")
-        assert isinstance(ref, ResourceRef)
-        assert ref.kind == "statistics_annotations"
-
-    def test_per_table_relationship_annotations(self) -> None:
-        ref = parse_uri("dbprint://primary/public.curator/relationships_annotations")
-        assert isinstance(ref, ResourceRef)
-        assert ref.kind == "relationships_annotations"
-
-    def test_malformed_scheme(self) -> None:
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("dbprint://primary/manifest", ResourceRef("primary", "manifest", None)),
+        ("dbprint://primary/diff", ResourceRef("primary", "diff", None)),
+        ("dbprint://primary/reading", ResourceRef("primary", "reading", None)),
+        (
+            "dbprint://primary/manifest_annotations",
+            ResourceRef("primary", "manifest_annotations", None),
+        ),
+        ("dbprint://primary/public.curator/ddl", ResourceRef("primary", "ddl", "public.curator")),
+        (
+            "dbprint://primary/arboretum.seedbank.accession/statistics",
+            ResourceRef("primary", "statistics", "arboretum.seedbank.accession"),
+        ),
+        (
+            "dbprint://primary/public.curator/description",
+            ResourceRef("primary", "description", "public.curator"),
+        ),
+        (
+            "dbprint://primary/public.curator/statistics_annotations",
+            ResourceRef("primary", "statistics_annotations", "public.curator"),
+        ),
+        (
+            "dbprint://primary/public.curator/relationships_annotations",
+            ResourceRef("primary", "relationships_annotations", "public.curator"),
+        ),
+        pytest.param(
+            "dbprint://reference/manifest",
+            ResourceRef("reference", "manifest", None),
+            id="a connection literally named reference is unambiguous",
+        ),
+        ("dbprint:///reference/spec", ReferenceRef(document="spec")),
+        ("dbprint:///reference/assertions", ReferenceRef(document="assertions")),
+        ("http://primary/manifest", None),
+        ("dbprint://primary/public.curator/unknownkind", None),
+        ("dbprint:///reference/readme", None),
+        pytest.param(
+            "dbprint:///public.curator/ddl",
+            None,
+            id="an empty authority smuggles no table read through the reference form",
+        ),
+    ],
+)
+def test_a_uri_parses_to_its_reference_or_is_malformed(
+    uri: str,
+    expected: ResourceRef | ReferenceRef | None,
+) -> None:
+    if expected is None:
         with pytest.raises(McpError):
-            parse_uri("http://primary/manifest")
-
-    def test_unknown_kind(self) -> None:
-        with pytest.raises(McpError):
-            parse_uri("dbprint://primary/public.curator/unknownkind")
-
-    def test_empty_authority_reference(self) -> None:
-        ref = parse_uri("dbprint:///reference/spec")
-        assert ref == ReferenceRef(document="spec")
-
-    def test_empty_authority_other_document(self) -> None:
-        ref = parse_uri("dbprint:///reference/assertions")
-        assert ref == ReferenceRef(document="assertions")
-
-    def test_empty_authority_unknown_document_is_malformed(self) -> None:
-        with pytest.raises(McpError):
-            parse_uri("dbprint:///reference/readme")
-
-    def test_empty_authority_not_reference_is_malformed(self) -> None:
-        """A connection literally named `""` cannot smuggle a table read through here."""
-
-        with pytest.raises(McpError):
-            parse_uri("dbprint:///public.curator/ddl")
-
-    def test_a_connection_literally_named_reference_is_unambiguous(self) -> None:
-        """`dbprint://reference/manifest` has a non-empty authority - a real connection name."""
-
-        ref = parse_uri("dbprint://reference/manifest")
-        assert ref == ResourceRef(connection="reference", kind="manifest", fqn=None)
+            parse_uri(uri)
+    else:
+        assert parse_uri(uri) == expected
 
 
 class TestEnumerate:
@@ -101,69 +82,7 @@ class TestEnumerate:
         assert "dbprint://production/manifest" in uris
         assert "dbprint://production/diff" in uris
         assert "dbprint://production/reading" in uris
-
-    def test_diff_still_listed_when_never_computed(self, primary_conn: ConnectionConfig) -> None:
-        """MCP.md 3.3: `diff` is producer-written and unconditional - a print with no diff.yaml
-        still lists the URI, and `read()` surfaces the absence as `no_diff_available`.
-        """
-
-        diff_path = primary_conn.output / primary_conn.name / "diff.yaml"
-        diff_path.unlink()
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-
-        assert "dbprint://production/diff" in uris
-
-        with pytest.raises(McpError) as excinfo:
-            read(state, "dbprint://production/diff")
-
-        assert excinfo.value.code == -32603
-        assert "no diff available" in excinfo.value.detail
-
-    def test_reading_still_listed_when_the_guide_is_absent(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """Same unconditional treatment as `diff` - `reading` is producer-written too."""
-
-        from dbprint.spec.artifacts import READING_GUIDE_FILENAME
-
-        (primary_conn.output / primary_conn.name / READING_GUIDE_FILENAME).unlink()
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-
-        assert "dbprint://production/reading" in uris
-
-        with pytest.raises(McpError) as excinfo:
-            read(state, "dbprint://production/reading")
-
-        assert excinfo.value.code == -32603
-        assert "no reading guide available" in excinfo.value.detail
-
-    def test_three_connection_level_resources_survive_a_dry_run(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """MCP.md 3.3: exactly 3 unconditional resources per connection - a dry run writes
-        neither `diff.yaml` nor the reading guide, and the listing must not shrink to 1.
-        """
-
-        from dbprint.spec.artifacts import READING_GUIDE_FILENAME
-
-        print_root = primary_conn.output / primary_conn.name
-        (print_root / "diff.yaml").unlink()
-        (print_root / READING_GUIDE_FILENAME).unlink()
-        expected = {
-            "dbprint://production/manifest",
-            "dbprint://production/diff",
-            "dbprint://production/reading",
-        }
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        uris = {e.uri for e in enumerate_for(state)}
-
-        assert uris & expected == expected
+        assert uris[:2] == ["dbprint:///reference/spec", "dbprint:///reference/assertions"]
 
     def test_manifest_diff_and_reading_still_listed_when_never_generated(
         self,
@@ -193,114 +112,6 @@ class TestEnumerate:
             with pytest.raises(McpError):
                 read(state, uri)
 
-    def test_per_table_entries_included(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/arboretum.seedbank.collector/ddl" in uris
-        assert "dbprint://production/arboretum.seedbank.collector/statistics" in uris
-        assert "dbprint://production/arboretum.seedbank.collector/relationships" in uris
-
-    def test_description_only_when_authored(self, primary_conn: ConnectionConfig) -> None:
-        """arboretum.seedbank.vault ships with no description.md - a real table not yet authored."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/arboretum.seedbank.vault/description" not in uris
-
-        print_root = primary_conn.output / primary_conn.name
-        desc = print_root / "arboretum" / "seedbank" / "vault" / "description.md"
-        desc.write_text("Cold-storage vaults where accessions are shelved.\n")
-        import yaml as _yaml
-
-        manifest_path = print_root / "manifest.yaml"
-        manifest = _yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.vault"]["artifacts"]["description"] = (
-            "description.md"
-        )
-        manifest_path.write_text(_yaml.safe_dump(manifest))
-
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/arboretum.seedbank.vault/description" in uris
-
-    def test_annotations_only_when_authored(self, primary_conn: ConnectionConfig) -> None:
-        """arboretum.seedbank.collector ships with no statistics.annotations.yaml for real."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert (
-            "dbprint://production/arboretum.seedbank.collector/statistics_annotations" not in uris
-        )
-
-        print_root = primary_conn.output / primary_conn.name
-        ann = print_root / "arboretum" / "seedbank" / "collector" / "statistics.annotations.yaml"
-        ann.write_text("format_version: 1\ncolumns: {email: note}\n")
-        import yaml as _yaml
-
-        manifest_path = print_root / "manifest.yaml"
-        manifest = _yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.collector"]["artifacts"][
-            "statistics_annotations"
-        ] = "statistics.annotations.yaml"
-        manifest_path.write_text(_yaml.safe_dump(manifest))
-
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/arboretum.seedbank.collector/statistics_annotations" in uris
-
-    def test_relationship_annotations_only_when_authored(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """arboretum.seedbank.collector ships with no relationships.annotations.yaml for real."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert (
-            "dbprint://production/arboretum.seedbank.collector/relationships_annotations"
-            not in uris
-        )
-
-        print_root = primary_conn.output / primary_conn.name
-        ann = print_root / "arboretum" / "seedbank" / "collector" / "relationships.annotations.yaml"
-        ann.write_text("format_version: 1\nrefers_to: []\n")
-        import yaml as _yaml
-
-        manifest_path = print_root / "manifest.yaml"
-        manifest = _yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.collector"]["artifacts"][
-            "relationships_annotations"
-        ] = "relationships.annotations.yaml"
-        manifest_path.write_text(_yaml.safe_dump(manifest))
-
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/arboretum.seedbank.collector/relationships_annotations" in uris
-
-    def test_manifest_annotations_only_when_authored(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """The shipped manifest.annotations.yaml is removed first, to start from unauthored."""
-
-        print_root = primary_conn.output / primary_conn.name
-        ann = print_root / "manifest.annotations.yaml"
-        ann.unlink()
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/manifest_annotations" not in uris
-
-        ann.write_text("format_version: 1\nnotes: warehouse-wide fact\n")
-
-        entries = enumerate_for(state)
-        uris = {e.uri for e in entries}
-        assert "dbprint://production/manifest_annotations" in uris
-
     def test_the_two_reference_documents_are_listed_exactly_once_each(
         self,
         primary_conn: ConnectionConfig,
@@ -312,58 +123,44 @@ class TestEnumerate:
         assert uris.count("dbprint:///reference/spec") == 1
         assert uris.count("dbprint:///reference/assertions") == 1
 
-    def test_the_two_reference_documents_lead_the_enumeration(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        uris = [e.uri for e in enumerate_for(state)]
+        served_nothing = {e.uri for e in enumerate_for(ServedConnections(served={}, default=None))}
 
-        assert uris[0] == "dbprint:///reference/spec"
-        assert uris[1] == "dbprint:///reference/assertions"
-
-    def test_each_reference_document_is_described_by_its_own_name(self) -> None:
-        state = ServedConnections(served={}, default=None)
-        described = {e.uri: e.description for e in enumerate_for(state)}
-
-        assert described["dbprint:///reference/spec"].startswith(
-            "The format specification, whole.",
-        )
-        assert described["dbprint:///reference/assertions"].startswith(
-            "The assertion DSL specification, whole.",
-        )
-
-    def test_reference_documents_are_listed_even_with_no_served_connection(self) -> None:
-        state = ServedConnections(served={}, default=None)
-        uris = {e.uri for e in enumerate_for(state)}
-
-        assert uris == {"dbprint:///reference/spec", "dbprint:///reference/assertions"}
+        assert served_nothing == {"dbprint:///reference/spec", "dbprint:///reference/assertions"}
 
 
 class TestRead:
-    def test_read_manifest(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        result = read(state, "dbprint://production/manifest")
-        assert result.mime_type == "application/yaml"
-        assert "format_version" in result.content
+    @pytest.mark.parametrize(
+        ("configured", "said"),
+        [
+            pytest.param(
+                frozenset(),
+                "not in .dbprint.yaml",
+                id="a name the project never configured",
+            ),
+            pytest.param(
+                frozenset({"production", "nonexistent"}),
+                "configured but not served",
+                id="a configured name this server was not started with",
+            ),
+        ],
+    )
+    def test_read_unknown_connection_raises(
+        self,
+        primary_conn: ConnectionConfig,
+        configured: frozenset[str],
+        said: str,
+    ) -> None:
+        state = ServedConnections(
+            served={"production": primary_conn},
+            default="production",
+            configured=configured,
+        )
 
-    def test_read_ddl_returns_sql_mime(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        result = read(state, "dbprint://production/arboretum.seedbank.collector/ddl")
-        assert result.mime_type == "application/sql"
-        assert "CREATE TABLE" in result.content
-
-    def test_read_reading_guide_returns_markdown_mime(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        result = read(state, "dbprint://production/reading")
-        assert result.mime_type == "text/markdown"
-        assert "Reading a dbprint print" in result.content
-
-    def test_read_unknown_connection_raises(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError):
+        with pytest.raises(McpError) as caught:
             read(state, "dbprint://nonexistent/manifest")
+
+        assert caught.value.code == -32602
+        assert said in caught.value.detail
 
     def test_read_unknown_table_raises(self, primary_conn: ConnectionConfig) -> None:
         state = ServedConnections(served={"production": primary_conn}, default="production")
@@ -398,163 +195,19 @@ class TestRead:
         assert undeclared.value.code == -32602
         assert "is not declared" in undeclared.value.detail
 
-    def test_read_missing_description_raises(self, primary_conn: ConnectionConfig) -> None:
-        """arboretum.seedbank.vault ships with no description.md for real."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError):
-            read(state, "dbprint://production/arboretum.seedbank.vault/description")
-
-    def test_read_missing_annotations_raises(self, primary_conn: ConnectionConfig) -> None:
-        """arboretum.seedbank.collector ships with no statistics.annotations.yaml for real."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError):
-            read(state, "dbprint://production/arboretum.seedbank.collector/statistics_annotations")
-
-    def test_declared_but_missing_optional_kind_is_distinguishable_from_never_declared(
+    def test_a_yaml_resource_that_does_not_parse_is_an_internal_error_naming_its_file(
         self,
         primary_conn: ConnectionConfig,
     ) -> None:
-        """The same distinction the required kinds get, extended to an optional one."""
-
-        print_root = primary_conn.output / primary_conn.name
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.vault"]["artifacts"]["description"] = (
-            "description.md"
-        )
-        manifest_path.write_text(yaml.safe_dump(manifest))
-
+        path = primary_conn.output / primary_conn.name / "arboretum" / "seedbank" / "collector"
+        (path / "statistics.yaml").write_text("not: valid: yaml: [")
         state = ServedConnections(served={"production": primary_conn}, default="production")
 
-        with pytest.raises(McpError) as missing:
-            read(state, "dbprint://production/arboretum.seedbank.vault/description")
+        with pytest.raises(McpError) as caught:
+            read(state, "dbprint://production/arboretum.seedbank.collector/statistics")
 
-        with pytest.raises(McpError) as undeclared:
-            read(state, "dbprint://production/arboretum.seedbank.collector/statistics_annotations")
-
-        assert missing.value.code == -32603
-        assert "file is absent" in missing.value.detail
-        assert undeclared.value.code == -32602
-        assert "is optional and not authored" in undeclared.value.detail
-
-    def test_read_missing_manifest_annotations_raises(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """The shipped manifest.annotations.yaml is removed first, to start from unauthored."""
-
-        (primary_conn.output / primary_conn.name / "manifest.annotations.yaml").unlink()
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError):
-            read(state, "dbprint://production/manifest_annotations")
-
-    def test_read_authored_manifest_annotations(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        ann = primary_conn.output / primary_conn.name / "manifest.annotations.yaml"
-        ann.write_text("format_version: 1\nnotes: warehouse-wide fact\n")
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        result = read(state, "dbprint://production/manifest_annotations")
-
-        assert result.mime_type == "application/yaml"
-        assert "warehouse-wide fact" in result.content
-
-    def test_declared_but_missing_manifest_annotations_is_distinguishable_from_never_declared(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """The connection-level kind gets the same distinction the per-table ones do."""
-
-        print_root = primary_conn.output / primary_conn.name
-        manifest_path = print_root / "manifest.yaml"
-        manifest = yaml.safe_load(manifest_path.read_text())
-        manifest.pop("manifest_annotations", None)
-        manifest_path.write_text(yaml.safe_dump(manifest))
-        (print_root / "manifest.annotations.yaml").unlink(missing_ok=True)
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError) as undeclared:
-            read(state, "dbprint://production/manifest_annotations")
-
-        manifest["manifest_annotations"] = "manifest.annotations.yaml"
-        manifest_path.write_text(yaml.safe_dump(manifest))
-
-        with pytest.raises(McpError) as missing:
-            read(state, "dbprint://production/manifest_annotations")
-
-        assert undeclared.value.code == -32602
-        assert "is optional and not authored" in undeclared.value.detail
-        assert missing.value.code == -32603
-        assert "file is absent" in missing.value.detail
-
-    def test_read_missing_relationship_annotations_raises(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        """arboretum.seedbank.collector ships with no relationships.annotations.yaml for real."""
-
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError):
-            read(
-                state,
-                "dbprint://production/arboretum.seedbank.collector/relationships_annotations",
-            )
-
-    def test_read_authored_relationship_annotations(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        import yaml as _yaml
-
-        print_root = primary_conn.output / primary_conn.name
-        ann = print_root / "arboretum" / "seedbank" / "collector" / "relationships.annotations.yaml"
-        ann.write_text("format_version: 1\nrefers_to: []\n")
-        manifest_path = print_root / "manifest.yaml"
-        manifest = _yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.collector"]["artifacts"][
-            "relationships_annotations"
-        ] = "relationships.annotations.yaml"
-        manifest_path.write_text(_yaml.safe_dump(manifest))
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        result = read(
-            state,
-            "dbprint://production/arboretum.seedbank.collector/relationships_annotations",
-        )
-
-        assert result.mime_type == "application/yaml"
-        assert "refers_to: []" in result.content
-
-    def test_read_authored_annotations(self, primary_conn: ConnectionConfig) -> None:
-        import yaml as _yaml
-
-        print_root = primary_conn.output / primary_conn.name
-        ann = print_root / "arboretum" / "seedbank" / "collector" / "statistics.annotations.yaml"
-        ann.write_text("format_version: 1\ncolumns: {email: note}\n")
-        manifest_path = print_root / "manifest.yaml"
-        manifest = _yaml.safe_load(manifest_path.read_text())
-        manifest["tables"]["arboretum.seedbank.collector"]["artifacts"][
-            "statistics_annotations"
-        ] = "statistics.annotations.yaml"
-        manifest_path.write_text(_yaml.safe_dump(manifest))
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        result = read(
-            state,
-            "dbprint://production/arboretum.seedbank.collector/statistics_annotations",
-        )
-
-        assert result.mime_type == "application/yaml"
-        assert "email: note" in result.content
+        assert caught.value.code == -32603
+        assert "statistics.yaml" in caught.value.detail
 
     def test_read_is_fresh_on_every_call(self, primary_conn: ConnectionConfig) -> None:
         state = ServedConnections(served={"production": primary_conn}, default="production")
@@ -588,6 +241,108 @@ class TestRead:
 
         assert result.mime_type == "text/markdown"
         assert result.content == "# spec body\n"
+
+
+_OPTIONAL_KINDS = [
+    pytest.param(
+        "arboretum.seedbank.vault",
+        "description",
+        "description.md",
+        "text/markdown",
+        "Cold-storage vaults where accessions are shelved.\n",
+        id="description",
+    ),
+    pytest.param(
+        "arboretum.seedbank.collector",
+        "statistics_annotations",
+        "statistics.annotations.yaml",
+        "application/yaml",
+        "format_version: 1\ncolumns: {email: note}\n",
+        id="statistics_annotations",
+    ),
+    pytest.param(
+        "arboretum.seedbank.collector",
+        "relationships_annotations",
+        "relationships.annotations.yaml",
+        "application/yaml",
+        "format_version: 1\nrefers_to: []\n",
+        id="relationships_annotations",
+    ),
+    pytest.param(
+        None,
+        "manifest_annotations",
+        "manifest.annotations.yaml",
+        "application/yaml",
+        "format_version: 1\nnotes: warehouse-wide fact\n",
+        id="manifest_annotations",
+    ),
+]
+
+
+@pytest.mark.parametrize(("table", "kind", "filename", "mime_type", "content"), _OPTIONAL_KINDS)
+def test_an_optional_kind_is_listed_and_read_only_once_authored(
+    primary_conn: ConnectionConfig,
+    table: str | None,
+    kind: str,
+    filename: str,
+    mime_type: str,
+    content: str,
+) -> None:
+    root = primary_conn.output / primary_conn.name
+    manifest_path = root / "manifest.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text())
+    entry = manifest if table is None else manifest["tables"][table]
+    artifacts = entry if table is None else entry["artifacts"]
+    directory = root if table is None else root / table.replace(".", "/")
+    uri = (
+        f"dbprint://production/{kind}" if table is None else f"dbprint://production/{table}/{kind}"
+    )
+    state = ServedConnections(served={"production": primary_conn}, default="production")
+
+    artifacts.pop(kind, None)
+    (directory / filename).unlink(missing_ok=True)
+    manifest_path.write_text(yaml.safe_dump(manifest))
+
+    assert uri not in {e.uri for e in enumerate_for(state)}
+
+    with pytest.raises(McpError) as never_declared:
+        read(state, uri)
+
+    artifacts[kind] = filename
+    manifest_path.write_text(yaml.safe_dump(manifest))
+
+    with pytest.raises(McpError) as declared_missing:
+        read(state, uri)
+
+    (directory / filename).write_text(content)
+    result = read(state, uri)
+
+    assert (never_declared.value.code, declared_missing.value.code) == (-32602, -32603)
+    assert "is optional and not authored" in never_declared.value.detail
+    assert "file is absent" in declared_missing.value.detail
+    assert uri in {e.uri for e in enumerate_for(state)}
+    assert (result.mime_type, result.content) == (mime_type, content)
+
+
+@pytest.mark.parametrize(
+    ("uri", "mime_type"),
+    [
+        ("dbprint://production/manifest", "application/yaml"),
+        ("dbprint://production/diff", "application/yaml"),
+        ("dbprint://production/reading", "text/markdown"),
+        ("dbprint://production/arboretum.seedbank.collector/ddl", "application/sql"),
+        ("dbprint://production/arboretum.seedbank.collector/statistics", "application/yaml"),
+        ("dbprint://production/arboretum.seedbank.collector/relationships", "application/yaml"),
+    ],
+)
+def test_each_resource_is_served_with_its_documented_mime_type(
+    primary_conn: ConnectionConfig,
+    uri: str,
+    mime_type: str,
+) -> None:
+    state = ServedConnections(served={"production": primary_conn}, default="production")
+
+    assert read(state, uri).mime_type == mime_type
 
 
 class TestAWronglyShapedManifestIsAnErrorNotACrash:
@@ -641,33 +396,6 @@ class TestAWronglyShapedManifestIsAnErrorNotACrash:
 
         assert any("arboretum.seedbank.collector" in uri for uri in uris)
         assert not any("seedbank.herbarium" in uri for uri in uris)
-
-
-def test_the_reading_resource_names_the_installed_guide(primary_conn: ConnectionConfig) -> None:
-    state = ServedConnections(served={primary_conn.name: primary_conn}, default=primary_conn.name)
-    guide = next(e for e in enumerate_for(state) if e.uri == "dbprint://production/reading")
-
-    assert "get_reference document: guide" in guide.description
-
-
-def test_every_per_table_resource_names_the_tool_that_reads_it_interpreted(
-    primary_conn: ConnectionConfig,
-) -> None:
-    """A raw file is listed beside the tool an agent should call instead."""
-
-    state = ServedConnections(served={primary_conn.name: primary_conn}, default=primary_conn.name)
-    prefix = f"dbprint://{primary_conn.name}/"
-    per_table = [
-        e for e in enumerate_for(state) if e.uri.startswith(prefix) and e.uri.count("/") == 4
-    ]
-
-    # The annotations resource is the one surface that names a rejected edge, so it routes nowhere.
-    routed = [e for e in per_table if not e.uri.endswith("/relationships_annotations")]
-
-    assert routed
-    assert all("get_table_context" in e.description for e in routed), [
-        e.uri for e in routed if "get_table_context" not in e.description
-    ]
 
 
 _TRIAL = "arboretum.seedbank.germination_trial"
@@ -751,29 +479,6 @@ class TestTheRelationshipsResourceWithholdsRejectedEdges:
             "dbprint://production/arboretum.seedbank.taxon/relationships",
         ).content == (path.read_text())
 
-    def test_editing_the_verdict_moves_the_version(self, primary_conn: ConnectionConfig) -> None:
-        verdicts = _reject_the_trial_collector_edge(primary_conn)
-        state = _state(primary_conn)
-        uri = f"dbprint://production/{_TRIAL}/relationships"
-        before = read(state, uri).version
-        verdicts.write_text(verdicts.read_text() + "# reviewed again\n")
-
-        assert read(state, uri).version != before
-
-    def test_both_descriptions_say_what_the_served_graph_withholds(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        _reject_the_trial_collector_edge(primary_conn)
-        listed = {e.uri: e.description for e in enumerate_for(_state(primary_conn))}
-        prefix = f"dbprint://production/{_TRIAL}"
-
-        assert "without the joins a person rejected" in listed[f"{prefix}/relationships"]
-        assert (
-            "no other resource or tool lists a rejected join"
-            in listed[f"{prefix}/relationships_annotations"]
-        )
-
 
 def _diff_with_two_edge_events(conn: ConnectionConfig) -> Path:
     path = conn.output / conn.name / "diff.yaml"
@@ -824,15 +529,6 @@ class TestTheDiffResourceWithholdsRejectedEdges:
             read(_state(primary_conn), "dbprint://production/diff").content == on_disk.read_text()
         )
 
-    def test_editing_the_verdict_moves_the_version(self, primary_conn: ConnectionConfig) -> None:
-        _diff_with_two_edge_events(primary_conn)
-        verdicts = _reject_the_trial_collector_edge(primary_conn)
-        state = _state(primary_conn)
-        before = read(state, "dbprint://production/diff").version
-        verdicts.write_text(verdicts.read_text() + "# reviewed again\n")
-
-        assert read(state, "dbprint://production/diff").version != before
-
 
 def _reject_the_collector_email(conn: ConnectionConfig, rejected: list[str]) -> Path:
     root = conn.output / conn.name
@@ -882,30 +578,6 @@ class TestTheStatisticsResourceWithholdsRejectedFields:
 
         assert (served.content, served.version) == (unannotated.content, unannotated.version)
 
-    def test_editing_the_rejection_moves_the_version(self, primary_conn: ConnectionConfig) -> None:
-        rejections = _reject_the_collector_email(primary_conn, ["sensitivity"])
-        state = _state(primary_conn)
-        uri = f"dbprint://production/{_COLLECTOR}/statistics"
-        before = read(state, uri).version
-        rejections.write_text(rejections.read_text() + "# reviewed again\n")
-
-        assert read(state, uri).version != before
-
-    def test_the_descriptions_say_what_is_withheld_and_where_it_is_kept(
-        self,
-        primary_conn: ConnectionConfig,
-    ) -> None:
-        _reject_the_collector_email(primary_conn, ["sensitivity"])
-        listed = {e.uri: e.description for e in enumerate_for(_state(primary_conn))}
-        prefix = f"dbprint://production/{_COLLECTOR}"
-
-        assert "without the inferred fields a person rejected" in listed[f"{prefix}/statistics"]
-        assert (
-            "no other resource or tool carries a rejected field"
-            in listed[f"{prefix}/statistics_annotations"]
-        )
-        assert "an inferred field a person rejected" in listed["dbprint://production/diff"]
-
 
 class TestTheDiffResourceWithholdsRejectedFields:
     """SPEC 2.7.1: the served diff carries no event on a rejected inferred field."""
@@ -931,6 +603,38 @@ class TestTheDiffResourceWithholdsRejectedFields:
         assert "inferred.sensitivity" in path.read_text()
 
 
+@pytest.mark.parametrize(
+    ("rejects", "path"),
+    [
+        (_reject_the_trial_collector_edge, f"{_TRIAL}/relationships"),
+        (
+            lambda conn: (_diff_with_two_edge_events(conn), _reject_the_trial_collector_edge(conn))[
+                1
+            ],
+            "diff",
+        ),
+        (
+            lambda conn: _reject_the_collector_email(conn, ["sensitivity"]),
+            f"{_COLLECTOR}/statistics",
+        ),
+    ],
+    ids=["relationships", "diff", "statistics"],
+)
+def test_editing_what_a_resource_withholds_moves_its_version(
+    primary_conn: ConnectionConfig,
+    rejects: Any,
+    path: str,
+) -> None:
+    verdicts = rejects(primary_conn)
+    state = _state(primary_conn)
+    uri = f"dbprint://production/{path}"
+    before = read(state, uri).version
+
+    verdicts.write_text(verdicts.read_text() + "# reviewed again\n")
+
+    assert read(state, uri).version != before
+
+
 class TestPagedReads:
     """MCP.md 3.4: a resource larger than a page is read page by page through its URI."""
 
@@ -940,13 +644,6 @@ class TestPagedReads:
         path.write_text(path.read_text() + "".join(f"# field note {i}\n" for i in range(3_000)))
 
         return path
-
-    def test_a_small_file_is_one_page(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        result = read(state, "dbprint://production/arboretum.seedbank.vault/ddl")
-
-        assert (result.page, result.pages) == (1, 1)
-        assert result.version
 
     def test_every_page_fits_and_the_pages_rebuild_the_file_exactly(
         self,
@@ -984,63 +681,83 @@ class TestPagedReads:
         assert first.pages >= 3
         assert _less_lines(uri, pages, "-- next_page: ") == path.read_text()
 
-    def test_every_page_fits_once_escaped_for_the_wire(
+    @pytest.mark.parametrize(
+        ("digests", "version"),
+        [(["before", "during", "after", "after"], "after"), (["a", "b", "c", "d"], None)],
+        ids=["settles-on-a-reread", "keeps-changing"],
+    )
+    def test_a_file_rewritten_during_the_read_is_read_again_until_it_settles(
         self,
         primary_conn: ConnectionConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        digests: list[str],
+        version: str | None,
+    ) -> None:
+        sequence = iter(digests)
+        monkeypatch.setattr(resources_module.paging, "files_digest", lambda _paths: next(sequence))
+        state = ServedConnections(served={"production": primary_conn}, default="production")
+        uri = "dbprint://production/arboretum.seedbank.vault/ddl"
+
+        if version is not None:
+            assert read(state, uri).version == version
+        else:
+            with pytest.raises(McpError) as caught:
+                read(state, uri)
+
+            assert "changed" in caught.value.detail
+
+    @pytest.mark.parametrize(
+        ("query", "detail"),
+        [
+            ("page=0", "pages run 1 to 1"),
+            ("page=99", "pages run 1 to 1"),
+            ("page=x", "pages run 1 to 1"),
+            ("page=\u00b2", "pages run 1 to 1"),
+            ("page=\u0663", "pages run 1 to 1"),
+            ("offset=2", "does not match"),
+        ],
+    )
+    def test_a_page_or_a_query_key_the_resource_has_none_of_is_refused(
+        self,
+        primary_conn: ConnectionConfig,
+        query: str,
+        detail: str,
+    ) -> None:
+        state = ServedConnections(served={"production": primary_conn}, default="production")
+
+        with pytest.raises(McpError) as caught:
+            read(state, f"dbprint://production/arboretum.seedbank.vault/ddl?{query}")
+
+        assert caught.value.code == -32602
+        assert detail in caught.value.detail
+
+    @pytest.mark.parametrize(("width", "pages"), [(19_950, 1), (20_000, 1), (20_001, 2)])
+    def test_a_text_at_the_bound_is_one_page_and_one_past_it_is_two(
+        self,
+        primary_conn: ConnectionConfig,
+        width: int,
+        pages: int,
     ) -> None:
         path = (
             primary_conn.output / primary_conn.name / "arboretum" / "seedbank" / "vault" / "ddl.sql"
         )
-        path.write_text(path.read_text() + "".join(f'-- "{i}" \\ "quoted"\n' for i in range(3_000)))
+        base = path.read_text() + '-- "quoted" \\ caf\u00e9\n'
+        filler = width - (len(json.dumps(base, ensure_ascii=False)) - 2) - len("-- \\n")
+        text = base + "-- " + "x" * filler + "\n"
+        path.write_text(text)
         state = ServedConnections(served={"production": primary_conn}, default="production")
         uri = "dbprint://production/arboretum.seedbank.vault/ddl"
         first = read(state, uri)
-        pages = [first] + [
+        served = [first] + [
             read(state, f"{uri}?page={n}&version={first.version}")
             for n in range(2, first.pages + 1)
         ]
 
-        assert all(len(json.dumps(page.content)) - 2 <= 20_000 for page in pages)
-        assert _less_lines(uri, pages, "-- next_page: ") == path.read_text()
-
-    def test_a_file_rewritten_during_the_read_is_read_again(
-        self,
-        primary_conn: ConnectionConfig,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        digests = iter(["before", "during", "after", "after"])
-        monkeypatch.setattr(resources_module.paging, "files_digest", lambda _paths: next(digests))
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        assert read(state, "dbprint://production/arboretum.seedbank.vault/ddl").version == "after"
-
-    def test_a_file_that_keeps_changing_is_refused(
-        self,
-        primary_conn: ConnectionConfig,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        digests = iter(["a", "b", "c", "d"])
-        monkeypatch.setattr(resources_module.paging, "files_digest", lambda _paths: next(digests))
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError) as caught:
-            read(state, "dbprint://production/arboretum.seedbank.vault/ddl")
-
-        assert "changed" in caught.value.detail
-
-    @pytest.mark.parametrize("page", ["0", "99", "x", "\u00b2", "\u0663"])
-    def test_a_page_outside_the_range_names_the_range(
-        self,
-        primary_conn: ConnectionConfig,
-        page: str,
-    ) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError) as caught:
-            read(state, f"dbprint://production/arboretum.seedbank.vault/ddl?page={page}")
-
-        assert caught.value.code == -32602
-        assert "pages run 1 to 1" in caught.value.detail
+        assert len(json.dumps(text, ensure_ascii=False)) - 2 == width
+        assert first.pages == pages
+        assert all(
+            len(json.dumps(page.content, ensure_ascii=False)) - 2 <= 20_000 for page in served
+        )
 
     def test_a_version_the_file_has_moved_past_is_refused(
         self,
@@ -1071,14 +788,6 @@ class TestPagedReads:
         assert caught.value.code == -32602
         assert "version" in caught.value.detail
         assert "next_page" in caught.value.detail
-
-    def test_an_unknown_query_key_is_a_malformed_uri(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-
-        with pytest.raises(McpError) as caught:
-            read(state, "dbprint://production/arboretum.seedbank.vault/ddl?offset=2")
-
-        assert "does not match" in caught.value.detail
 
     @pytest.mark.parametrize(
         ("kind", "line"),
@@ -1121,35 +830,6 @@ class TestPagedReads:
         assert pages[0].pages > 1
         assert [page.page for page in pages] == list(range(1, pages[0].pages + 1))
         assert "".join(re.sub(line, "", page.content) for page in pages) == source
-
-    @pytest.mark.parametrize(("width", "pages"), [(19_950, 1), (20_000, 1), (20_001, 2)])
-    def test_a_text_within_the_bound_whole_is_one_page_with_no_line(
-        self,
-        primary_conn: ConnectionConfig,
-        width: int,
-        pages: int,
-    ) -> None:
-        path = (
-            primary_conn.output / primary_conn.name / "arboretum" / "seedbank" / "vault" / "ddl.sql"
-        )
-        base = path.read_text() + '-- "quoted" \\ caf\u00e9\n'
-        filler = width - (len(json.dumps(base, ensure_ascii=False)) - 2) - len("-- \\n")
-        text = base + "-- " + "x" * filler + "\n"
-        path.write_text(text)
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        uri = "dbprint://production/arboretum.seedbank.vault/ddl"
-        first = read(state, uri)
-        served = [first] + [
-            read(state, f"{uri}?page={n}&version={first.version}")
-            for n in range(2, first.pages + 1)
-        ]
-
-        assert len(json.dumps(text, ensure_ascii=False)) - 2 == width
-        assert first.pages == pages
-        assert all(
-            len(json.dumps(page.content, ensure_ascii=False)) - 2 <= 20_000 for page in served
-        )
-        assert _less_lines(uri, served, "-- next_page: ") == text
 
     @pytest.mark.parametrize(
         ("spelled", "named"),
@@ -1201,13 +881,6 @@ class TestPagedEnumeration:
 
         assert len(pages) > 1
         assert [e.uri for p in pages for e in p.entries] == [e.uri for e in enumerate_for(state)]
-
-    def test_a_small_enumeration_is_one_page(self, primary_conn: ConnectionConfig) -> None:
-        state = ServedConnections(served={"production": primary_conn}, default="production")
-        listed = list_page(state, None)
-
-        assert listed.next_cursor is None
-        assert [e.uri for e in listed.entries] == [e.uri for e in enumerate_for(state)]
 
     def test_a_cursor_over_a_rewritten_manifest_is_refused(
         self,

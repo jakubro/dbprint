@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from dbprint.cli.main import main
 from dbprint.engine import EXIT_GENERIC
-from dbprint.spec.temporal_age import freshness_classification, max_age_days
+from dbprint.spec.temporal_age import age_days, freshness_classification
 
 
 PROJECT_YAML = """\
@@ -71,7 +71,8 @@ def _seed_real(
             range_ = col.get("range")
 
             if isinstance(freshness, dict) and isinstance(range_, dict):
-                days = max_age_days(range_.get("max"), when)
+                days = age_days(range_.get("max"), when, col["sql_type"])
+                assert days is not None
                 freshness["max_age_days"] = days
                 freshness["classification"] = freshness_classification(days)
 

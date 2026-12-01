@@ -19,14 +19,17 @@ from tests.live import _harness as harness
 # reason names produces a run rather than a KeyError inside the first test.
 _REQUIRED_ENV = ("REDSHIFT_HOST", "REDSHIFT_DATABASE", "REDSHIFT_USER", "REDSHIFT_PASSWORD")
 
-pytestmark = pytest.mark.skipif(
-    not all(os.environ.get(name) for name in _REQUIRED_ENV),
-    reason=(
-        f"set {', '.join(_REQUIRED_ENV)} to run the live Redshift e2e "
-        "(REDSHIFT_PORT defaults to 5439). Set base capacity to 4 RPU on a Serverless "
-        "workgroup before running this - the default (128 RPU) bills at 32x the floor."
+pytestmark = [
+    pytest.mark.skipif(
+        not all(os.environ.get(name) for name in _REQUIRED_ENV),
+        reason=(
+            f"set {', '.join(_REQUIRED_ENV)} to run the live Redshift e2e "
+            "(REDSHIFT_PORT defaults to 5439). Set base capacity to 4 RPU on a Serverless "
+            "workgroup before running this - the default (128 RPU) bills at 32x the floor."
+        ),
     ),
-)
+    pytest.mark.enable_socket,
+]
 
 CONN_NAME = "redshift_live"
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "redshift"

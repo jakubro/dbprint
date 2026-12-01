@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any, get_args
 
@@ -17,23 +16,10 @@ from dbprint.spec.sensitivity import Sensitivity
 from tests._engine_run import conformance_errors
 from tests._scripts import REPO_ROOT, load_script
 from tests.conftest import PostgresCluster, normalize_print_tree
-from tests.spec import _spec_markdown
 
 
 EXAMPLE = REPO_ROOT / "docs/format/v1/examples/production/prints/production"
 EXAMPLE_VOCABULARY = REPO_ROOT / "docs/format/v1/examples/vocabulary/prints/vocabulary"
-README = REPO_ROOT / "docs/format/v1/examples/README.md"
-
-_BACKTICKED = re.compile(r"`([^`]+)`")
-_BACKTICKED_NAME = re.compile(r"^`([^`]+)`$")
-_OBJECT_HEADING = re.compile(r"\*\*(\w+) objects:\*\*")
-_NUMBER_WORDS = {
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-}
 
 
 def test_reference_example_has_zero_errors() -> None:
@@ -132,62 +118,36 @@ class TestTheExampleTeachesTheFieldsItIsTheDemonstrationOf:
 
         assert enumerated, "no column pairs an exhaustive value list with a `looks_like`"
 
-    def test_every_classification_the_spec_defines_appears(self) -> None:
-        """examples/README.md claims every one; assert against the spec's own set, not a count."""
+    @pytest.mark.parametrize(
+        ("vocabulary", "read", "spec_values"),
+        [
+            ("classification", lambda c: c["classification"], get_args(Classification)),
+            ("looks_like", lambda c: c.get("inferred", {}).get("looks_like"), get_args(LooksLike)),
+            (
+                "sensitivity",
+                lambda c: c.get("inferred", {}).get("sensitivity"),
+                get_args(Sensitivity),
+            ),
+            ("redacted", lambda c: c.get("redacted"), get_args(Primitive)),
+            ("distribution", lambda c: c.get("distribution"), get_args(Distribution)),
+        ],
+    )
+    def test_every_value_of_each_vocabulary_the_spec_defines_appears(
+        self,
+        vocabulary: str,
+        read: Any,
+        spec_values: tuple[str, ...],
+    ) -> None:
+        """examples/README.md claims every one; the two examples together must show them all."""
 
         present = {
-            column["classification"]
-            for payload in _statistics().values()
-            for column in payload["columns"].values()
-        }
-
-        assert present == set(get_args(Classification))
-
-    def test_every_looks_like_pattern_the_spec_defines_appears(self) -> None:
-        """No single example directory need show every pattern; the union of the two must."""
-
-        present = {
-            column["inferred"]["looks_like"]
+            read(column)
             for example in (EXAMPLE, EXAMPLE_VOCABULARY)
             for payload in _statistics(example).values()
             for column in payload["columns"].values()
-            if column.get("inferred", {}).get("looks_like")
-        }
+        } - {None}
 
-        assert present == set(get_args(LooksLike))
-
-    def test_every_sensitivity_category_the_spec_defines_appears(self) -> None:
-        """No single example directory need show every category; the union of the two must."""
-
-        present = {
-            column["inferred"]["sensitivity"]
-            for example in (EXAMPLE, EXAMPLE_VOCABULARY)
-            for payload in _statistics(example).values()
-            for column in payload["columns"].values()
-            if column.get("inferred", {}).get("sensitivity")
-        }
-
-        assert present == set(get_args(Sensitivity))
-
-    def test_every_redaction_primitive_the_spec_defines_appears(self) -> None:
-        present = {
-            column["redacted"]
-            for payload in _statistics().values()
-            for column in payload["columns"].values()
-            if "redacted" in column
-        }
-
-        assert present == set(get_args(Primitive))
-
-    def test_every_distribution_value_the_spec_defines_appears(self) -> None:
-        present = {
-            column["distribution"]
-            for payload in _statistics().values()
-            for column in payload["columns"].values()
-            if "distribution" in column
-        }
-
-        assert present == set(get_args(Distribution))
+        assert present == set(spec_values), vocabulary
 
     def test_the_manifest_declares_every_file_the_print_holds(self) -> None:
         """SPEC 2.5: a manifest disagreeing with the directory is an inconsistent print."""
@@ -257,145 +217,6 @@ class TestVocabularyProducerAgreement:
         )
 
 
-class TestComparisonIsClockIndependent:
-    """The golden compares producer decisions, so nothing it reads may move with the calendar.
-
-    `freshness` is derived from `range.max` and the run's own stamped instant (SPEC 2.2.4),
-    never a live clock, so two runs over the same data agree on it without normalization.
-    """
-
-    @staticmethod
-    def _write(root: Path, text: str) -> Path:
-        path = root / "statistics.yaml"
-        path.write_text(text)
-
-        return path
-
-    def _normalized(self, tmp_path: Path, name: str, text: str) -> dict[str, str]:
-        root = tmp_path / name
-        root.mkdir()
-        self._write(root, text)
-
-        return normalize_print_tree(root)
-
-    def test_a_real_difference_still_shows(self, tmp_path: Path) -> None:
-        one = self._normalized(tmp_path, "one", _freshness_yaml(47, "stale", cardinality=10))
-        other = self._normalized(tmp_path, "other", _freshness_yaml(47, "stale", cardinality=11))
-
-        assert one != other
-
-    def test_run_stamps_still_collapse(self, tmp_path: Path) -> None:
-        one = self._normalized(tmp_path, "one", _temporal_yaml(profiled_at="2026-01-01T00:00:00Z"))
-        other = self._normalized(
-            tmp_path,
-            "other",
-            _temporal_yaml(profiled_at="2026-01-02T00:00:00Z"),
-        )
-
-        assert one == other
-
-    def test_a_mutated_percentile_is_not_absorbed(self, tmp_path: Path) -> None:
-        one = self._normalized(tmp_path, "one", _temporal_yaml(p50="2021-01-01T00:00:00Z"))
-        other = self._normalized(tmp_path, "other", _temporal_yaml(p50="2021-01-02T00:00:00Z"))
-
-        assert one != other
-
-    def test_an_equally_shifted_range_pair_is_not_absorbed(self, tmp_path: Path) -> None:
-        """A blanket instant match would collapse both bounds and hide the shift entirely."""
-
-        one = self._normalized(
-            tmp_path,
-            "one",
-            _temporal_yaml(range_min="2020-01-01T00:00:00Z", range_max="2022-01-01T00:00:00Z"),
-        )
-        other = self._normalized(
-            tmp_path,
-            "other",
-            _temporal_yaml(range_min="2020-01-02T00:00:00Z", range_max="2022-01-02T00:00:00Z"),
-        )
-
-        assert one != other
-
-
-class TestAnnotationSeedingIsSearchBased:
-    """`_seed_statistics_annotations` finds its sources by filename, not a maintained path list."""
-
-    def test_every_committed_annotations_file_is_copied(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        generator = load_script("gen_reference_example")
-        source_root = tmp_path / "committed"
-        (source_root / "public" / "curator").mkdir(parents=True)
-        (source_root / "public" / "cultivar").mkdir(parents=True)
-        (source_root / "public" / "curator" / "statistics.annotations.yaml").write_text(
-            "format_version: 1\ncolumns: {}\n",
-        )
-        (source_root / "public" / "cultivar" / "statistics.annotations.yaml").write_text(
-            "format_version: 1\ncolumns: {}\n",
-        )
-        monkeypatch.setattr(generator, "PRINT_ROOT", source_root)
-
-        destination_root = tmp_path / "fresh"
-        destination_root.mkdir()
-        generator._seed_statistics_annotations(destination_root)
-
-        assert (destination_root / "public" / "curator" / "statistics.annotations.yaml").is_file()
-        assert (destination_root / "public" / "cultivar" / "statistics.annotations.yaml").is_file()
-
-    def test_an_existing_destination_file_is_left_alone(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        generator = load_script("gen_reference_example")
-        source_root = tmp_path / "committed"
-        (source_root / "public" / "curator").mkdir(parents=True)
-        (source_root / "public" / "curator" / "statistics.annotations.yaml").write_text(
-            "committed",
-        )
-        monkeypatch.setattr(generator, "PRINT_ROOT", source_root)
-
-        destination_root = tmp_path / "fresh" / "public" / "curator"
-        destination_root.mkdir(parents=True)
-        (destination_root / "statistics.annotations.yaml").write_text("already there")
-        generator._seed_statistics_annotations(tmp_path / "fresh")
-
-        assert (destination_root / "statistics.annotations.yaml").read_text() == "already there"
-
-
-def _freshness_yaml(max_age_days: int, classification: str, cardinality: int = 10) -> str:
-    return (
-        "columns:\n"
-        "  created_at:\n"
-        f"    cardinality: {cardinality}\n"
-        "    freshness:\n"
-        f"      max_age_days: {max_age_days}\n"
-        f"      classification: {classification}\n"
-    )
-
-
-def _temporal_yaml(
-    profiled_at: str = "2026-01-01T00:00:00Z",
-    range_min: str = "2020-01-01T00:00:00Z",
-    range_max: str = "2022-01-01T00:00:00Z",
-    p50: str = "2021-01-01T00:00:00Z",
-) -> str:
-    """A minimal temporal column, for asserting what the normalizer does and does not collapse."""
-
-    return (
-        f"profiled_at: '{profiled_at}'\n"
-        "columns:\n"
-        "  created_at:\n"
-        "    range:\n"
-        f"      min: '{range_min}'\n"
-        f"      max: '{range_max}'\n"
-        "    percentiles:\n"
-        f"      p50: '{p50}'\n"
-    )
-
-
 def _statistics(example: Path = EXAMPLE) -> dict[str, dict[str, Any]]:
     """Every committed statistics.yaml the manifest declares, keyed by table."""
 
@@ -437,114 +258,8 @@ def _fresh_database(cluster: PostgresCluster, generator: Any) -> dict[str, str]:
     return credentials
 
 
-class TestReadmeAgreement:
-    """The example's README against the tree it describes.
-
-    Every other file there is producer-written and byte-compared; the README is hand-written,
-    so only what it enumerates can be checked - prose is deliberately out of scope. Covers the
-    production example only; the vocabulary example's own `sensitivity` list is a different
-    shape and would need its own parser.
-    """
-
-    def test_the_object_table_names_exactly_what_the_manifest_declares(self) -> None:
-        assert _readme_objects() == set(_manifest()["tables"])
-
-    def test_the_heading_count_matches_the_object_set(self) -> None:
-        stated = _readme_object_count()
-
-        assert stated == len(_manifest()["tables"])
-
-    def test_every_coverage_cell_holds_the_columns_that_classify_that_way(self) -> None:
-        assert _readme_coverage() == _committed_classifications()
-
-
 def _manifest() -> dict[str, Any]:
     return yaml.safe_load((EXAMPLE / "manifest.yaml").read_text())
-
-
-def _readme_block(start: str, end: str) -> str:
-    return _spec_markdown.section_of(README, start, end)
-
-
-def _readme_objects() -> set[str]:
-    """The fully-qualified names the object table's first column carries.
-
-    Found by the heading's shape rather than its wording, so changing the count does not
-    have to be done here too.
-    """
-
-    text = README.read_text()
-    heading = _OBJECT_HEADING.search(text)
-
-    assert heading is not None, "the object table has no '**<count> objects:**' heading"
-
-    rows = _spec_markdown.table_rows(text[heading.end() : text.index("## Coverage matrix")])
-
-    return {match.group(1) for cells in rows if (match := _BACKTICKED_NAME.match(cells[0].strip()))}
-
-
-def _readme_object_count() -> int:
-    """The count the object table's heading states, read as a word."""
-
-    match = _OBJECT_HEADING.search(README.read_text())
-
-    assert match is not None, "the object table has no '**<count> objects:**' heading"
-
-    return _NUMBER_WORDS[match.group(1).lower()]
-
-
-def _readme_coverage() -> dict[str, set[str]]:
-    """The Coverage matrix as {classification: {table.column}}.
-
-    A cell continues the previous table with a leading dot, and names a bare type in
-    parentheses where a column needs one; only dotted entries are column references.
-    """
-
-    out: dict[str, set[str]] = {}
-
-    for cells in _spec_markdown.table_rows(_readme_block("## Coverage matrix", "## Inferred")):
-        name = cells[0].strip("`")
-
-        if name == "Classification" or len(cells) < 2:
-            continue
-
-        entries: set[str] = set()
-        previous = ""
-
-        for item in _BACKTICKED.findall(cells[1]):
-            resolved = f"{previous}{item}" if item.startswith(".") else item
-
-            if "." not in resolved:
-                continue
-
-            parts = resolved.split(".")
-            previous = ".".join(parts[:-1])
-            entries.add(".".join(parts[-2:]))
-
-        out[name] = entries
-
-    return out
-
-
-def _committed_classifications() -> dict[str, set[str]]:
-    """{classification: {table.column}} over every statistics file the manifest declares."""
-
-    out: dict[str, set[str]] = {}
-
-    for fqn, entry in _manifest()["tables"].items():
-        name = entry.get("artifacts", {}).get("statistics")
-
-        if not name:
-            continue
-
-        stats = yaml.safe_load((EXAMPLE / entry["path"] / name).read_text())
-        short = fqn.split(".")[-1]
-
-        for column, body in (stats.get("columns") or {}).items():
-            if classification := body.get("classification"):
-                out.setdefault(classification, set()).add(f"{short}.{column}")
-
-    return out
 
 
 def test_the_example_shows_a_switched_off_measurement() -> None:

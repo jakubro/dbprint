@@ -68,23 +68,17 @@ class TestResolve:
         )
         assert state.resolve(None).name == "primary"
 
-    def test_no_default_raises_when_omitted(self) -> None:
-        state = ServedConnections(served={"a": _conn("a"), "b": _conn("b")}, default=None)
-
-        with pytest.raises(McpError):
-            state.resolve(None)
-
-    def test_no_default_names_the_served_set_not_the_configured_one(self) -> None:
+    def test_no_default_raises_naming_the_served_set_not_the_configured_one(self) -> None:
         state = ServedConnections(
-            served={"production": _conn("production"), "staging": _conn("staging")},
+            served={"a": _conn("a"), "b": _conn("b")},
             default=None,
-            configured=frozenset({"production", "staging", "archive"}),
+            configured=frozenset({"a", "b", "archive"}),
         )
 
         with pytest.raises(McpError) as excinfo:
             state.resolve(None)
 
-        assert excinfo.value.detail.endswith("Served: ['production', 'staging']")
+        assert excinfo.value.detail.endswith("Served: ['a', 'b']")
 
     def test_unknown_conn_raises(self) -> None:
         state = ServedConnections(served={"primary": _conn("primary")}, default="primary")

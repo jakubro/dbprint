@@ -18,6 +18,9 @@ DOMINANT_VALUE_THRESHOLD = 0.95
 LONG_TAIL_SHARE_THRESHOLD = 0.30
 IMBALANCE_RATIO = 2
 
+# The `looks_like` verdict whose `text` column owes no value list (SPEC 2.2.3).
+PROSE = "prose"
+
 
 def classify(counts: list[int], non_null: int, *, exhaustive: bool) -> Distribution:
     """SPEC 2.2.5 priority order over a column's ordered counts (count DESC).

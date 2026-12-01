@@ -14,12 +14,14 @@ import yaml
 from dbprint.adapters import BigqueryAdapter, StatisticsConfig
 from dbprint.adapters.base import RequiredFilter
 from dbprint.adapters.bigquery import DIALECT, introspect
+from dbprint.adapters.bigquery.stats import compute_base
 from dbprint.adapters.errors import QueryFailed
 from dbprint.adapters.identifiers import IdentifierRejected, Identity
 from dbprint.config import ConnectionConfig, ProfileConfig, RelationshipsProfile
 from dbprint.config.project import RuleConfig, RuleMatch, SketchesProfile, TablesConfig
 from dbprint.engine import Engine
 from dbprint.spec.sketch import low64_md5
+from tests._prints import columns
 from tests.adapters.conftest import PartitionFilterCursor, StubCursor
 
 
@@ -466,6 +468,30 @@ class TestNearUniqueColumnsAreRecountedExactly:
 
         assert base["id"].cardinality == 200
         assert base["id"].cardinality_method == "exact"
+
+
+class _OverestimatingCursor(StubCursor):
+    def execute(self, sql: str, params: object = None) -> StubCursor:
+        if "COUNT(DISTINCT" in sql:
+            raise RuntimeError("Resources exceeded during query execution")
+
+        self._rows = [(1000, 10, 1100)] if "APPROX_COUNT_DISTINCT" in sql else [(None,)]
+
+        return super().execute(sql, params)
+
+
+class TestApproximateCardinalityNeverExceedsTheNonNullCount:
+    def test_an_overestimate_publishes_the_non_null_count(self) -> None:
+        _counts, phase_a = compute_base(
+            _OverestimatingCursor(),
+            _PROJECT,
+            Identity.of(("seedbank", "accession"), DIALECT, {"planted_on": "planted_on"}),
+            list(columns(("planted_on", "DATE", True))),
+        )
+
+        assert phase_a.recount_failure is not None
+        assert phase_a.stats["planted_on"].cardinality == 990
+        assert phase_a.stats["planted_on"].cardinality_method == "approximate"
 
 
 class TestTemporalValueListFailureDegradesTheWholeBlock:

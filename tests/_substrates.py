@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -22,8 +21,6 @@ from typing import Any
 
 REGISTRY_NAME = "dbprint--substrates"
 
-OWNER_LABEL = "dbprint.owner"
-
 _MARKER_SUFFIX = ".json"
 
 _REAPING_INFIX = ".reaping-"
@@ -32,6 +29,7 @@ _UNMARKED_PREFIXES = (
     "dbprint-test-postgres-",
     "dbprint-test-mariadb-",
     "dbprint-spark-warehouse-",
+    "dbprint-bq-",
 )
 
 _MEM_AVAILABLE_RE = re.compile(r"^MemAvailable:\s+(\d+) kB$", re.MULTILINE)
@@ -47,11 +45,6 @@ class Owner:
     start: int
     pid_ns: str
     boot_id: str
-
-    def label(self) -> str:
-        """Render the value the owner's containers carry, so a reaper can match it."""
-
-        return f"{self.boot_id}:{self.pid_ns}:{self.pid}:{self.start}"
 
 
 def current_owner() -> Owner:
@@ -201,7 +194,7 @@ def sweep(
             if entry is None:
                 continue
 
-            marked.add(entry["handle"].get("path", ""))
+            marked.add(entry["handle"]["path"])
             line = _reclaim(marker, entry, here, stoppers)
 
             if line is not None:
@@ -352,25 +345,21 @@ def stop_mariadb(handle: Mapping[str, str], _owner: Owner) -> None:
     shutil.rmtree(data_dir, ignore_errors=True)
 
 
-def stop_bigquery(handle: Mapping[str, str], owner: Owner) -> None:
-    """Stop a stranded emulator container, only when its label names the same owner."""
+def stop_bigquery(handle: Mapping[str, str], _owner: Owner) -> None:
+    """Stop a stranded emulator, found by the port its command line names, then remove its log."""
 
-    container = handle["container"]
-    inspected = subprocess.run(
-        [
-            "podman",
-            "inspect",
-            "--format",
-            '{{ index .Config.Labels "' + OWNER_LABEL + '" }}',
-            container,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    flag = f"--port={handle['port']}"
 
-    if inspected.returncode == 0 and inspected.stdout.strip() == owner.label():
-        subprocess.run(["podman", "stop", "-t", "0", container], capture_output=True, check=False)
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+
+        argv = _cmdline_of(int(proc.name)).split()
+
+        if argv and Path(argv[0]).name == "bigquery-emulator" and flag in argv:
+            _kill(int(proc.name), signal.SIGKILL)
+
+    Path(handle["path"]).unlink(missing_ok=True)
 
 
 def stop_directory(handle: Mapping[str, str], _owner: Owner) -> None:
@@ -386,9 +375,7 @@ def _reclaim(
     stoppers: Mapping[str, Callable[[Mapping[str, str], Owner], None]],
 ) -> str | None:
     owner = Owner(**entry["owner"])
-    description = (
-        f"{entry['kind']} {entry['handle'].get('path') or entry['handle'].get('container')}"
-    )
+    description = f"{entry['kind']} {entry['handle']['path']}"
     dead = owner_is_dead(owner, here, process_start)
 
     if dead is None:

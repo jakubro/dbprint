@@ -55,7 +55,14 @@ from dbprint.spec.looks_like import LooksLike
 from dbprint.spec.parts import display
 from dbprint.spec.redaction import Primitive as RedactionPrimitive
 from dbprint.spec.rejection import rejected_fields, without_rejected
-from dbprint.spec.scope import ScanScope, list_is_complete, reply_scope, rows_scanned, scope_of
+from dbprint.spec.scope import (
+    ScanScope,
+    list_is_complete,
+    reply_scope,
+    rows_scanned,
+    scanned_nothing,
+    scope_of,
+)
 from dbprint.spec.sensitivity import Sensitivity
 from . import errors, paging, reference
 from .reference import ReferenceDocument
@@ -96,6 +103,11 @@ _FIELD_NOTES = {
     "switched_off_tables": (
         "tables whose looks_like detection was switched off: a column of theirs missing from "
         "matches is not a finding that it holds no such value"
+    ),
+    "unscanned_tables": (
+        "tables whose scoped read matched no row: their statistics list no column, so a column of "
+        "theirs missing from matches is not a finding that the table lacks it - its DDL lists "
+        "every column"
     ),
     "scope": (
         "a match carrying scope was read in part: its numbers and keys describe the rows "
@@ -1045,6 +1057,7 @@ def _tool_search_columns(state: ServedConnections, arguments: dict[str, Any]) ->
     matches: list[dict[str, Any]] = []
     unreadable: list[str] = []
     switched_off: list[str] = []
+    unscanned: list[str] = []
 
     for fqn, entry in sorted(walkable_tables(manifest).items()):
         artifacts = declared_artifacts(entry)
@@ -1064,6 +1077,9 @@ def _tool_search_columns(state: ServedConnections, arguments: dict[str, Any]) ->
 
         if filters.looks_like and "looks_like" in disabled_of(statistics or {}):
             switched_off.append(fqn)
+
+        if scanned_nothing(statistics):
+            unscanned.append(fqn)
 
         column_names = set(stats_columns) | set(
             live_annotations(annotation_columns, statistics or None),
@@ -1096,9 +1112,13 @@ def _tool_search_columns(state: ServedConnections, arguments: dict[str, Any]) ->
     if switched_off:
         head["switched_off_tables"] = sorted(switched_off)
 
+    if unscanned:
+        head["unscanned_tables"] = sorted(unscanned)
+
     noted = [
         *(["unreadable_tables"] if unreadable else []),
         *(["switched_off_tables"] if switched_off else []),
+        *(["unscanned_tables"] if unscanned else []),
         *(
             key
             for key in ("scope", "sampled", "candidate_key_exception")
@@ -1243,7 +1263,9 @@ def _tool_resolve_value(state: ServedConnections, arguments: dict[str, Any]) -> 
 
         raise errors.malformed_artifact(str(annotation_path), malformed)
 
-    if column not in stats_columns:
+    unscanned = scanned_nothing(statistics)
+
+    if not unscanned and column not in stats_columns:
         column = next(
             (
                 key
@@ -1253,14 +1275,14 @@ def _tool_resolve_value(state: ServedConnections, arguments: dict[str, Any]) -> 
             column,
         )
 
-    if column not in stats_columns:
+    if not unscanned and column not in stats_columns:
         raise errors.unknown_column(column, table, sorted(stats_columns))
 
-    col = stats_columns[column] or {}
+    col = {} if unscanned else stats_columns[column] or {}
     part = arguments.get("part")
     scope = scope_of(statistics)
 
-    if part is not None:
+    if part is not None and not unscanned:
         parts = _parts_of(col)
 
         if part not in parts:
@@ -1279,14 +1301,14 @@ def _tool_resolve_value(state: ServedConnections, arguments: dict[str, Any]) -> 
     redaction = column_value(col, "redacted")
     reason = None
 
-    if values.state is Absence.UNMEASURED:
+    if unscanned:
+        reason = "the scan read no rows, so there is no value list to match the phrase against"
+    elif values.state is Absence.UNMEASURED:
         reason = f"column {column!r} values are unmeasured: {values.cause}"
     elif values.state is not Absence.PRESENT:
         reason = f"column {column!r} publishes no values: {values.cause}"
     elif isinstance(redaction, str) and redaction:
         reason = f"column {column!r} is redacted ({redaction}), so its values are withheld"
-    elif scope is not None and scope.rows_scanned == 0:
-        reason = "the scan read no rows, so there is no value list to match the phrase against"
 
     resolution = value_resolution.resolve(
         text,

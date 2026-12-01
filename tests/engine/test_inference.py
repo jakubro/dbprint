@@ -19,11 +19,6 @@ from dbprint.engine.inference import (
     infer_value_derived_edges,
 )
 from dbprint.spec.sketch import K as SKETCH_K
-from dbprint.spec.sketch import (
-    answerable_count,
-    answerable_subset_containment,
-    estimate_intersection,
-)
 
 
 def _col(name: str, sql_type: str = "uuid") -> ColumnMeta:
@@ -830,22 +825,20 @@ class TestEveryPairTheFloorsQualifyIsProposed:
 
 
 def _floors_met(child: SketchCandidate, parent: SketchCandidate) -> bool:
-    """SPEC 2.3.11 floor 3 over SPEC 2.3.10's estimators, for one pair."""
-
     if child.cardinality >= parent.cardinality:
         return False
 
+    def horizon(sketch: tuple[int, ...]) -> int:
+        return max(sketch) if len(sketch) >= SKETCH_K else 2**64
+
+    theta = min(horizon(child.sketch), horizon(parent.sketch))
+    compared = [h for h in child.sketch if h < theta]
+    matched = sum(1 for h in compared if h in set(parent.sketch))
+
     if len(child.sketch) < SKETCH_K and len(parent.sketch) < SKETCH_K:
-        exact = answerable_subset_containment(child.sketch, parent.sketch)
+        return bool(compared) and matched == len(compared)
 
-        return exact is not None and exact[0] == 1.0  # noqa: RUF069 - an exact ratio of counts
-
-    estimated = estimate_intersection(child.sketch, parent.sketch) / child.cardinality
-
-    return (
-        answerable_count(child.sketch, parent.sketch) >= 400
-        and min(1.0, round(estimated, 6)) >= 0.95
-    )
+    return len(compared) >= 400 and matched / len(compared) >= 0.95
 
 
 class TestAMeasuredChildIsAReferenceNotAKey:

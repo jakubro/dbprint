@@ -143,8 +143,10 @@ _VOCABULARY = (
         (
             "Percentiles here are always a value the column holds, never interpolated — every "
             "engine takes them at the nearest rank, or near it where its construct is "
-            "approximate (SPEC 2.2.4). `freshness.max_age_days` clamps at `0` for a "
-            "future-dated maximum (reads `live`, not negative) and is always `0` for a "
+            "approximate (SPEC 2.2.4). `range.span_days` is absent where a bound is "
+            "`infinity`, `-infinity` or a zero date — no day count reaches one — and is never "
+            "`0` in its place. `freshness.max_age_days` clamps at `0` for a future-dated "
+            "maximum, `infinity` included (reads `live`, not negative), and is always `0` for a "
             "date-less `TIME` type — `range.max` carries the true value regardless "
             "(SPEC 2.2.4)."
         ),
@@ -154,7 +156,10 @@ _VOCABULARY = (
         (
             "Percentiles interpolate on every engine but MySQL, which takes them by rank, and "
             "BigQuery, which approximates them — a `p50` is not guaranteed to be a value the "
-            "column actually holds."
+            "column actually holds. `range.min` and `range.max` are rounded outward: a bound can "
+            "sit just beyond the column's extreme value, never inside it, so `BETWEEN` the two "
+            "keeps every row, while `values` carries each listed number with every digit "
+            "(SPEC 2.2.6)."
         ),
     ),
     (
@@ -268,6 +273,11 @@ def _check_vocabulary_anchors(matrix: dict[str, dict[str, str]]) -> None:
     )
     _require_contains(
         SPEC_PATH,
+        "`range.span_days` is omitted when either bound names no instant",
+        "SPEC's no-instant day-count rule moved",
+    )
+    _require_contains(
+        SPEC_PATH,
         "MUST NOT emit `values`, `values_coverage` or `distribution`",
         "SPEC's prose-column exemption moved",
     )
@@ -285,6 +295,11 @@ def _check_vocabulary_anchors(matrix: dict[str, dict[str, str]]) -> None:
         REPO_ROOT / "src/dbprint/adapters/mysql/stats.py",
         "percentile_disc semantics",
         "MySQL's rank-based percentile claim moved",
+    )
+    _require_contains(
+        SPEC_PATH,
+        "**A range bound is rounded outward.**",
+        "SPEC 2.2.6's outward range-bound rule moved",
     )
     _require_contains(
         SPEC_PATH,

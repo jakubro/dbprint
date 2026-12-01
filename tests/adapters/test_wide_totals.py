@@ -125,6 +125,7 @@ def test_a_total_no_exact_type_holds_costs_the_mean_and_sum_alone(
     assert stock.values
 
 
+@pytest.mark.allow_hosts(["127.0.0.1", "::1"])
 def test_a_null_total_under_spark_without_ansi_names_both_and_no_cause(
     request: pytest.FixtureRequest,
 ) -> None:

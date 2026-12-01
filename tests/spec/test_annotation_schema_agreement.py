@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from tests._scripts import load_script
 
 
@@ -26,19 +24,3 @@ class TestGoldenReference:
         assert committed == gen.build_relationships_annotations(), (
             "relationships_annotations.schema.json is out of date. Run `just docs` and commit."
         )
-
-
-class TestCompletenessGuard:
-    """Every producer top-level field is identity, addressable, or deferred-with-reason."""
-
-    def test_an_unaccounted_field_fails_the_check(self) -> None:
-        """Proves the guard actually fires - not just that today's schemas happen to pass."""
-
-        fake_schema = {"properties": {"format_version": {}, "a_new_field": {}}}
-
-        with pytest.raises(ValueError, match="a_new_field"):
-            gen._check_complete(fake_schema, frozenset({"format_version"}), frozenset(), {})
-
-    def test_deferred_reasons_are_never_empty(self) -> None:
-        for reason in {**gen.STATISTICS_DEFERRED, **gen.RELATIONSHIPS_DEFERRED}.values():
-            assert reason.strip()

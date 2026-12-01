@@ -39,15 +39,6 @@ ACCESSION_NULL_PATTERNS = NullPatterns(
     coverage_method="measured",
 )
 
-TAXON_NULL_PATTERNS = NullPatterns(
-    patterns=(
-        NullPattern(columns=(), count=296),
-        NullPattern(columns=("parent_taxon_id",), count=4),
-    ),
-    coverage=1.0,
-    coverage_method="measured",
-)
-
 
 class TestEmission:
     def test_the_block_carries_the_coverage_and_every_combination_and_an_absent_census_leaves_no_key(

@@ -24,14 +24,17 @@ _REQUIRED_ENV = (
     "DATABRICKS_CATALOG",
 )
 
-pytestmark = pytest.mark.skipif(
-    not all(os.environ.get(name) for name in _REQUIRED_ENV),
-    reason=(
-        f"set {', '.join(_REQUIRED_ENV)} to run the live Databricks e2e "
-        "(DATABRICKS_SCHEMA defaults to dbprint_live). Runs against a real SQL warehouse - "
-        "stop it when done."
+pytestmark = [
+    pytest.mark.skipif(
+        not all(os.environ.get(name) for name in _REQUIRED_ENV),
+        reason=(
+            f"set {', '.join(_REQUIRED_ENV)} to run the live Databricks e2e "
+            "(DATABRICKS_SCHEMA defaults to dbprint_live). Runs against a real SQL warehouse - "
+            "stop it when done."
+        ),
     ),
-)
+    pytest.mark.enable_socket,
+]
 
 CONN_NAME = "databricks_live"
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "databricks"

@@ -88,6 +88,18 @@ def render_domain(expr: str, sql_type: str) -> str:
             assert_never(shape)
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` as SPEC 2.2.4 writes a listed temporal value, exactly as `range` writes it.
+
+    The connector builds every `TIME` and `YEAR` value, so those are read as they come.
+    """
+
+    if temporal_shape(sql_type) in (None, "time", "year"):
+        return expr
+
+    return render_domain(expr, sql_type)
+
+
 def render_binary(expr: str) -> str:
     """A binary value as SPEC 2.2.4 spells it: lowercase hex, no prefix."""
 

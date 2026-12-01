@@ -27,9 +27,6 @@ from typing import Any
 
 import psycopg
 import pytest
-from hypothesis import HealthCheck, settings
-from hypothesis.configuration import set_hypothesis_home_dir
-from hypothesis.database import DirectoryBasedExampleDatabase
 from psycopg import sql
 
 from dbprint.cli import run_log
@@ -43,24 +40,6 @@ from tests._provisioning import (
 )
 from tests._scripts import REPO_ROOT, load_script
 
-
-# `check` must not vary between runs, so its profile derandomizes; `local` searches wider and keeps
-# what it finds. DBPRINT_HYPOTHESIS_PROFILE picks one; Hypothesis' own state lives under /tmp.
-set_hypothesis_home_dir("/tmp/.hypothesis-dbprint")
-settings.register_profile("check", derandomize=True, database=None, deadline=None)
-# mutmut runs the suite several times in one process, so a test method meets a new `self` each run.
-settings.register_profile(
-    "mutate",
-    parent=settings.get_profile("check"),
-    suppress_health_check=[HealthCheck.differing_executors],
-)
-settings.register_profile(
-    "local",
-    max_examples=2000,
-    deadline=None,
-    database=DirectoryBasedExampleDatabase("/tmp/.hypothesis-dbprint/examples"),
-)
-settings.load_profile(os.environ.get("DBPRINT_HYPOTHESIS_PROFILE", "check"))
 
 # Not a plausible timestamp, so a normalized payload cannot pass for one a producer wrote.
 INSTANT_PLACEHOLDER = "<instant>"
@@ -126,7 +105,7 @@ _GROUPED_SUBSTRATES = {"databricks": 6, "bigquery": 8}
 
 _EVERY_SUBSTRATE_MARK = "every_substrate"
 
-# Vendors whose substrate is a server, a container or a JVM - what `just test-fast` never starts.
+# Vendors whose substrate is a server or a JVM - what `just test-fast` never starts.
 _SERVER_VENDORS = frozenset({"postgres", "mysql", "redshift", "databricks", "bigquery"})
 
 _LIVE_SERVER_MARK = "live_server"
@@ -277,7 +256,7 @@ def _available_mb() -> int | None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Mark tests that need a live server; spread each `_GROUPED_SUBSTRATES` vendor over its groups.
+    """Mark live-server tests and allow them loopback; spread each `_GROUPED_SUBSTRATES` vendor over its groups.
 
     Runs first: xdist's own hook reads the group into the node id, and sees no marker added later.
     """
@@ -289,6 +268,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
         if substrates & _SERVER_VENDORS:
             item.add_marker(_LIVE_SERVER_MARK)
+            item.add_marker(pytest.mark.allow_hosts(["127.0.0.1", "::1"]))
 
         vendor = next((vendor for vendor in _GROUPED_SUBSTRATES if vendor in substrates), None)
 

@@ -120,6 +120,21 @@ def render_domain(expr: str, sql_type: str) -> str:
             assert_never(shape)
 
 
+def render_temporal(expr: str, sql_type: str) -> str:
+    """`expr` as SPEC 2.2.4 writes a listed temporal value, exactly as `range` writes it.
+
+    `time with time zone` keeps its stored offset, and `24:00:00` survives where psycopg refuses it.
+    """
+
+    if temporal_shape(sql_type) is None:
+        return expr
+
+    if temporal_shape(sql_type) == "time_tz":
+        return _stored_offset_clock(expr)
+
+    return render_domain(expr, sql_type)
+
+
 def render_binary(expr: str) -> str:
     """A binary value as SPEC 2.2.4 spells it: lowercase hex, no prefix."""
 
@@ -152,6 +167,23 @@ def _calendar(expr: str, cast_type: str, body: str) -> str:
             || {era}
         END
         """
+
+
+def _stored_offset_clock(expr: str) -> str:
+    offset = f"EXTRACT(TIMEZONE FROM {expr})::INTEGER"
+    magnitude = f"ABS({offset})"
+    clock = _stripped(f"TO_CHAR({expr}::TIME, '{_CLOCK_PICTURE}')")
+    zone = (
+        f"CASE WHEN {offset} < 0 THEN '-' ELSE '+' END "
+        f"|| {_two_digits(f'{magnitude} / 3600')} || ':' || {_two_digits(f'{magnitude} % 3600 / 60')} "
+        f"|| CASE WHEN {magnitude} % 60 = 0 THEN '' ELSE ':' || {_two_digits(f'{magnitude} % 60')} END"
+    )
+
+    return f"{clock} || CASE WHEN {offset} = 0 THEN 'Z' ELSE ({zone}) END"
+
+
+def _two_digits(number: str) -> str:
+    return f"LPAD(({number})::TEXT, 2, '0')"
 
 
 def _stripped(rendered: str) -> str:

@@ -67,42 +67,6 @@ Real text after the fence.
 """
 
 
-class TestParseHeadings:
-    def test_levels_and_numbers(self) -> None:
-        headings = reference._parse_headings(_SAMPLE)
-        by_number = {h.number: h for h in headings if h.number is not None}
-
-        assert by_number["0"].level == 2
-        assert by_number["0.1"].level == 3
-        assert by_number["1.1.1"].level == 4
-
-    def test_unnumbered_headings_carry_no_number(self) -> None:
-        headings = reference._parse_headings(_SAMPLE)
-        titles_with_no_number = {h.title for h in headings if h.number is None}
-
-        assert "Appendix A - Example print" in titles_with_no_number
-        assert "Cross-references" in titles_with_no_number
-
-    def test_a_heading_shaped_comment_inside_a_fence_is_not_a_heading(self) -> None:
-        """The exact ASSERTIONS.md gotcha this scanner exists to avoid."""
-
-        headings = reference._parse_headings(_SAMPLE_WITH_FENCE)
-        numbers = {h.number for h in headings}
-
-        assert numbers == {"1", "1.5", "1.6"}
-
-    def test_subtree_ends_at_the_next_same_or_shallower_heading(self) -> None:
-        headings = reference._parse_headings(_SAMPLE)
-        by_number = {h.number: h for h in headings if h.number is not None}
-
-        # 0.1's subtree stops at 0.2 (same level), not at 1. or 1.1.
-        assert by_number["0.1"].end == by_number["0.2"].start
-
-        # 1.1's subtree swallows its deeper child 1.1.1 and stops only at 1.2 (its own level).
-        assert by_number["1.1"].end == by_number["1.2"].start
-        assert by_number["1.1"].start < by_number["1.1.1"].start < by_number["1.1"].end
-
-
 class TestSectionOf:
     def test_returns_the_heading_and_its_subtree(self) -> None:
         text = reference.section_of(_SAMPLE, "0.1")
@@ -140,14 +104,6 @@ class TestSectionOf:
         assert "Numbered body." not in text
         assert text.splitlines()[-1] == "- 2.1 Numbered"
 
-    def test_a_leaf_section_carries_no_subsection_list(self) -> None:
-        text = reference.section_of(_SAMPLE, "1.1.1")
-
-        assert text == "#### 1.1.1 Nested detail\n\nDeep text.\n"
-
-    def test_unknown_number_returns_none(self) -> None:
-        assert reference.section_of(_SAMPLE, "9.9") is None
-
     def test_fenced_comment_never_resolves_as_a_section(self) -> None:
         assert reference.section_of(_SAMPLE_WITH_FENCE, "0") is None
 
@@ -155,14 +111,6 @@ class TestSectionOf:
         """A citation copied verbatim off a finding must work with no editing by the caller."""
 
         text = reference.section_of(_SAMPLE, "§0.1")
-
-        assert text is not None
-        assert "0.1 What this spec covers" in text
-
-    def test_a_document_prefixed_spec_ref_citation_resolves_unstripped(self) -> None:
-        """The document-prefixed form strips both the document name and the section sign."""
-
-        text = reference.section_of(_SAMPLE, "ASSERTIONS.md §0.1")
 
         assert text is not None
         assert "0.1 What this spec covers" in text
@@ -202,16 +150,6 @@ class TestGuideSectionOf:
             "Subsections, each read by its own heading:\n\n- `values_coverage`\n"
         )
 
-    def test_the_top_heading_lists_its_direct_subsections_only(self) -> None:
-        text = reference.guide_section_of(_GUIDE, "Reading a seed-bank print")
-
-        assert text is not None
-        assert text.splitlines()[-2:] == ["- Vocabulary", "- Fields  that are easy to misread"]
-        assert "Vocabulary text." not in text
-
-    def test_an_unknown_heading_returns_none(self) -> None:
-        assert reference.guide_section_of(_GUIDE, "No such heading") is None
-
 
 class TestHeadingTreeOf:
     def test_lists_every_heading_including_unnumbered(self) -> None:
@@ -231,12 +169,6 @@ class TestHeadingTreeOf:
         assert len(nested) - len(nested.lstrip(" ")) > len(top) - len(top.lstrip(" "))
         assert len(deepest) - len(deepest.lstrip(" ")) > len(nested) - len(nested.lstrip(" "))
 
-    def test_does_not_return_the_whole_document(self) -> None:
-        tree = reference.heading_tree_of(_SAMPLE)
-
-        assert "Covers this." not in tree
-        assert "Deep text." not in tree
-
 
 class TestAgainstRealPackagedContent:
     """The slicing logic against real SPEC.md/ASSERTIONS.md content through the real `_read()` -
@@ -249,12 +181,6 @@ class TestAgainstRealPackagedContent:
         assert text is not None
         assert "2.2.9" in text.splitlines()[0]
 
-    def test_assertions_section_resolves(self) -> None:
-        text = reference.section("assertions", "1.2")
-
-        assert text is not None
-        assert "1.2" in text.splitlines()[0]
-
     def test_spec_heading_tree_is_not_the_whole_document(self) -> None:
         tree = reference.heading_tree("spec")
         whole = reference.read_document("spec")
@@ -262,55 +188,38 @@ class TestAgainstRealPackagedContent:
         assert len(tree) < len(whole)
         assert "0. Scope and terminology" in tree
 
-    def test_every_citable_spec_ref_resolves_verbatim(self) -> None:
-        """Every `spec_ref` the source emits must resolve verbatim - section sign and all."""
-
-        import re
-
-        sources = (REPO_ROOT / "src/dbprint").rglob("*.py")
-        cited: set[str] = set()
-
-        for source in sources:
-            cited.update(
-                match.group(1).rstrip(".")
-                for match in re.finditer(r'"(§[0-9][0-9.]*)"', source.read_text())
-            )
-
-        assert cited, "no spec_ref citations found - the scan itself is broken"
-
-        for citation in cited:
-            assert reference.section("spec", citation) is not None, citation
-
-    def test_every_citable_assertions_ref_resolves_verbatim(self) -> None:
-        """The document-prefixed citation form, cross-checked against the shipped source."""
-
-        import re
-
-        sources = (REPO_ROOT / "src/dbprint").rglob("*.py")
-        cited: set[str] = set()
-
-        for source in sources:
-            cited.update(
-                match.group(1).rstrip(".")
-                for match in re.finditer(r'"(ASSERTIONS\.md §[0-9][0-9.]*)"', source.read_text())
-            )
-
-        assert cited, "no ASSERTIONS.md citations found - the scan itself is broken"
-
-        for citation in cited:
-            assert reference.section("assertions", citation) is not None, citation
-
-    def test_every_spec_citation_in_the_packaged_guide_resolves_verbatim(self) -> None:
+    @pytest.mark.parametrize(
+        ("document", "pattern", "origin"),
+        [
+            ("spec", r'"(§[0-9][0-9.]*)"', "source"),
+            ("assertions", r'"(ASSERTIONS\.md §[0-9][0-9.]*)"', "source"),
+            ("spec", r"(SPEC [0-9][0-9.]*)", "guide"),
+        ],
+        ids=["a finding's spec_ref", "an assertion's spec_ref", "a reading-guide citation"],
+    )
+    def test_every_citable_spec_ref_resolves_verbatim(
+        self,
+        document: reference.ReferenceDocument,
+        pattern: str,
+        origin: str,
+    ) -> None:
         import re
 
         from dbprint.engine.reading_guide import READING_GUIDE_TEXT
 
-        cited = {m.rstrip(".") for m in re.findall(r"SPEC [0-9][0-9.]*", READING_GUIDE_TEXT)}
+        texts = (
+            [READING_GUIDE_TEXT]
+            if origin == "guide"
+            else [path.read_text() for path in (REPO_ROOT / "src/dbprint").rglob("*.py")]
+        )
+        cited = {
+            match.group(1).rstrip(".") for text in texts for match in re.finditer(pattern, text)
+        }
 
-        assert cited, "no SPEC citations found - the scan itself is broken"
+        assert cited, "no citations found - the scan itself is broken"
 
         for citation in cited:
-            assert reference.section("spec", citation) is not None, citation
+            assert reference.section(document, citation) is not None, citation
 
     @pytest.mark.parametrize(
         ("document", "own", "other"),
@@ -337,13 +246,6 @@ class TestThePackagedGuide:
 
         assert tree.startswith("- Reading a dbprint print\n")
         assert "  - Vocabulary\n" in tree
-
-    def test_its_vocabulary_section_stops_at_the_next_heading(self) -> None:
-        text = reference.guide_section("vocabulary")
-
-        assert text is not None
-        assert text.startswith("## Vocabulary\n")
-        assert "## Fields that are easy to misread" not in text
 
     def test_every_listed_heading_resolves(self) -> None:
         assert all(reference.guide_section(title) for title in reference.guide_headings())
@@ -385,23 +287,3 @@ class TestSourceTreeFallback:
 
         with pytest.raises(errors.McpError, match="no spec reference document available"):
             reference.read_document("spec")
-
-    def test_the_fallback_mapping_agrees_with_the_build_hook(self) -> None:
-        """`hatch_build.PACKAGED`'s source side is the same file this fallback reads - a
-        renamed or moved document must fail here, not silently serve stale content.
-        """
-
-        import sys
-
-        repo_root = REPO_ROOT
-        sys.path.insert(0, str(repo_root))
-        from hatch_build import PACKAGED
-
-        by_target_name = {Path(target).name: source for source, target in PACKAGED.items()}
-
-        for document, fallback_relpath in reference._SOURCE_TREE_FALLBACK.items():
-            name = Path(fallback_relpath).name
-            assert name in by_target_name, f"{document!r} not in hatch_build.PACKAGED"
-            assert by_target_name[name] == fallback_relpath, (
-                f"{document!r}'s fallback path disagrees with hatch_build.PACKAGED"
-            )

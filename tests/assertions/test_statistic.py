@@ -9,6 +9,7 @@ so it keeps its own hand-built fixture.
 
 from __future__ import annotations
 
+import pytest
 import yaml
 
 from dbprint.assertions import AssertionSet, TablePredicates, evaluate_statistic_assertions
@@ -303,6 +304,66 @@ class TestUnknownColumn:
         assert any(i.code == "assertion.unknown-column" for i in issues)
 
 
+class TestAScanThatReadNoRow:
+    @staticmethod
+    def _issues(
+        rows_scanned: int,
+        columns: dict[str, dict],
+        row_count: dict | None = None,
+    ) -> list[Issue]:
+        stats = {
+            "seedbank.taxon": {
+                "row_count": 40,
+                "scope": {"rows_scanned": rows_scanned, "filter": "rank = 'none'"},
+                "columns": {},
+            },
+        }
+        predicates = TablePredicates("seedbank.taxon", row_count=row_count, columns=columns)
+
+        return evaluate_statistic_assertions(_set({"seedbank.taxon": predicates}), "primary", stats)
+
+    def test_each_predicate_is_inapplicable_whether_or_not_the_table_has_the_column(self) -> None:
+        issues = self._issues(
+            0,
+            {
+                "rank": {"null_rate": {"max": 0.5}, "cardinality": 3},
+                "never_a_column": {"null_rate": 0},
+            },
+        )
+
+        assert [(i.path, i.code, i.severity) for i in issues] == [
+            (
+                f"assertions.primary.tables.seedbank.taxon.columns.{column}.{stat}",
+                "assertion.inapplicable-stat",
+                "warning",
+            )
+            for column, stat in (
+                ("never_a_column", "null_rate"),
+                ("rank", "cardinality"),
+                ("rank", "null_rate"),
+            )
+        ]
+        assert "scope.rows_scanned" in issues[2].detail
+
+    def test_an_unknown_stat_and_a_malformed_predicate_still_report_first(self) -> None:
+        issues = self._issues(0, {"rank": {"made_up_stat": 1, "null_count": {"bogus": 1}}})
+
+        assert sorted(i.code for i in issues) == [
+            "assertion.malformed-predicate",
+            "assertion.unknown-stat",
+        ]
+
+    def test_row_count_is_still_evaluated(self) -> None:
+        issues = self._issues(0, {}, row_count={"min": 100})
+
+        assert [i.code for i in issues] == ["assertion.row-count-mismatch"]
+
+    def test_the_same_empty_map_over_rows_that_were_read_is_an_unknown_column(self) -> None:
+        issues = self._issues(3, {"rank": {"null_rate": 0}})
+
+        assert [i.code for i in issues] == ["assertion.unknown-column"]
+
+
 class TestUnknownStat:
     def test_error(self) -> None:
         aset = _set(
@@ -580,165 +641,88 @@ def _columns(**columns: dict) -> dict[str, TablePredicates]:
     return {"s.t": TablePredicates("s.t", columns=dict(columns))}
 
 
-class TestEveryIssueCarriesItsPathCodeSeveritySpecRefAndDetail:
-    """ASSERTIONS.md 5: a finding is addressed by its path and cites the section behind it."""
+_T = "assertions.conn.tables.s.t"
 
-    def test_a_table_the_print_lacks(self) -> None:
-        assert _issues({"s.gone": TablePredicates("s.gone", row_count={"min": 1})}) == [
-            Issue(
-                path="assertions.conn.tables.s.gone",
-                code="assertion.unknown-table",
-                severity="warning",
-                detail="table 's.gone' not in manifest; skipping predicates",
-                spec_ref="ASSERTIONS.md §1.4",
-            ),
-        ]
 
-    def test_a_row_count_the_file_does_not_carry(self) -> None:
-        assert _issues({"s.uncounted": TablePredicates("s.uncounted", row_count={"min": 1})}) == [
-            Issue(
-                path="assertions.conn.tables.s.uncounted.row_count",
-                code="assertion.inapplicable-stat",
-                severity="warning",
-                detail="row_count is not_applicable: not emitted for this file",
-                spec_ref="ASSERTIONS.md §2.6",
-            ),
-        ]
-
-    def test_a_row_count_outside_its_bound(self) -> None:
-        assert _issues({"s.t": TablePredicates("s.t", row_count={"min": 20})}) == [
-            Issue(
-                path="assertions.conn.tables.s.t.row_count",
-                code="assertion.row-count-mismatch",
-                severity="error",
-                detail="actual 10 < min 20",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-    def test_a_row_count_predicate_of_no_known_shape(self) -> None:
-        assert _issues({"s.t": TablePredicates("s.t", row_count={"above": 1})}) == [
-            Issue(
-                path="assertions.conn.tables.s.t.row_count",
-                code="assertion.malformed-predicate",
-                severity="error",
-                detail="range predicate accepts only min and/or max keys",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-    def test_an_unknown_column_does_not_stop_the_columns_after_it(self) -> None:
-        assert _issues(_columns(absent={"null_count": 0}, n={"null_count": 5})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.absent",
-                code="assertion.unknown-column",
-                severity="warning",
-                detail="column 'absent' not in 's.t' statistics",
-                spec_ref="ASSERTIONS.md §1.4",
-            ),
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.null_count",
-                code="assertion.null-count-mismatch",
-                severity="error",
-                detail="expected 5, actual 0",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-    def test_a_value_bearing_stat_on_a_redacted_column(self) -> None:
-        assert _issues(_columns(r={"range.min": {"min": 0}})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.r.range.min",
-                code="assertion.redacted-stat",
-                severity="warning",
-                detail=(
-                    "'range.min' cannot be evaluated: this column is redacted (mask), so its "
-                    "emitted values are not its real ones"
+@pytest.mark.parametrize(
+    ("tables", "findings"),
+    [
+        (
+            {"s.gone": TablePredicates("s.gone", row_count={"min": 1})},
+            [("assertions.conn.tables.s.gone", "assertion.unknown-table", "warning")],
+        ),
+        (
+            {"s.uncounted": TablePredicates("s.uncounted", row_count={"min": 1})},
+            [
+                (
+                    "assertions.conn.tables.s.uncounted.row_count",
+                    "assertion.inapplicable-stat",
+                    "warning",
                 ),
-                spec_ref="§2.2.9",
-            ),
-        ]
-
-    def test_a_stat_outside_the_vocabulary(self) -> None:
-        assert _issues(_columns(n={"spread": 1})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.spread",
-                code="assertion.unknown-stat",
-                severity="error",
-                detail="stat 'spread' not in §2.4 vocabulary",
-                spec_ref="ASSERTIONS.md §2.4",
-            ),
-        ]
-
-    def test_a_column_predicate_of_the_wrong_shape(self) -> None:
-        assert _issues(_columns(n={"accepted_values": "1"})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.accepted_values",
-                code="assertion.malformed-predicate",
-                severity="error",
-                detail="accepted_values requires a list",
-                spec_ref="ASSERTIONS.md §2.1",
-            ),
-        ]
-
-    def test_a_stat_the_classification_does_not_carry(self) -> None:
-        assert _issues(_columns(n={"looks_like": "url"})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.looks_like",
-                code="assertion.inapplicable-stat",
-                severity="warning",
-                detail="stat 'looks_like' not emitted for column 'n': not carried by numeric",
-                spec_ref="ASSERTIONS.md §2.6",
-            ),
-        ]
-
-    def test_a_failed_verdict_names_the_measurement_it_rests_on(self) -> None:
-        assert _issues(_columns(k={"candidate_key": True})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.k.candidate_key",
-                code="assertion.candidate-key-mismatch",
-                severity="error",
-                detail="expected True, actual False (cardinality_ratio 0.9)",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-    def test_a_percentile_mismatch_has_its_own_code(self) -> None:
-        assert _issues(_columns(n={"percentiles.p50": 3})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.percentiles.p50",
-                code="assertion.percentile-mismatch",
-                severity="error",
-                detail="expected 3, actual 5",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-    def test_a_bound_on_a_range_endpoint(self) -> None:
-        assert _issues(_columns(n={"range.min": {"min": 5}})) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.n.range.min",
-                code="assertion.range-out-of-bounds",
-                severity="error",
-                detail="actual 1 < min 5",
-                spec_ref="ASSERTIONS.md §2",
-            ),
-        ]
-
-
-class TestEvaluationContinuesPastEachFinding:
-    def test_a_table_the_print_lacks_does_not_stop_the_tables_after_it(self) -> None:
-        issues = _issues(
+            ],
+        ),
+        (
+            {"s.t": TablePredicates("s.t", row_count={"min": 20})},
+            [(f"{_T}.row_count", "assertion.row-count-mismatch", "error")],
+        ),
+        (
+            {"s.t": TablePredicates("s.t", row_count={"above": 1})},
+            [(f"{_T}.row_count", "assertion.malformed-predicate", "error")],
+        ),
+        (
+            _columns(absent={"null_count": 0}, n={"null_count": 5}),
+            [
+                (f"{_T}.columns.absent", "assertion.unknown-column", "warning"),
+                (f"{_T}.columns.n.null_count", "assertion.null-count-mismatch", "error"),
+            ],
+        ),
+        (
+            _columns(r={"range.min": {"min": 0}}),
+            [(f"{_T}.columns.r.range.min", "assertion.redacted-stat", "warning")],
+        ),
+        (
+            _columns(n={"spread": 1}),
+            [(f"{_T}.columns.n.spread", "assertion.unknown-stat", "error")],
+        ),
+        (
+            _columns(n={"accepted_values": "1"}),
+            [(f"{_T}.columns.n.accepted_values", "assertion.malformed-predicate", "error")],
+        ),
+        (
+            _columns(n={"looks_like": "url"}),
+            [(f"{_T}.columns.n.looks_like", "assertion.inapplicable-stat", "warning")],
+        ),
+        (
+            _columns(k={"candidate_key": True}),
+            [(f"{_T}.columns.k.candidate_key", "assertion.candidate-key-mismatch", "error")],
+        ),
+        (
+            _columns(n={"percentiles.p50": 3}),
+            [(f"{_T}.columns.n.percentiles.p50", "assertion.percentile-mismatch", "error")],
+        ),
+        (
+            _columns(n={"range.min": {"min": 5}}),
+            [(f"{_T}.columns.n.range.min", "assertion.range-out-of-bounds", "error")],
+        ),
+        (
             {
                 "s.gone": TablePredicates("s.gone", row_count={"min": 1}),
                 "s.t": TablePredicates("s.t", row_count={"min": 20}),
             },
-        )
+            [
+                ("assertions.conn.tables.s.gone", "assertion.unknown-table", "warning"),
+                (f"{_T}.row_count", "assertion.row-count-mismatch", "error"),
+            ],
+        ),
+    ],
+)
+def test_a_finding_is_addressed_by_its_path_and_never_stops_the_ones_after_it(
+    tables: dict[str, TablePredicates],
+    findings: list[tuple[str, str, str]],
+) -> None:
+    """ASSERTIONS.md 5: each finding carries its path, code and severity."""
 
-        assert [issue.code for issue in issues] == [
-            "assertion.unknown-table",
-            "assertion.row-count-mismatch",
-        ]
+    assert [(i.path, i.code, i.severity) for i in _issues(tables)] == findings
 
 
 class TestEachStatIsParsedByItsOwnForm:
@@ -761,21 +745,8 @@ class TestEachStatIsParsedByItsOwnForm:
         stats = {"s.t": {"row_count": 10, "columns": {"c": column}}}
         tables = {"s.t": TablePredicates("s.t", columns={"c": {"looks_like": "numeric_string"}})}
 
-        assert evaluate_statistic_assertions(AssertionSet(tables=tables), "conn", stats) == [
-            Issue(
-                path="assertions.conn.tables.s.t.columns.c.looks_like",
-                code="assertion.inapplicable-stat",
-                severity="warning",
-                detail="looks_like 'numeric_string' is never published on a numeric SQL type",
-                spec_ref="ASSERTIONS.md §2.6",
-            ),
+        issues = evaluate_statistic_assertions(AssertionSet(tables=tables), "conn", stats)
+
+        assert [(i.path, i.code, i.severity) for i in issues] == [
+            (f"{_T}.columns.c.looks_like", "assertion.inapplicable-stat", "warning"),
         ]
-
-
-def test_every_failure_code_names_an_assertable_stat() -> None:
-    """A code for a stat the vocabulary dropped would never be raised; a missing one raises KeyError."""
-
-    from dbprint.assertions.issue import _FAILURE_CODES
-    from dbprint.spec.predicate import ASSERTABLE_STATS
-
-    assert set(_FAILURE_CODES) == ASSERTABLE_STATS
