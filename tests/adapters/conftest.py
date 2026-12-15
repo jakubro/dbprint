@@ -2163,6 +2163,9 @@ def databricks_spark_session() -> Iterator[Any]:
 
     ensure_java()
 
+    # Spark binds to a LAN interface, and warns, when the hostname resolves to loopback.
+    os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+
     from delta import configure_spark_with_delta_pip
     from pyspark.errors import PySparkRuntimeError
     from pyspark.sql import SparkSession
@@ -2198,9 +2201,9 @@ def databricks_spark_session() -> Iterator[Any]:
                 with delta_resolution():
                     spark = configure_spark_with_delta_pip(builder).getOrCreate()
             except PySparkRuntimeError as exc:
-                message = _substrates.start_failure("databricks (local Spark)", str(exc), root)
-
-                raise RuntimeError(message) from exc
+                raise RuntimeError(
+                    _substrates.start_failure("databricks (local Spark)", str(exc), root),
+                ) from exc
 
             spark.sparkContext.setLogLevel("ERROR")
 

@@ -76,9 +76,7 @@ def _rewrite_one(match: re.Match[str], doc_dir: str) -> str:
     route = _route(resolved) if target_path.endswith(".md") else None
 
     if resolved.startswith("..") and route is None:
-        message = f"link target escapes the docs root: {target}"
-
-        raise ValueError(message)
+        raise ValueError(f"link target escapes the docs root: {target}")
 
     if route is not None:
         return f"[{label}]({SITE_ORIGIN}{SITE_BASE}/{route}/{suffix})"

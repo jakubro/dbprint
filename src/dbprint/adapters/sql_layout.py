@@ -1,4 +1,4 @@
-"""Assemble SQL lists, wrappers and calls built in code (GUIDELINES.md 2, `adapters`).
+"""Assemble SQL lists, wrappers and calls built in code (GUIDELINES.md, `adapters`).
 
 A fragment is built at column zero; the statement it lands in says how deep it sits.
 """

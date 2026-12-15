@@ -1,6 +1,6 @@
 """Fail on hand-written SQL that breaks the house style: `.sql` files and the adapter pages' fences.
 
-The style (GUIDELINES.md 2, `adapters`) is checked on one statement by token and parse tree. An
+The style (GUIDELINES.md, `adapters`) is checked on one statement by token and parse tree. An
 opaque command (`SHOW`, `DESCRIBE`) is held to casing alone; layout binds queries and DML only.
 """
 

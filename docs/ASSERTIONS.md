@@ -113,7 +113,7 @@ assertions:
 
 ---
 
-## 2. Statistic assertions - stat predicates
+## 2. Statistic assertions — stat predicates
 
 Statistic assertion predicates are declarative comparisons against the statistics vocabulary specified in [SPEC §2.2](format/v1/SPEC.md#22-statisticsyaml). They are evaluated against committed `statistics.yaml` in offline mode, and against live re-extracted statistics in online mode.
 

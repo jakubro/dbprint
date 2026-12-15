@@ -8,7 +8,8 @@ Only its whole-line comments outside heredoc bodies and quoted strings are check
 A heredoc the file never closes fails the check.
 `--javascript` adds tracked JS and TS files outside `JS_SKIPPED`; JSX text is not code.
 Each such file opens with a comment, and every comment in it is ASCII.
-Files under `harness/` are not checked; ruff's `RUF001`-`RUF003` miss the em dash.
+Files under a `harness/` folder holding no `__init__.py` are not checked.
+Ruff's `RUF001`-`RUF003` miss the em dash.
 Every run first checks planted sources, and fails when one reads wrong or no file is listed.
 """
 
@@ -564,7 +565,7 @@ def _all_files() -> list[str]:
             return sorted(
                 entry
                 for entry in set(listed.split("\0"))
-                if entry and "harness" not in Path(entry).parts and (REPO_ROOT / entry).is_file()
+                if entry and not _in_harness_folder(entry) and (REPO_ROOT / entry).is_file()
             )
 
     return sorted(
@@ -575,7 +576,16 @@ def _all_files() -> list[str]:
             part in {"__pycache__", "node_modules", ".git"} or part.startswith(".venv")
             for part in path.parts
         )
-        and "harness" not in path.relative_to(REPO_ROOT).parts
+        and not _in_harness_folder(path.relative_to(REPO_ROOT).as_posix())
+    )
+
+
+def _in_harness_folder(entry: str) -> bool:
+    parts = Path(entry).parts
+
+    return any(
+        part == "harness" and not REPO_ROOT.joinpath(*parts[: index + 1], "__init__.py").is_file()
+        for index, part in enumerate(parts[:-1])
     )
 
 

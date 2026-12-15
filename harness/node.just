@@ -57,7 +57,7 @@ test-node *ARGS:
 test-cov-node *ARGS:
     just test-node --coverage "$@"
 
-# Format check, lint, types and unused code
+# Format check, lint, JSDoc layout, types and unused code
 lint-node:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -67,6 +67,10 @@ lint-node:
         if has "@biomejs/biome"; then
             echo "==> biome$where"
             npx biome check --error-on-warnings 2>&1 | {{ WARNINGS }}
+        fi
+        if has eslint; then
+            echo "==> eslint$where"
+            npx eslint --max-warnings 0 2>&1 | {{ WARNINGS }}
         fi
         if has typescript && [ -f tsconfig.json ]; then
             echo "==> tsc$where"
@@ -121,13 +125,17 @@ e2e *ARGS: build-e2e
 build-e2e:
     @true
 
-# Auto-fix lint and formatting
+# Auto-fix JSDoc layout, lint and formatting
 fix-node:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ NODE_HELPERS }}
     for dir in {{ NODE_DIRS }}; do
         visit
-        has "@biomejs/biome" || continue
-        npx biome check --write 2>&1
+        if has eslint; then
+            npx eslint --fix 2>&1
+        fi
+        if has "@biomejs/biome"; then
+            npx biome check --write 2>&1
+        fi
     done

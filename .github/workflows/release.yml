@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Build the wheel and sdist
         shell: bash
@@ -47,8 +47,8 @@ jobs:
         if: ${{ hashFiles('server.json') != '' }}
         run: |
           curl -fsSLo mcp-publisher.tar.gz \
-            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.6/mcp-publisher_linux_amd64.tar.gz
-          echo "1fbe93fc0783c2394d8012c8d6e50a59e98cb2cc2d216264cc69f405d0e21340  mcp-publisher.tar.gz" \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.26/mcp-publisher_linux_amd64.tar.gz
+          echo "0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  mcp-publisher.tar.gz" \
             | sha256sum -c -
           tar xzf mcp-publisher.tar.gz mcp-publisher
 

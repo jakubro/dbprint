@@ -2,186 +2,17 @@
 
 > **Audience**: engineers working on this codebase. Not end users — nothing here describes how to use dbprint, and nothing here is part of its public contract.
 >
-> **Purpose**: Coding conventions, style rules, and development commands. For how the pieces fit together at runtime, see [ARCHITECTURE.md](ARCHITECTURE.md). For the on-disk format contract, see [format/v1/SPEC.md](format/v1/SPEC.md) (normative).
+> **Purpose**: the conventions code, tests and documents in this repository follow. For how the pieces fit together at runtime, see [ARCHITECTURE.md](ARCHITECTURE.md). For the on-disk format contract, see [format/v1/SPEC.md](format/v1/SPEC.md) (normative).
 
-Conventions here reflect patterns **actually in the codebase**. Focus is on what is easy to get wrong — not on what a competent Python engineer already does by reflex.
+<!-- shared:conventions -->
+Each rule names what is easy to get wrong, not what a competent engineer already does by reflex. A rule a tool enforces is still written down, so code is right the first time.
+<!-- /shared:conventions -->
 
-**Mandatory**: run `just check` before every commit and fix every issue. A diff touching only comments and docstrings runs `just lint` instead; its tests are skipped.
+Conventions here reflect patterns **actually in the codebase**.
 
-**Comments describe current state, not change history.** No "was", "previously", "renamed from", "now does X instead of Y". Git tracks history; a comment explains what exists now and why it is non-obvious.
+**Test substrates are named here and in `ARCHITECTURE.md` only** — a user page states what the adapter does, not what the suite runs it on. The generators under `scripts/` emit the markdown shape the docs keep. `just lint` enforces both.
 
-**No ephemeral coordination identifiers in source.** Issue numbers, dates, and tracker tags do not belong in code, comments, docstrings, or test names — a reader of this repository cannot resolve them. Code describes what is true now.
-
-**Python prose is ASCII; string literals are not policed.** Docstrings and comments stay inside `\x00-\x7F` — `just lint` fails otherwise, naming the file and line. Spec citations are written `SPEC 2.2.3` / `MCP.md 3.1`, never with a section sign. Prose dashes are the ASCII hyphen.
-
-String literals are exempt as a **category**, not per line, and the boundary is drawn from the AST rather than from `noqa` markers: a string that is the first statement of a module, class or function is a docstring and is policed; every other string constant is data and is not. The exemption is deliberate — `spec_ref` values are written to the terminal by `check` and the format specification illustrates that field with a section sign, so rewriting them would both change what users see and diverge from the normative document. Error-message literals reach stderr for the same reason. This file and the rest of `docs/` are Markdown and out of scope.
-
-Ruff's `RUF001`-`RUF003` are enabled but are **not** this gate: they flag only characters confusable with ASCII, so they miss the em dash, the section sign and the box-drawing dash entirely. They stay on as defence in depth against homoglyphs.
-
-**Markdown prose is one line per paragraph, with em dashes.** A paragraph, list item or quote is never hard-wrapped, and a dash is `—`, never a spaced hyphen; the generators under `scripts/` emit the same shape. Test substrates are named here and in `ARCHITECTURE.md` only — a user page states what the adapter does, not what the suite runs it on. `just lint` enforces all three.
-
----
-
-## 0. Development commands
-
-All commands run from the repository root via [just](https://github.com/casey/just). `just` (no args) lists them.
-
-```bash
-just check       # full pre-commit gate: lint, the coverage-gated suite, then just e2e. Run before every commit.
-just fix         # auto-fix: ruff check --fix + ruff format + ty check --fix, then Biome's fixes over site/ and e2e/
-just lint        # ruff check + ruff format --check + ty check + deptry + lint-imports + vulture
-                 # + Biome, tsc and knip over site/ and e2e/
-                 # + the ASCII prose check over every Python and JavaScript file
-                 # + the number-spelling, identifier, rendering-rule, exact-numerics and SQL-style checks
-                 # + the doc-shape, FQN and artifact-name checks
-                 # + ruff's ban on a PyYAML loader outside spec/artifact_yaml.py and config/
-                 # + jscpd
-                 # jscpd fails on a clone missing from .jscpd-baseline.json, naming both sides,
-                 # on an accepted clone with no reason in .jscpd-reasons.json, on a reason with no clone,
-                 # and on an accepted clone the scan finds less often than accepted
-just dupes       # refresh .jscpd-baseline.json, then print each accepted clone with its reason and both sides;
-                 # write each reason under its fingerprint and commit both files together
-just mutate-python PKG # mutation-test spec, assertions or conformance against its own tests, in a /tmp copy
-                 # by hand, never in check; prints each surviving mutant as a diff
-just test-python [ARGS] # pytest, no coverage; ARGS narrows (just test-python tests/engine -k diff)
-                 # just test and just test-cov take no arguments: the repository runs Python and node
-                 # prints one SKIPPED line per distinct skip reason, with its count
-                 # stops at a 45-minute wall clock or 80 GiB total memory in use (PSS), naming the cap
-just test-cov    # pytest with coverage (term-missing); what `check` runs
-just test-fast   # every test needing no database server or JVM; parallel, no coverage
-                 # the inner loop while editing - never the commit gate, which is `check`
-just docs        # regenerate every generated document: CLI.md, MCP.md's tool schemas,
-                 # reference/conformance.md, reference/statistics-matrix.md, the reading guide,
-                 # the annotation schemas, the project schema's closed vocabularies
-just example     # regenerate the reference example against a throwaway Postgres; golden-tested
-just example-vocabulary  # regenerate the vocabulary example the same way
-just demo        # regenerate the landing page's terminal recording; golden-tested
-just site        # build the documentation site: npm ci, astro build, then a dead-link check
-just preview     # serve docs/ with live reload
-just e2e         # browser journeys over the site `dbprint docs build` writes for the reference example, with image
-                 # goldens drawn inside Playwright's image; `just e2e --update-snapshots` re-records them
-                 # check runs it last
-just install     # uv sync --locked --extra dev --extra mcp --extra docs; npm ci in site/ and e2e/, Playwright's
-                 # Chromium and the site's Astro types; then resolve Delta's jars for the Spark suite
-```
-
-- **No gate prints a warning, and a warning fails the step that prints it.** pytest runs with `filterwarnings = ["error"]`, so a warning fails the test that raises it; `install`, `lint` and `site` pass their output through `harness/warnings.py`, which fails on a warning line, as the release workflow's `uv build` does; `site` pipes `npm run build` through it too, and the site's logger fails the build on a warning Astro reports itself, the Pages workflow included. A warning dbprint cannot remove at its cause is dropped by name with the reason it cannot — an `ignore` in one test's `filterwarnings` mark, the Spark launcher lines `install` drops by name, Vite's chunk-size limit sized to Mermaid's own chunks — so any other warning from the same tool still fails.
-
-- **Python 3.13+.** Linting and formatting: `ruff` (line length 100, isort enabled). Type checking: `ty`. Tests: `pytest`.
-- **No upper bound on the lint/type-check toolchain.** `ruff` and `ty` track their latest release deliberately — `ruff.toml` enables `default + extend-select`, never an enumerated rule list, so a version bump adopts whatever the new default is rather than freezing the set this project started with. A rule that turns out not to fit gets a stated per-site suppression (see §1 Error handling), never a config-level opt-out that silently re-narrows the set.
-- **Coverage is gated at `check`, not at `test-python`.** `check` runs `test-cov`, which enforces `fail_under` in `pyproject.toml`, the one place the number lives. The floor is 65; no test is written to hold it, and a line reached only through a private helper's test is not covered. `just test-python` deliberately skips coverage so a scoped run (`just test-python tests/cli`) measures nothing and fails nothing — coverage of the whole package is only meaningful for the whole suite.
-- **A per-file coverage percentage disagreeing between two runs of an unchanged tree is worth a second run before it is trusted as a regression.** Re-run `test-cov` once more on the same tree; only a repeat disagreement is real. A single run's number is not self-certifying — coverage.py's own run-to-run stability on this suite has not been proven.
-- **`-n auto` is sized by memory, not by cores.** `tests/conftest.py` divides the smallest of a 32 GiB ceiling, the cgroup limit and `MemAvailable` by a per-worker allowance; `DBPRINT_TEST_MEMORY_MB` overrides the ceiling.
-- **Postgres and MariaDB are one server per run, shared by every worker.** The first worker to need one starts it; each test takes its own database, and the run's controller stops the server at session end. A Spark session and the BigQuery emulator cannot be shared that way, so `--dist loadgroup` spreads their tests over a few xdist groups, one instance each (`_GROUPED_SUBSTRATES` in `tests/conftest.py`).
-- **A test needing a server says so at collection.** The collection hook marks an item `live_server` from its fixtures: a substrate fixture taken as an argument, or a vendor parameter resolved through `adapter_factory` / `sql_adapter_factory`. A fixture fetched inside the body with `request.getfixturevalue` and no vendor parameter is invisible to it, so `test-fast` would start that server — take the fixture as an argument instead.
-- **Optional extras**: `postgres` (`psycopg[binary]`), `mysql` (`mysql-connector-python`), `snowflake` (`snowflake-connector-python`), `duckdb` (`duckdb`), `clickhouse` (`clickhouse-connect`), `redshift` (`redshift-connector`), `databricks` (`databricks-sql-connector`), `bigquery` (`google-cloud-bigquery`), `mcp` (the `serve` command: the MCP SDK plus the anyio, Starlette and uvicorn it imports directly), `docs` (the `dbprint docs` site: Flask, Markdown, inflect, and the Jinja2 and MarkupSafe it imports directly), `dbt` (`sqlglot`, for `dbt_manifest` lineage). `deptry` fails `lint` on a package imported but not declared, or declared but imported by nothing; a connector imported through `importlib` and the test toolchain are named in `[tool.deptry]` instead. `dev` pulls the test + lint toolchain, plus `chdb` for the ClickHouse contract suite — the one substrate here that is a library, not a server — and `pyspark`/`delta-spark` for the Databricks one. Redshift has no substrate of any kind, local or in-process; its contract suite runs against Postgres, wrapped in a shim that answers the Redshift-only catalog statements from Postgres's own catalog (tests/adapters/conftest.py). Databricks has none either: its production driver speaks Databricks' own wire protocol, which nothing local can stand in for, so its contract suite runs a real local PySpark + Delta session instead — a genuine engine, but the `information_schema`-absent fallback path only, never real Unity Catalog. BigQuery's contract suite runs against a real `goccy/bigquery-emulator` container instead, reached through a REST-based test cursor rather than the real `google-cloud-bigquery` client (measured to hang against this emulator) — a genuine query engine, but several `INFORMATION_SCHEMA` views are absent from it regardless. Vendor connectors are imported lazily so a base install never pays for them (see §1, Imports).
-- **Virtualenv**: the `justfile` auto-routes `uv` to a container-local venv under `/tmp` when it detects a container; otherwise it uses `.venv/` in the working directory. Do not run `uv sync` directly inside a container — go through `just`.
-
----
-
-## 1. Python conventions
-
-These apply to every package. They are uniform across the codebase; deviations are bugs.
-
-### Module layout and docstrings
-
-- **Every `.py` file opens with a module docstring**, then a blank line, then `from __future__ import annotations`, then imports. The docstring's first line is a one-line summary; further lines are rare — see the terseness rule below.
-- **Blank line after any docstring** — module, class, function — before the body.
-- **One line is the default for every docstring and comment, not the floor.** Multi-line is earned by a caller's need — a non-obvious contract, an edge case, a `Raises` clause — never by a maintainer's argument for the code. Cite (`SPEC N.N`, `ARCHITECTURE.md §N`) instead of re-deriving what the citation already says; alternatives-considered reasoning and worked numeric examples belong in a test or nowhere, not in the docstring.
-- **Class docstring wherever the name does not carry the role.** Always on dataclasses and records, whose field semantics and sort/identity rules need stating. One line unless those rules need explaining. A `Test*` class carries one only when the grouping's rationale is not already in its name; a `test_*` function's name is its description.
-- **Function docstring on public functions**, sized to complexity: a one-liner when the name + signature already tell the story, multi-line only when behavior, an edge case, or a `Raises` contract cannot be read off the signature. Private helpers may omit the docstring when self-evident.
-- Do not restate the signature or type hints in prose. Document *why* and *what is not obvious* — in the fewest words that carry it.
-- **Comment/docstring lines stay under ~100 chars** (ruff's `line-length`). Compress wording first; if content genuinely doesn't fit, split into multiple tight lines (each a complete thought), never one crammed mega-line or word-wrapped prose.
-- **Public definitions precede private ones at module level**, so the surface reads before the machinery. Two shapes are exempt because moving them breaks or obscures resolution: a private consumed at import time (a decorator target such as `cli/main.py`'s root group, a `Protocol` named in a signature below it, a helper feeding a module-level constant or a registration call), and `spec/predicate.py`, whose `parse` / `_parse_*` / `evaluate` / `_eval_*` grouping mirrors the two branches a new predicate form must add and is worth more than the ordering.
-
-### Type hints
-
-- **`from __future__ import annotations` in every module that contains code.** `ruff.toml` sets `required-imports`, so `just check` fails any module that omits it. Package markers holding nothing but a docstring are the one exception — there is nothing to annotate, and ruff does not flag them.
-- **PEP 604 unions and built-in generics**: `str | None`, `list[str]`, `dict[str, Any]`, `tuple[str, ...]`. Never `Optional`, `Union`, `typing.List`.
-- **Return type on every function**, including `-> None`.
-- **`Protocol` for structural contracts** (cursor seams, callback shapes) — method bodies are `...`. Use a `Callable[...]` type alias for factory hooks.
-- `cast(...)` is the sanctioned escape hatch for narrowing catalog strings into a `Literal` or bridging a known signature mismatch. Use it with a short comment, not as a habit.
-
-### Imports
-
-```python
-from __future__ import annotations
-
-import json
-from pathlib import Path
-
-import yaml
-
-from dbprint.config import StatisticsConfig
-from .base import Adapter
-```
-
-- Four groups, blank-line separated: `__future__` -> stdlib -> third-party -> first-party. Intra-package relative imports continue the first-party group with no blank line between them (`ruff.toml` sets `no-lines-before = ["local-folder"]`, so isort enforces exactly this). Two blank lines before the first definition.
-- **Cross-package imports are absolute** (`from dbprint.engine import ...`); **intra-package imports are relative** (`from .base import ...`), including the parent package (`from ..errors import ...`).
-- Alias a sibling helper module only when its bare name would collide with a local binding: `from . import introspect as introspect_module` because `introspect` is also a variable there. Where no collision exists, import it bare (`from . import errors`).
-- **Lazy / function-scoped imports** for two reasons only: (1) optional vendor extras — import the connector inside the factory via `importlib.import_module`, catch `ImportError`, and re-raise an actionable "install dbprint[<extra>]" message; (2) breaking an import cycle or deferring a heavy import off the hot path.
-- Declare `__all__` in packages that expose a curated public surface. `F401` is ignored in `__init__.py` for exactly that reason and enforced everywhere else, so an import left behind by a deletion fails `just check` rather than lingering.
-
-### Data structures
-
-- **`@dataclass(frozen=True)` is the default** for records, value types, requests, parsed nodes, and config. Mutable dataclasses are reserved for accumulating result objects.
-- **Mutable defaults via `field(default_factory=...)`** — never a bare `[]` / `{}`. Copy a module-level default constant inside the factory so it cannot be mutated.
-- **Prefer immutable fields**: `tuple[str, ...]` over `list[str]` for things that should not change after construction.
-- **`Literal` for closed string sets — never `enum.Enum`.** Declare the alias at module top in `PascalCase` (`Classification`, `Severity`, `RenderMode`). Vocabulary membership sets are `frozenset`.
-
-### Naming
-
-- Private helpers, attributes, and constants take a leading `_`.
-- Module-level constants are `UPPER_SNAKE`; private ones `_UPPER_SNAKE`. Config defaults take a `_DEFAULT` suffix; compiled regexes take an `_RE` suffix.
-- Type aliases are `PascalCase`; everything else is `snake_case`.
-- Use keyword-only arguments (`*`) for helper options that would otherwise be positional noise.
-
-### Whitespace and layout
-
-Separate logical phases with blank lines; keep cohesive runs tight. The codebase is uniformly spaced this way.
-
-- A blank line **precedes every control block** (`if` / `for` / `while` / `with` / `try`) and **every `return` / `raise`** that is not the first statement in its block.
-- A blank line **follows a block** before the next statement at the outer level.
-- **Tight (no blank lines):** dataclass field lists, dict / list literals, comprehensions, runs of related simple assignments, and `elif` / `else` / `except` / `finally` chains.
-- Use **`if` / `elif` / `else`** for mutually-exclusive return dispatch — not a sequence of bare `if cond: return` followed by a fallthrough `return`.
-- **A construct split across lines puts one element per line.** Lists, dicts, sets, tuples, call arguments and parameter lists are either on a single line or exploded one per line with a trailing comma — never split at the brackets with the contents sharing an indented line. `COM812` and the formatter's magic trailing comma enforce this together, and `just fix` iterates because adding a comma re-wraps a construct and can expose a nested one. Comprehensions sit outside the rule: they carry no element commas, so the formatter splits them at the bracket and their shape is a review question.
-
-```python
-def classify(name: str, cardinality: int | None) -> Classification:
-    """Return the first matching classification per the priority order."""
-
-    sql_type = _base_type(name)
-
-    if sql_type in _UNSUPPORTED:
-        return "unsupported"
-    elif cardinality is not None and cardinality <= ENUMERATION_THRESHOLD:
-        return "categorical"
-    else:
-        return "text"
-```
-
-### Error handling
-
-- **Raise vs return is deliberate, and load-bearing.** Raise for caller errors and structural problems the caller cannot recover from in line; return a typed outcome (an `Issue`, an `Outcome(malformed=True)`, a sentinel node) when the failure is data the caller aggregates. When in doubt, match the package's existing split (see §2).
-- **Custom exceptions subclass the most precise stdlib base** (`ConfigError(ValueError)`, `IdentifierRejected(ValueError)`). Define them next to the code that raises them. There is no single global exception base.
-- **Messages are lowercase, actionable, and quote the offending value with `!r`.** User-facing errors embed remediation (the install hint, a copy-pasteable `exclude:` snippet, the command to run).
-- **`raise NewError(...) from exc`** whenever wrapping a caught exception — preserve the cause.
-- **Run-all-then-report**: a failure in one unit (table, connection, check) never aborts its siblings; outcomes aggregate. See [ARCHITECTURE.md §9](ARCHITECTURE.md) for the level matrix and the exit-code model.
-- **A broad `except Exception` is common here** — run-all-then-report, close-time cleanup, and a stdlib/protocol contract that forbids raising (`logging.Handler.emit`, an MCP tool call) all need one. Ruff's `BLE001`/`S110` flag every occurrence; where the catch is deliberate, suppress it at the site rather than fixing what is not broken: `except Exception:  # noqa: BLE001 - why this site is intentional`. The reason is mandatory and must be true of that site — identical wording across sites that genuinely share one idiom (six adapters degrading the same way on a failed temporal fetch) is fine; the same wording pasted onto a site it does not actually describe is not. No rule-level or file-level ignore, for `BLE001`/`S110` or any other rule — see §0's "no ceiling" note; suppressing a rule everywhere is indistinguishable from never adopting it. An interrupt never reaches one: `exec_query` re-raises a driver's converted Ctrl-C as `KeyboardInterrupt`, so no seam needs its own check.
-
-### Logging
-
-dbprint is a library; it stays quiet.
-
-- ✅ The **engine** uses stdlib logging for the rare operational warning: `_LOG = logging.getLogger(__name__)` at module level.
-- ✅ **adapters may log one DEBUG statement trace per `exec_query`/`pg_dump` call** — text, bound parameters (never merged into the text), elapsed time, row count where the driver reports one — tagged with the connection/table/operation context the engine sets via `adapters/trace_context.py`. This is the only logging this carve-out adds; it does not license further logging elsewhere in an adapter.
-- 🚫 **config, conformance, spec, assertions, and mcp do not log at all; new adapter code adds no logging beyond that one statement trace.** Every other adapter concern communicates through return values and raised exceptions.
-- ✅ **User-facing output is the CLI's job**: Rich `Console` for TTY rendering, `click.echo(..., err=True)` for messages and warnings to stderr.
-- 🚫 Never `print()` — except protocol I/O (the MCP stdio transport) and the CLI's piped-stream writes.
-
----
-
-## 2. Package conventions
+## Package conventions
 
 Each package's runtime role is documented in [ARCHITECTURE.md](ARCHITECTURE.md); below are the style rules that ride on top. Dependencies flow downward only — see [ARCHITECTURE.md §1](ARCHITECTURE.md) for the layering rule.
 
@@ -202,7 +33,7 @@ Each package's runtime role is documented in [ARCHITECTURE.md](ARCHITECTURE.md);
 - ✅ **A type with a lossless comparable form goes in the rendering module's operand map** (`render_operand`), never into a statement: every comparing, grouping or aggregating statement reads the column through it.
 - ✅ **A per-type rendering rule lives in the adapter's `rendering.py` and nowhere else.** A temporal type tuple or a `_render*` function in any other adapter module fails `just lint`.
 - ✅ **A cell value reaches a `ValueCount` only through `spec.rounding.measured_value`.** No adapter converts a numeric cell itself; `just lint` fails on a `float(...)` or a `ValueCount` that bypasses it.
-- 🚫 Do not stamp `classification` onto stats — the engine applies the spec priority. Do not log anything beyond the one statement trace `exec_query`/`pg_dump` already emit (see §0 Logging). Do not catch user-SQL execution errors (let them propagate so the assertion layer surfaces them).
+- 🚫 Do not stamp `classification` onto stats — the engine applies the spec priority. Do not log anything beyond the one statement trace `exec_query`/`pg_dump` already emit (see Logging, under Python). Do not catch user-SQL execution errors (let them propagate so the assertion layer surfaces them).
 
 > **What the dialect guard does not prove.** It proves an adapter emits syntax its own engine accepts. It cannot prove the engine accepts the statement — only running it against that account does. The Snowflake adapter runs against an in-process duckdb substrate, so a green suite is evidence of dialect conformance, never of live validation.
 
@@ -258,31 +89,90 @@ Each package's runtime role is documented in [ARCHITECTURE.md](ARCHITECTURE.md);
 - ✅ The `[mcp]` extra is gated by the CLI caller, not re-checked in `server.py`. HTTP transport binds to loopback only (enforced upstream), and `server.py` answers only a loopback `Host` and `Origin` (MCP.md 6.2). Every parse goes through the served state's `ParseCache` (`mcp/parse_cache.py`), which re-checks each file's identity on disk per call (MCP.md 7.1); a cached document is shared, so no reader mutates what it loads.
 - ✅ Errors are factory functions returning a frozen `McpError` (which subclasses `Exception`); codes are restricted to the `JsonRpcCode` `Literal`. Both entry points surface the typed error to the client: `read_resource` translates it into the SDK's own error object (`mcp.shared.exceptions.MCPError(code, message)`), and `call_tool` catches it explicitly and returns `CallToolResult(..., is_error=True)` itself — the SDK does not wrap a raised exception into one.
 
----
+<!-- shared:testing -->
+## Testing
 
-## 3. Testing
-
-The pytest tree under `tests/` mirrors the source layout. `just check` enforces the coverage floor (§0) over the whole suite; `just test-python` runs without coverage.
+A test pays for itself only by catching a regression that a user or consumer would notice and nothing cheaper catches. Every other test is maintenance cost.
 
 ### Principles
 
-- **Test behavior, not implementation.** Call the public surface. Use real dependencies where practical (substrates: [ARCHITECTURE.md §10](ARCHITECTURE.md)).
-- ✅ **Always** assert an observable outcome — never "does not raise" without an explicit assertion.
-- 🚫 **Do not test language guarantees** — dataclass defaults, `default_factory` execution, enum/`Literal` membership, `isinstance` on typed constructs. The declaration is the spec.
-- 🚫 **Do not mock the only collaborator and assert its return reaches the response, and do not re-implement production logic in the test** — that tests the framework, not the code.
-- 🚫 **Do not take an expected value from the artifact, object, constant, table or formula the assertion checks** — a field read back from the config it was parsed from, a live object's own attribute, `CAP`, the rounding rule it guards. Such a test moves with the code and cannot fail; the expected value is a hand-written literal or a round trip (`yaml.safe_load` of what was printed).
-- 🚫 **Do not pin private attributes, SQL template text or wording.** Assert the issue code, exit status, field and the subject a message names, never a sentence copied from the source; for a log, the record's level and the object it names. Where text is the product, keep one golden per artifact, regenerated by its command. Only a vendor rule no substrate models is asserted on the emitted statement.
-- 🚫 **Do not test the harness.** A shim, a fake, `MockAdapter`, a fixture or the sandbox gets no test of its own. What a substrate cannot show is stated in [ARCHITECTURE.md §10](ARCHITECTURE.md), never pinned as SQL text.
-- 🚫 **Do not check a bound against a fixture that sits inside it.** `<= CAP` over fewer rows than the cap passes with the cap removed; size the fixture past the bound.
-- **Assert one behaviour once, at the lowest layer that observes it,** plus one end-to-end case for its wiring, one table row per equivalence class. A SPEC clause is not re-tested at every layer, and a per-adapter file holds only what the contract battery cannot express.
-- **A convention is a lint step, never a pytest case.** Charset, doc shape, naming, an import or call only one module may make: a script under `scripts/` that `just lint` runs, with no tests of its own — no planted-violation case, no stale-allowlist assertion.
-- **A renderer asserts the states it shows; a pass-through channel asserts once that it passes through.** `tests/fixtures/adversarial.py` carries each state that has produced a wrong rendering, and `dbprint context` and the docs site each assert what they show of it. An MCP tool's reply equals the CLI's, a resource read equals the file's bytes, `context --format json` carries `statistics.yaml` less the stripped fields.
-- **A property test states the helper's contract, never its implementation.** A pure helper whose docstring promises something for every input — a round trip, a spelling that never takes an exponent, a share that never reads as `0%` — gets a Hypothesis `@given` test asserting that promise, its expected value from the contract or an independent parser (`yaml.safe_load`, `float()`, `Decimal()`), never the helper's own arithmetic; a counterexample is pinned with `@example` beside its fix. `just check` runs the derandomized `check` profile; `DBPRINT_HYPOTHESIS_PROFILE=local` searches wider.
-- **A change adds a test only for a new or changed public contract no test covers.** A fix's fails-before proof is a one-off run of the failing case against the unfixed code, not a test; it keeps a regression test only for a silent failure that can recur (a race, data loss, a leak), folded into the contract test it extends and named for the contract. A precondition is an assert inside the test that needs it.
+- **Two-sided acid test.** A test fails on a wrong implementation and passes on a correct rewrite that keeps the contract: a rewording, a restyle, a refactor. One that fails the second half is a change detector and is deleted or rewritten to the contract, never updated to the new wording. Deleting or rewriting a test that pins implementation is ordinary work, never weakening the suite.
+- **Test stable invariants** (keys, relationships, contracts), not derived or computed values, which break when logic legitimately evolves.
+- **Test the public contract.** Input to output through the surface a consumer uses: an API, a command line, a protocol, a user journey. Real dependencies where practical.
+- **Assert an observable outcome.** A test never ends at "does not raise"; it names the value, state, status or output that proves the behaviour.
+- **Each behaviour once, at the lowest layer that observes it.** A pure function's variants are one table in its unit test. Its wiring into a page or a command is one end-to-end case. A component test replaying an end-to-end journey is a duplicate.
+- **One table row per equivalence class of input,** never one test per example, per tool, per status or per flag.
+- **A change adds a test only for a new or changed public contract that no test covers.** A rewording, a restyle or a refactor adds none. Removed behaviour removes its test.
+- **A fix proves itself once.** The fails-before, passes-after run is a one-off against the unfixed code. A regression test stays only for a silent failure that can plausibly recur (a race, data loss, a leak, a contract between modules), folded into the contract test it extends and named for the behaviour.
+- **Keep as load-bearing:** one negative case per conformance rule or error code, real-dependency integration, containment, data loss, races, leaks, and a property test where a pure helper promises something for every input.
+- **A property test states the helper's contract, never its implementation.** The expected value comes from the contract or an independent parser, never from the helper's own arithmetic. A counterexample the search finds is pinned beside its fix.
+- **Coverage floors and mutation runs locate untested contracts and are never quotas.** A surviving mutant in a string literal or display code is no gap, a line reached only through a private-helper test is not covered, and one test may cover several claims.
+- **A unit-test file covers one source module** and splits when that module splits. An end-to-end file covers one feature.
 
-The acid test is two-sided: a test fails on a wrong implementation and passes on a correct rewrite — a rewording, a restyle, a refactor that keeps the contract. `just mutate-python <package>` locates untested contracts in `spec`, `assertions` and `conformance` and is never a quota: a surviving mutant in a string literal, or one a test outside `tests/<package>` kills, is no gap. An equivalent mutant is recorded with its reason in `[tool.mutmut]`'s `do_not_mutate_patterns`.
+### Expected values and mocks
+
+- **The expected value is independent of the code under test.** A literal written by hand, or the output of an independent reader. Never a field read back from the config it was parsed from, a live object's own attribute, a constant, or a formula recomputed from the source's own rounding or formatting.
+- **Ask what source change would make the test fail.** If the only answer is editing the artifact the expectation was derived from, it is not a test.
+- **A message or refusal is asserted by its kind and its subject:** the error code, exit status or field, and the thing it names. Not by a sentence copied from the source. A log line is asserted by its level and the object it names, never by its text. Where text is the product, one golden per artifact, regenerated by a command and reviewed in the diff.
+- **Do not mock a pure function** to isolate a test. A hand-written stand-in diverges silently from the real one, and the real logic never runs. Mock only what is impure: the network, the clock, non-determinism. Where a mock is unavoidable, its shape is reviewed against the real implementation whenever that changes.
+- **A bound is checked against a fixture past it.** `<= CAP` over fewer rows than the cap passes with the cap removed.
+- **Two hand-kept copies are never held in step by a test.** Import one copy, or generate one from the other and check the generator once. A hand-written document is checked at release review, never by a suite test that reads it.
+- **A test whose failure only warns cannot fail the run.** Make it block or delete it.
+
+### Not tested
+
+- **Language and framework guarantees:** dataclass defaults, `default_factory` execution, enum or `Literal` membership, `isinstance` on typed constructs, a framework's serialization, render counts. The declaration is the spec.
+- **A mocked collaborator echoed back:** mocking the only collaborator and asserting its return reaches the response tests the framework.
+- **Presentation:** colours, classes, glyphs, pixel distances. The visual snapshots own the look.
+- **Style, naming, ordering, charset, import policy and "every X declares Y" rules.** Those are lint steps, never test cases, and the lint script gets no tests of its own.
+- **Private functions and private attributes.** Test through the public surface. A branch only a private-helper test reaches is dead code or a missing public test.
+- **The harness:** fakes, shims, stand-in databases, fixtures, sandboxes and test helpers. Delete the test unless the harness ships to users.
+- **A past bug's one-off shape:** a test named after an incident or a review ruling, or one per error variant a fix once handled.
+
+### Tests that fail on no bug
+
+| Shape                 | Example                                                                               | Fix                                        |
+| --------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------ |
+| Same-source assertion | parse a config, assert a field read from the same file                                | an independently authored literal          |
+| Reimplemented mock    | a hand-rolled formatter standing in for the real one                                  | let the real function run                  |
+| Change detector       | `assert "whoever maintains" in err.detail`; a button's colour; `mock.call_count == 2` | assert the kind and the subject, or delete |
+| Agreement test        | a constant compared with its twin in another file                                     | one copy, imported or generated            |
+| Convention test       | an AST walk in pytest flagging `open()` without an encoding                           | a lint rule                                |
+| Layer duplicate       | a component test and an end-to-end spec with one title                                | keep the lowest layer plus one wiring case |
+| Private surface       | calling `svc._fork_copy()` directly                                                   | go through the public API                  |
+| Incident pin          | a test named for one review ruling; one test per error variant a fix once handled     | fold into the contract test or delete      |
+| Harness test          | asserting a stand-in database answers like the vendor                                 | delete                                     |
+
+### Running tests
+
+- **A warning fails the step that prints it.** Test runners escalate warnings to errors, and every other step of the gate passes its output through a filter that fails on a warning line. A warning that cannot be removed at its cause is dropped by name with the reason it cannot be, so any other warning from the same tool still fails.
+- **Writes go to temporary paths,** never the working tree.
+- **The suite opens no network socket.** A test needing a loopback server opts in for that module alone.
+- **Every run is capped** in time and memory by the recipe; a heavier run raises its own cap through the recipe's variables.
+<!-- /shared:testing -->
+
+### How the suite runs
+
+`just test-cov` enforces the coverage floor over the whole suite; `just test-python` runs without coverage, so a scoped run measures nothing and fails nothing.
+
+- **A per-file coverage percentage disagreeing between two runs of an unchanged tree is worth a second run before it is trusted as a regression.** Re-run `test-cov` once more on the same tree; only a repeat disagreement is real. A single run's number is not self-certifying — coverage.py's own run-to-run stability on this suite has not been proven.
+- **`-n auto` is sized by memory, not by cores.** `tests/conftest.py` divides the smallest of a 32 GiB ceiling, the cgroup limit and `MemAvailable` by a per-worker allowance; `DBPRINT_TEST_MEMORY_MB` overrides the ceiling.
+- **Postgres and MariaDB are one server per run, shared by every worker.** The first worker to need one starts it; each test takes its own database, and the run's controller stops the server at session end. A Spark session and the BigQuery emulator cannot be shared that way, so `--dist loadgroup` spreads their tests over a few xdist groups, one instance each (`_GROUPED_SUBSTRATES` in `tests/conftest.py`).
+- **A test needing a server says so at collection.** The collection hook marks an item `live_server` from its fixtures: a substrate fixture taken as an argument, or a vendor parameter resolved through `adapter_factory` / `sql_adapter_factory`. A fixture fetched inside the body with `request.getfixturevalue` and no vendor parameter is invisible to it, so `test-fast` would start that server — take the fixture as an argument instead.
+- **The warnings dropped by name here:** an `ignore` in one test's `filterwarnings` mark, the Spark launcher lines and PySpark's pandas notice `install` drops, Vite's chunk-size limit sized to Mermaid's own chunks.
+- **Optional extras**: `postgres` (`psycopg[binary]`), `mysql` (`mysql-connector-python`), `snowflake` (`snowflake-connector-python`), `duckdb` (`duckdb`), `clickhouse` (`clickhouse-connect`), `redshift` (`redshift-connector`), `databricks` (`databricks-sql-connector`), `bigquery` (`google-cloud-bigquery`), `mcp` (the `serve` command: the MCP SDK plus the anyio, Starlette and uvicorn it imports directly), `docs` (the `dbprint docs` site: Flask, Markdown, inflect, and the Jinja2 and MarkupSafe it imports directly), `dbt` (`sqlglot`, for `dbt_manifest` lineage). `deptry` fails `lint` on a package imported but not declared, or declared but imported by nothing; a connector imported through `importlib` and the test toolchain are named in `[tool.deptry]` instead. `dev` pulls the test + lint toolchain, plus `chdb` for the ClickHouse contract suite — the one substrate here that is a library, not a server — and `pyspark`/`delta-spark` for the Databricks one. Redshift has no substrate of any kind, local or in-process; its contract suite runs against Postgres, wrapped in a shim that answers the Redshift-only catalog statements from Postgres's own catalog (tests/adapters/conftest.py). Databricks has none either: its production driver speaks Databricks' own wire protocol, which nothing local can stand in for, so its contract suite runs a real local PySpark + Delta session instead — a genuine engine, but the `information_schema`-absent fallback path only, never real Unity Catalog. BigQuery's contract suite runs against a real `goccy/bigquery-emulator` container instead, reached through a REST-based test cursor rather than the real `google-cloud-bigquery` client (measured to hang against this emulator) — a genuine query engine, but several `INFORMATION_SCHEMA` views are absent from it regardless. Vendor connectors are imported lazily so a base install never pays for them.
+
+### What the suite asserts
+
+- **The real dependencies are the substrates in [ARCHITECTURE.md §10](ARCHITECTURE.md),** and what a substrate cannot show is stated there, never pinned as SQL text. Only a vendor rule no substrate models is asserted on the emitted statement.
+- **A SPEC clause is not re-tested at every layer**, and a per-adapter file holds only what the contract battery cannot express.
+- **A renderer asserts the states it shows; a pass-through channel asserts once that it passes through.** `tests/fixtures/adversarial.py` carries each state that has produced a wrong rendering, and `dbprint context` and the docs site each assert what they show of it. An MCP tool's reply equals the CLI's, a resource read equals the file's bytes, `context --format json` carries `statistics.yaml` less the stripped fields.
+- **Property tests read their expected value through `yaml.safe_load`, `float()` or `Decimal()`:** a round trip, a spelling that never takes an exponent, a share that never reads as `0%`. A counterexample is pinned with `@example`.
+- **Mutation runs cover `spec`, `assertions` and `conformance`** (`just mutate-python <package>`). A surviving mutant one of those packages' tests cannot reach, because a test outside `tests/<package>` kills it, is no gap. An equivalent mutant is recorded with its reason in `[tool.mutmut]`'s `do_not_mutate_patterns`.
 
 ### Structure
+
+The pytest tree under `tests/` mirrors the source layout.
 
 - **`conformance` is the format gate.** Tests validate generated prints through `validate_print()` and assert zero `error`-severity issues; the suite is also consumable by external CI ([ARCHITECTURE.md §1](ARCHITECTURE.md)). A validator negative case lives in `tests/conformance` alone.
 - **`MockAdapter`** (`adapters/mock.py`) drives engine tests without a database. Every adapter runs the shared contract battery (`tests/adapters/test_base_contract.py`) against its substrate. Its answers are the fixture's, so two reads of one table agree by construction — pass `responses={method: [...]}` where a test needs one read to disagree with the next, which is the only way a table taking writes between two statements is representable here.
@@ -293,24 +183,262 @@ The acid test is two-sided: a test fails on a wrong implementation and passes on
 - **A pluralized object name is a divergence everywhere except where the plural is the subject.** Fixtures are singular (`seedbank.taxon`, `seedbank.botanist`), because a plural reads as a different object from the one the vocabulary sanctions. The one exception is `tests/engine/test_inference.py`'s `public.curators`, where the foreign-key stem rule under test is what strips the `s` — renaming it would delete the case.
 - **A column is named by the role a fixture needs it to play**, so a rename cannot silently move a test's subject: a foreign-key-shaped id is `herbarium_id`; a low-cardinality categorical is `rank`; a nullable integer is `seed_count`; a nullable timestamp is `withdrawn_at`; a non-nullable future-dated timestamp is `matures_at`; a row's last-update stamp, the one column a page may read as the data's currency, is `updated_at`; a self-referential FK is `mentor_id`; an id column carrying no constraint is `recorded_by`; a binary blob is `field_photo`; a free-text column is `field_notes`; a numeric measure is `viability_pct`; `herbarium`'s own climate categorical is `biome`; a digit-shaped numeric identifier carrying no sensitivity token of its own is `accession_number`; a column existing only as an annotation, with no statistics of its own, is `shelf_location`; a free-typed column with no role beyond filling out a shape (a composite-key member, a column outside a declared key) is `condition`, `cohort` or `plot`; a personal-data column is one of `seedbank.collector`'s own — `full_name`, `email`, `phone`, `institution`, `street_address`, `postal_code`, `country_code`. `tests/spec/test_sensitivity.py`'s corpus is not fixture vocabulary: its names are the classifier's own input and stay real-world PII, finance, health, HR and telecom words; a shipped example needing a materialized sensitivity case already has one in `vocabulary_schema.sql`.
 - **A fixture name implies a shape.** A test may use a real seed-bank object's name only with that object's real columns; a fixture needing a different shape invents a different object rather than borrowing a name it does not honour.
-- **The suite opens no network socket.** pytest runs with `--disable-socket --allow-unix-socket`, so a test reaching a TCP address fails. A test against a loopback server carries `allow_hosts(["127.0.0.1", "::1"])`, which the collection hook adds to every `live_server` item; a live-warehouse module carries `enable_socket`.
-- **Writes go to an ephemeral scratch tree** (pytest tmp paths) — never the working tree. The live clusters build under the first system temp directory their own account can write to, and a session-scoped guard fails the run if anything the suite named appears outside it.
+- **pytest runs with `--disable-socket --allow-unix-socket`,** so a test reaching a TCP address fails. A test against a loopback server carries `allow_hosts(["127.0.0.1", "::1"])`, which the collection hook adds to every `live_server` item; a live-warehouse module carries `enable_socket`.
+- **Tests write to pytest's tmp paths, the scratch tree.** The live clusters build under the first system temp directory their own account can write to, and a session-scoped guard fails the run if anything the suite named appears outside it.
 - **The suite sandboxes itself outside a container.** `pytest_configure` re-execs under `bwrap` with the host bound read-only, only the scratch tree writable and a private PID space, so a fixture writing to an unexpected path fails instead of reaching the machine, and no server the run starts outlives it. Inside a container it is skipped deliberately — the blast radius is already the container, and namespace creation is usually unavailable there. A missing `bwrap` outside one raises rather than falling back: a sandbox that quietly does not run is worse than none, because it is trusted. CI gains nothing from this, since the workflow itself runs in a container.
 - **A run reclaims what an interrupted run left behind, by owner, never by name.** Every live substrate is recorded in `dbprint--substrates/` under the scratch root before it starts; the next session's start stops each one whose recording process is provably dead and leaves a live or unjudgeable owner's alone, so two suites can share a machine.
 - **A skip total means nothing without its reasons.** Every skip is a declared capability or credential gate — a vendor lacking the primitive a test exercises, or a live tier's credentials. A substrate that is present but cannot start fails its tests, naming what held the port or the memory, so a starved run cannot pass as a green one with tests silently unrun. Compare skips per reason line, never as a bare count.
 
----
+<!-- shared:python -->
+## Python
 
-## 4. Documentation voice
+### Tooling
 
-The site pages and the README state what dbprint does, in a neutral register.
+- **Ruff lints and formats; `ty` checks types; pytest runs the tests.** Line length is 100.
+- **Ruff runs its default rules plus additions,** never an enumerated rule list, so a version bump adopts the new defaults. A rule that does not fit a site is suppressed at that site with its reason. A config-level or file-level opt-out is indistinguishable from never adopting the rule, and the one pattern exception is `F401` in `__init__.py`.
+- **Ruff's `RUF001` to `RUF003` are not the ASCII gate.** They flag only characters confusable with ASCII, so they miss the em dash, the section sign and the box-drawing dash. The ASCII prose check in `just lint` is the gate; the Ruff rules stay on as defence against homoglyphs.
+- **Run `uv` through `just`.** The recipes route `uv` to a virtual environment outside the source tree; a bare `uv sync` or `uv run` creates `.venv` in the working directory.
+- **Run `just check` before every commit** and fix every issue. A change touching only comments and docstrings runs `just lint`.
 
-- ✅ **Always** state what dbprint does, what a command prints, or what a file holds.
-- ✅ **Always** give a heading the name of what its section contains.
-- 🚫 **Never** describe an audience: what people, users, newcomers or teams do, want, reach for or get wrong.
-- 🚫 **Never** write a line whose job is to persuade — a slogan or a closing flourish.
+### Module layout and docstrings
 
----
+- **Every `.py` file opens with a module docstring,** then a blank line, then `from __future__ import annotations`, then the imports. A package marker holding nothing but its docstring has no code to annotate.
+- **A blank line follows every docstring:** module, class, function.
+- **Docstrings sit on the public surface:** public functions, classes and methods, in imperative mood. On that mandated surface a one-liner may restate the name and the hints; anything beyond the restatement adds a fact. A private helper gets none unless a reader would otherwise get its behaviour wrong. A `test_*` function is not public surface: its name is its description.
+- **One line is the default.** A second line carries a fact the first does not: a non-obvious contract, an edge case, a `Raises` clause. Never restate the signature or the type hints.
+- **A public class carries a docstring,** dataclasses and records included, where field semantics or ordering rules need stating.
+- **No `Args` or `Returns` sections** where the type hints carry the meaning.
+- **Public definitions precede private ones,** at module level and inside classes, wherever the reorder keeps the code valid. A private consumed at import time (a decorator target, a base class, a constant's input) stays above.
+- **One subject per module:** one behaviour class, or one set of functions on one subject. The value types it uses (dataclasses, NamedTuples, TypedDicts, protocols) and its exceptions sit beside it. A module holding two behaviour classes is two modules.
+- **A module stays under about 500 lines, a test module under about 1,000.** The cap is advisory: a module whose one subject needs more lines keeps them.
+
+### Type hints
+
+- **PEP 604 unions and built-in generics:** `str | None`, `list[str]`, `dict[str, Any]`. Never `Optional`, `Union` or `typing.List`.
+- **A return type on every function,** `-> None` included.
+- **`Protocol` for structural contracts,** with `...` as the method body; a `Callable` alias for factory hooks.
+- **`cast` only to narrow a value the checker cannot see is narrower,** such as a catalog string into a `Literal`, and never as a habit.
+- **`| None` only where `None` is a meaningful value,** not for an attribute that is not yet initialized.
+
+### Imports
+
+- **Four groups, blank-line separated:** `__future__`, standard library, third party, first party. Intra-package relative imports continue the first-party group. Two blank lines before the first definition.
+- **Cross-package imports are absolute; intra-package imports are relative.**
+- **A lazy import is for two reasons:** an optional extra, imported inside the function with the `ImportError` re-raised as the install command that fixes it, or a cycle or a heavy import taken off the hot path.
+- **`__all__` in a package with a curated public surface.** Everywhere else an import nothing uses fails the lint, and `from x import *` appears only in an `__init__.py` that defines `__all__`.
+
+### Data structures
+
+- **`@dataclass(frozen=True)` is the default** for records, results, requests and config. A mutable dataclass is for an accumulating result.
+- **A mutable default comes from `field(default_factory=...)`,** never a bare `[]` or `{}`; a function argument defaults to `None` and builds the list or dict in its body. A module-level default constant is copied inside the factory.
+- **`tuple[...]` over `list[...]`** for fields that never change after construction; vocabulary sets are `frozenset`.
+- **`Literal` for closed string sets, never `enum.Enum`.** The alias is declared at module top in `PascalCase`.
+
+### Naming
+
+- **Private helpers, attributes and constants take a leading `_`.** Constants are `UPPER_SNAKE`; compiled regexes end in `_RE`; classes and type aliases are `PascalCase`; everything else is `snake_case`.
+- **Idioms:** a walrus for filter-then-check (`if items := [...]:`), tuple unpacking over index access, a comprehension over an append loop when the body is one expression.
+- **Paths are `Path` objects,** resolved once when configuration loads.
+- **Shared expensive resources** (database and API clients) are hoisted to `UPPER_CASE` module constants. A one-shot script runs at module level; `def main()` with a `__main__` guard is for a module also imported elsewhere.
+- **Never shadow a builtin or a standard-library name,** such as `id`, `type`, `list` or `filter`.
+- **Keyword-only arguments (`*`)** for options that would otherwise be positional noise.
+
+### Whitespace and layout
+
+- **A blank line precedes every control block** (`if`, `for`, `while`, `with`, `try`) and every `return` or `raise` that is not the first statement in its block, and follows a block before the next outer statement.
+- **Tight, no blank lines:** dataclass fields, dict and list literals, comprehensions, runs of related assignments, and `elif`, `else`, `except`, `finally` chains.
+- **`if`, `elif`, `else` for mutually exclusive return dispatch,** not a run of bare `if cond: return` ending in a fallthrough.
+- **A construct split across lines puts one element per line,** with a trailing comma; comprehensions are exempt, since they carry no element commas. The formatter owns blank lines between definitions.
+- **Siblings share one shape.** Constructs of one kind side by side — the elements of a collection, the values of a dict, a run of assignments, the same argument across sibling calls — are all split or all on one line, never split only where one outgrows the line. The formatter joins whatever fits, so a trailing comma holds a short sibling split.
+
+```python
+def shipping_band(weight_kg: float, express: bool) -> Band:
+    """Return the band a parcel ships in."""
+
+    billed_kg = math.ceil(weight_kg)
+
+    if express:
+        return "express"
+    elif billed_kg <= LIGHT_LIMIT_KG:
+        return "light"
+    else:
+        return "heavy"
+```
+
+### Error handling
+
+- **Raise for caller errors and structural problems the caller cannot recover from in line;** return a typed outcome when the failure is data the caller aggregates. Match the package's existing split.
+- **Raise the most precise standard-library exception.** A custom class exists only where a handler selects on it, and subclasses the most precise base.
+- **A message is lowercase, actionable and quotes the offending value with `!r`.** A user-facing error embeds its remediation.
+- **The message goes inline in the `raise`.** A variable holds it only when it is built over several statements or read again, such as logged before the raise.
+- **`raise NewError(...) from exc`** whenever wrapping a caught exception.
+- **Catch specifically.** A broad `except Exception` belongs at the seam that fans work out: wrap each unit, log it, keep the partial results and raise the collected group so the run still fails. Inside a computation the only honest outcome is to stop. A deliberate broad catch carries its reason at the site.
+- **Never `except: pass`,** and never a guard against a state the surrounding code guarantees cannot occur.
+- **Paths derived from the home directory are accessor functions,** not module-level constants: a constant freezes the home at import time and ignores a test's patched one.
+<!-- /shared:python -->
+
+### Citations
+
+**Spec citations in docstrings and comments are written `SPEC 2.2.3` / `MCP.md 3.1`, never with a section sign.** String literals keep theirs: `spec_ref` values are written to the terminal by `check`, and the format specification illustrates that field with a section sign, so rewriting them would both change what users see and diverge from the normative document. Error-message literals reach stderr for the same reason.
+
+### Run-all-then-report
+
+- **Run-all-then-report**: a failure in one unit (table, connection, check) never aborts its siblings; outcomes aggregate. See [ARCHITECTURE.md §9](ARCHITECTURE.md) for the level matrix and the exit-code model. Where a package raises and where it returns a typed outcome is set per package under [Package conventions](#package-conventions).
+- **A broad `except Exception` is common here** — run-all-then-report, close-time cleanup, and a stdlib/protocol contract that forbids raising (`logging.Handler.emit`, an MCP tool call) all need one. Each carries its per-site `# noqa: BLE001` reason. An interrupt never reaches one: `exec_query` re-raises a driver's converted Ctrl-C as `KeyboardInterrupt`, so no seam needs its own check.
+
+### Logging
+
+dbprint is a library; it stays quiet.
+
+- ✅ The **engine** uses stdlib logging for the rare operational warning: `_LOG = logging.getLogger(__name__)` at module level.
+- ✅ **adapters may log one DEBUG statement trace per `exec_query`/`pg_dump` call** — text, bound parameters (never merged into the text), elapsed time, row count where the driver reports one — tagged with the connection/table/operation context the engine sets via `adapters/trace_context.py`. This is the only logging this carve-out adds; it does not license further logging elsewhere in an adapter.
+- 🚫 **config, conformance, spec, assertions, and mcp do not log at all; new adapter code adds no logging beyond that one statement trace.** Every other adapter concern communicates through return values and raised exceptions.
+- ✅ **User-facing output is the CLI's job**: Rich `Console` for TTY rendering, `click.echo(..., err=True)` for messages and warnings to stderr.
+- 🚫 Never `print()` — except protocol I/O (the MCP stdio transport) and the CLI's piped-stream writes.
+
+### Definition order in `spec/predicate.py`
+
+- **`spec/predicate.py` keeps its `parse` / `_parse_*` / `evaluate` / `_eval_*` grouping** over public-before-private ordering: it mirrors the two branches a new predicate form must add.
+
+<!-- shared:js-ts -->
+## JavaScript
+
+Biome formats and lints where the project configures it, `tsc` checks types under `strict`, and Vitest runs the unit tests.
+
+### Naming and files
+
+- **camelCase** for functions, methods, variables and parameters. **PascalCase** for classes, components, type aliases and `@typedef` names. **UPPER_SNAKE_CASE** for module-level constants.
+- **One component or one class per file.** A private component under about 30 lines and the error classes the file throws sit beside it; a file of functions holds one subject.
+- **A file stays under about 500 lines, a test file under about 1,000.** The cap is advisory: a file whose one subject needs more lines keeps them.
+- **File names:** PascalCase for a file holding one component or class; camelCase by domain otherwise (`sessionTree.js`), never a generic `helpers.js`.
+
+### Types
+
+- **Inference first:** a value the checker already types gets no annotation.
+- **A declaration annotation where the code reads a narrower or wider type than the checker infers.**
+- **A cast only where it widens.** `as const` and `satisfies` are not casts of this kind.
+- **No `any`.** A value of unknown type is `unknown`, checked before it is read.
+- **Where semicolons are omitted, a statement never opens with a parenthesis or a cast;** it continues the line before. Bind the value to a `const` first.
+- **An expression carrying several casts, or a cast in the middle of one,** is split into statements, each value in a `const`.
+- **A value narrowed by a check is copied into a `const` before a closure reads it.** Inside a callback the checker forgets the narrowing of a `let` or a property.
+
+### Narrowing
+
+- **Never narrow with a cast,** in JSDoc form or TypeScript's `as`, or with a non-null assertion `x!`. It only quiets the checker, and the program still fails on the missing value at a line that names nothing. A value that may be null, undefined, unknown or wider than the code reads (a query selector, a lookup, `find`, a ref's `current`, a caught value) is checked.
+- **A required value:** an explicit throw naming what is missing. Product code holds one generic helper, `must(value, what)`, returning the value or throwing `what is missing`. A function serialized into another context, such as a Playwright `page.evaluate` body, carries the check inline, since it imports nothing.
+- **A narrower type:** an `instanceof` check. A caught value is `unknown`: `instanceof Error` first, then `'field' in thrown` with a `typeof` check for any field beyond `Error`'s.
+- **A legitimate absence is tolerated** where the code's contract says the value may be missing: a poll waiting for something not drawn yet returns false, an optional element is skipped. `?.` and `??` belong there, never in place of a throw to satisfy the checker.
+- **Test and spec files keep their casts:** a stub factory casts its partial object to the real type once, and a looked-up element is cast where the test reads it. Shared helpers and stand-ins that tests import follow the rules above and fail on missing data instead of tolerating it.
+
+```javascript
+const root = must(document.getElementById('root'), '#root')
+```
+
+### File header and layout
+
+- **Every file opens with a one-line `/** Brief description. */` comment,** after a shebang where there is one, then a blank line before the imports. A file that only re-exports (a barrel) carries none. A test file carries its file header and no other comment unless the comment rules admit one: test names document.
+- **A blank line separates a multi-line block** (an `if`, loop, `try`, function, object or call spanning lines) from the statements around it; consecutive one-line statements stay tight.
+<!-- /shared:js-ts -->
+
+<!-- shared:js -->
+### JSDoc
+
+JavaScript is typed through JSDoc and checked by `tsc` under `strict` with `checkJs`.
+
+#### Types in JSDoc
+
+- **A declaration annotation is a type tag:** `/** @type {?HTMLElement} */` above `const undo = document.querySelector('#undo')` makes the generic lookup return that type.
+- **A widening cast is a type tag over a parenthesized expression:** `new Set(/** @type {string[]} */ ([]))`.
+- **A cast that narrows is the same form and is never written:** `/** @type {HTMLElement} */ (document.getElementById('root'))` claims the element is present, and a missing one crashes later, naming nothing. Use `must` or an `instanceof` check.
+
+#### JSDoc and layout
+
+- **A blank ` *` line separates a JSDoc description from its first tag.**
+- **A one-line block holds a description alone, or one of `@type`, `@import`, `@typedef` or `@satisfies`.** A block carrying any other tag (`@param`, `@returns`, `@template`, `@property`) is multi-line, each tag on its own line.
+- **A function bound to a name,** whether a declaration, a `const` arrow or a method, types its parameters, and its return where stated, in its own JSDoc block: one `@param {T} name` line per parameter or prop, a description after the name optional, `@returns {T}` where the return type is stated. Its parameters carry no inline type.
+- **A callback passed as an argument** (`useCallback`, `.map`, an options value) is anonymous: its parameters keep an inline `/** @type {T} */`.
+- **A description or tag description that restates the name or the type is deleted.**
+- **A JSDoc type tag is a type annotation `tsc` reads,** not a comment the comment rules count. A line of prose in a block, a description or a tag's text, is a comment and clears the comment rules on its own terms, so a summary line is written only where it does.
+- **A blank line precedes a JSDoc block that follows code;** a block that opens a file or a scope needs none.
+
+```javascript
+/**
+ * @param {number} seconds
+ * @returns {string}
+ */
+function formatDuration(seconds) {
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+```
+<!-- /shared:js -->
+
+<!-- shared:comments -->
+## Comments
+
+### The default is none
+
+- **A comment is denied by default.** Code is the documentation, and a comment concedes the code failed to carry its own meaning.
+- **A comment needs one named thing a senior reader gets wrong without it:** a gotcha, a non-obvious algorithm, a deliberate deviation, or a constraint invisible from the line. If it cannot be named in one sentence, there is no comment. "It clarifies" and "it documents intent" name nothing.
+- **On a typical change the right number of new comments is zero.** A change that adds several claims the code is unreadable, and the fix is usually a name, a smaller function or an extracted constant.
+- **The default binds every comment form:** inline, trailing, block, banner, commented-out code, TODO bodies and test comments, and a rewrite that introduces prose the old comment did not carry. Compressing, correcting or deleting an existing comment is not adding one.
+- **Exceptions that need no named justification:** the file header, and the public-surface docstring a language section above requires. A private member's docstring is not an exception.
+- **Deleting a comment requires it to be wrong, stale or one of the shapes below,** never merely uncertain.
+
+### What a comment is
+
+- **Code shows how; a comment explains why,** and only when it is non-obvious to a senior reader. The audience is engineers who know the language, the libraries and this codebase.
+- **Never explain language semantics, library APIs, type-system mechanics or arithmetic clear from the line,** narrate obvious control flow, or restate a name, except in the mandated public-surface docstring above.
+- **Never narrate change history:** "was", "previously", "replaced Y", "now does Z instead of W". Describe the current state; version control tracks the rest.
+- **Never reference an ephemeral coordination identifier:** a ticket id, sprint number, pull-request number, cutover date or tracker tag. Code is durable and a reader of this repository cannot resolve them. The same holds for test names and docstrings. The one exception is the marker for an inherited claim that cannot be verified, `per <source>, unverified here`, which records epistemic status.
+- **Never record deliberation:** hedging, self-address, "not sure if", "tried X first", "revisit later". The reader gets the conclusion. Residual uncertainty about the subject is a fact and stays ("unverified on version 8").
+- **Never define a thing by who calls it today.** State the contract: inputs, guarantee, failure mode.
+- **Never write a count or roll-call of code artifacts in prose** ("the three adapters", "five stages"). Name the pattern, not the population.
+- **A statement that was true when written and cannot announce its own staleness** ("currently", "not yet", "the new parser", a measurement) does not belong in a surface that implies permanence. Put it in a tracker or a report that carries its own date.
+- **A TODO is `TODO: category: explanation`,** with enough context to act on without the surrounding code. It is reserved for follow-up work outside the change's scope, never for deferring part of the change itself.
+
+### Form and width
+
+- **One line is the target, not the floor.** A second line carries a fact the first does not, or it is deleted.
+- **Lines stay near 100 to 115 characters,** or the formatter's limit where one is set. A comment that compresses to one line is one line, and a block comment keeps the one-line target instead of wrapping a paragraph; one that does not is split into tight lines, each a complete thought, never word-wrapped mid-thought and never one crammed line.
+- **Match the local style.** A multi-line docstring next to one-line siblings is wrong; match the file.
+- **Form follows role** in a language with two comment forms. A block comment (`/** */`, a docstring) describes the subject it sits on: a file header, a module-level or class-level declaration. A line comment (`//`, `#`) explains code inside a body, even above a local declaration. A note trailing a declaration moves above it as a block comment.
+- **Every file declares its purpose at the top,** in the form the language uses: a docstring, a `/** */` line or a `#` header.
+
+### Characters
+
+- **Code, comments, docstrings and identifiers are pure ASCII.** Hyphen for dashes, `<=`, `>=`, `!=` and `->` for operators, straight quotes. Prose in a comment stays ASCII even where a string literal does not.
+- **A string literal is ASCII unless it is user-facing display text:** a prompt, a label, a human-facing error message. Test, log and internal strings stay ASCII.
+- **Markdown prose and plain-text documents are exempt.** A fenced code block inside Markdown is not.
+
+### The sweep
+
+- **Every code change ends with a comment sweep,** a one-line edit as much as a large one. Re-check each comment and docstring the change touched against these rules, and list each with its verdict. "Comments reviewed" with no list does not clear it.
+- **A comment the change added arrives with the thing it needed to name.** Without it, the comment is removed.
+- **Ending with fewer comments than the change started with is a normal, good outcome.**
+<!-- /shared:comments -->
+
+<!-- shared:documentation -->
+## Documentation voice
+
+Every document except `README.md` states what the product does, in a neutral register: site pages, guides, references, guidelines and architecture documents. A README keeps a voice of its own. Prose that is itself the product, such as marketing copy, is outside the rule.
+
+- **Always state what a feature does, what a command prints, what appears on screen, or what a file holds.**
+- **Always give a heading the name of what its section contains.**
+- **Never describe an audience:** what people, users, newcomers, readers or teams do, want, reach for, configure first or get wrong.
+- **Never write a line whose job is to persuade:** a slogan, a closing flourish, a contrast with another tool.
+<!-- /shared:documentation -->
+
+<!-- shared:markdown -->
+## Markdown
+
+Markdown is end-user prose, which the ASCII rule for code does not reach.
+
+- **One line per paragraph.** A paragraph, list item or quote is never hard-wrapped; the renderer wraps it. Newlines carry structure only: a blank line between paragraphs, one line per list item, table row and heading.
+- **The dash is the em dash `—`,** never a spaced hyphen. A spaced hyphen in prose, a heading or a table cell fails `just lint`.
+- **Code spans, fenced code, command lines, HTML comments and quoted text keep their hyphens.** A fenced code block follows the code rules, so its content is ASCII.
+- **A fence names its language,** so it highlights.
+- **Generated Markdown follows the same shape,** so a regenerated page passes the check it is compared against.
+<!-- /shared:markdown -->
 
 ## Cross-references
 

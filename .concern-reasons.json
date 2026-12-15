@@ -1,0 +1,217 @@
+{
+  "scripts/gen_demo_cast.py": {
+    "subjects": "awaiting its split"
+  },
+  "scripts/gen_reading_guide.py": {
+    "lines": "awaiting its split"
+  },
+  "scripts/lint_sql_style.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/base.py": {
+    "lines": "awaiting its split",
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/adapters/bigquery/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/bigquery/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/clickhouse/connection.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/adapters/clickhouse/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/databricks/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/databricks/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/duckdb/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/mock.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/mysql/connection.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/adapters/mysql/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/postgres/connection.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/adapters/postgres/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/postgres/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/redshift/connection.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/adapters/redshift/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/redshift/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/snowflake/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/snowflake/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/sqlite/introspect.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/sqlite/stats.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/adapters/statements.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/cli/commands/check.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/cli/rendering/diff_data.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/cli/rendering/progress.py": {
+    "lines": "awaiting its split",
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/config/project.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/config/validation.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/conformance/diff.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/conformance/relationships.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/conformance/statistics.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/conformance/yaml_utils.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/docs/static/vendor/mermaid.min.js": {
+    "lines": "a vendored third-party bundle, kept as published"
+  },
+  "src/dbprint/docs/view.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/carried.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/context_assembler.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/context_terms.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/diff.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/notes_synthesis.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/engine/orchestrator.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/mcp/resources.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/mcp/tools.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/absence.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/artifact_yaml.py": {
+    "subjects": "awaiting its split"
+  },
+  "src/dbprint/spec/classification.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/looks_like.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/predicate.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/sensitivity.py": {
+    "lines": "awaiting its split"
+  },
+  "src/dbprint/spec/statistics_matrix.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/conftest.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/test_base_contract.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/test_distribution_shapes.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/test_mysql.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/test_postgres.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/adapters/test_snowflake.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/cli/test_check_online.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/cli/test_generate_progress.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/config/test_project.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/conformance/test_negative_cases.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/docs/test_view.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/engine/test_context_assembler.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/engine/test_diff.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/engine/test_notes_synthesis.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/engine/test_orchestrator.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/engine/test_redaction.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/fixtures/adversarial.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/mcp/test_tools.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/spec/test_looks_like.py": {
+    "lines": "awaiting its split"
+  },
+  "tests/spec/test_sensitivity.py": {
+    "lines": "awaiting its split"
+  }
+}

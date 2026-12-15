@@ -2512,13 +2512,11 @@ class Engine:
                     continue
 
                 if mode != "catalog":
-                    message = (
+                    raise ConfigError(
                         f"{rule.label}.profile.read.tables.mode: {mode} is not valid for "
                         f"external table {tbl.fqn!r} on {self._conn.adapter} - reading it "
-                        f"reaches another system; describe it from the catalog"
+                        f"reaches another system; describe it from the catalog",
                     )
-
-                    raise ConfigError(message)
 
                 break
 
@@ -2919,12 +2917,10 @@ class Engine:
         try:
             from . import lineage  # function-scoped: sqlglot ships in the optional [dbt] extra
         except ImportError as exc:
-            message = (
+            raise _LineageUnavailable(
                 "sqlglot is not installed. Install dbprint with the [dbt] extra: "
-                "`pip install dbprint[dbt]`."
-            )
-
-            raise _LineageUnavailable(message) from exc
+                "`pip install dbprint[dbt]`.",
+            ) from exc
 
         try:
             source = lineage.load_manifest(path)

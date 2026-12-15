@@ -17,7 +17,7 @@ install-extra:
 
 [private]
 lint-extra:
-    for script in number_spelling identifiers rendering_rules exact_numerics sql_style doc_shape fqn artifact_names; do \
+    for script in number_spelling identifiers rendering_rules exact_numerics sql_style doc_vocabulary fqn artifact_names; do \
         echo "==> $script" | tee -a /tmp/dbprint--lint.log; \
         {{ UV_RUN }} python scripts/lint_$script.py 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--lint.log; \
     done
@@ -52,7 +52,7 @@ site:
     npm ci 2>&1 | {{ WARNINGS }} | tee /tmp/dbprint--site.log
     npm run build 2>&1 | {{ WARNINGS }} | tee -a /tmp/dbprint--site.log
 
-# Serve docs/ with live reload at the configured base; HOST=0.0.0.0 to reach it from outside
+# Serve docs/ with live reload at the configured base; `just preview 0.0.0.0` to reach it from outside
 [group('site')]
 [working-directory('site')]
 preview HOST="127.0.0.1" PORT="4321":

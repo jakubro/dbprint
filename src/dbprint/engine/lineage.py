@@ -90,17 +90,13 @@ def load_manifest(path: Path) -> DbtManifest:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
-        message = f"dbt manifest {path}: cannot read it: {exc.strerror or exc}"
-
-        raise ManifestUnreadable(message) from exc
+        raise ManifestUnreadable(
+            f"dbt manifest {path}: cannot read it: {exc.strerror or exc}",
+        ) from exc
     except ValueError as exc:
-        message = f"dbt manifest {path}: not valid JSON: {exc}"
-
-        raise ManifestUnreadable(message) from exc
+        raise ManifestUnreadable(f"dbt manifest {path}: not valid JSON: {exc}") from exc
     except RecursionError as exc:
-        message = f"dbt manifest {path}: nested too deeply to read"
-
-        raise ManifestUnreadable(message) from exc
+        raise ManifestUnreadable(f"dbt manifest {path}: nested too deeply to read") from exc
 
     metadata = data.get("metadata") if isinstance(data, dict) else None
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -108,18 +104,16 @@ def load_manifest(path: Path) -> DbtManifest:
     match = _VERSION_RE.search(version_url) if isinstance(version_url, str) else None
 
     if match is None:
-        message = f"dbt manifest {path}: no metadata.dbt_schema_version - is this a dbt manifest?"
-
-        raise ManifestUnreadable(message)
+        raise ManifestUnreadable(
+            f"dbt manifest {path}: no metadata.dbt_schema_version - is this a dbt manifest?",
+        )
 
     version = int(match.group(1))
 
     if version < MIN_SCHEMA_VERSION:
-        message = (
-            f"dbt manifest {path}: manifest v{version} predates dbt 1.3; recompile with dbt >= 1.3"
+        raise ManifestUnreadable(
+            f"dbt manifest {path}: manifest v{version} predates dbt 1.3; recompile with dbt >= 1.3",
         )
-
-        raise ManifestUnreadable(message)
 
     nodes = data.get("nodes")
     eligible = [
@@ -143,12 +137,10 @@ def load_manifest(path: Path) -> DbtManifest:
     )
 
     if eligible and not models:
-        message = (
+        raise ManifestUnreadable(
             f"dbt manifest {path}: no model carries compiled SQL - it came from `dbt parse`; "
-            f"run `dbt compile` first"
+            f"run `dbt compile` first",
         )
-
-        raise ManifestUnreadable(message)
 
     adapter_type = metadata.get("adapter_type")
 

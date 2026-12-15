@@ -195,7 +195,10 @@ def warm_delta_ivy_cache() -> int:
 
     ensure_java()
 
-    # The notice pyproject.toml's filterwarnings ignores under pytest, for the reason given there.
+    # Spark binds to a LAN interface, and warns, when the hostname resolves to loopback.
+    os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+
+    # PySpark 4.2 warns on the pandas 3 that chdb and databricks-sql-connector pull in.
     warnings.filterwarnings("ignore", "PySpark does not yet fully support pandas", FutureWarning)
 
     from delta import configure_spark_with_delta_pip

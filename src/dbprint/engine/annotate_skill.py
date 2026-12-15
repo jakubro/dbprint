@@ -27,11 +27,9 @@ def annotate_skill_steps() -> str:
         fallback = _REPO_ROOT / _SOURCE_TREE_FALLBACK
 
         if not fallback.is_file():
-            message = (
-                f"the annotation skill is missing: neither {package}/{filename} nor {fallback}"
-            )
-
-            raise FileNotFoundError(message) from None
+            raise FileNotFoundError(
+                f"the annotation skill is missing: neither {package}/{filename} nor {fallback}",
+            ) from None
 
         text = fallback.read_text(encoding="utf-8")
 

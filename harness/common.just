@@ -43,7 +43,7 @@ test-cov *ARGS: && test-extra
 # Mutation-test TARGET when the repository runs one flavour; by hand, never in check
 mutate TARGET: (compose "mutate" "mutate" "" TARGET)
 
-# ASCII prose over every flavour's files, then copied code and its reasons
+# ASCII prose over every flavour's files, the Markdown shape, copied code and its reasons, then the file-shape caps
 lint-common:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -55,11 +55,25 @@ lint-common:
         python3 -I {{ source_directory() }}/prose.py {{ PROSE_FLAGS }} {{ PATHS }} 2>&1 | {{ WARNINGS }}
     fi
 
+    if [ -f {{ source_directory() }}/markdown.py ]; then
+        echo "==> markdown"
+        python3 -I {{ source_directory() }}/markdown.py {{ PATHS }} 2>&1 | {{ WARNINGS }}
+    else
+        echo "==> markdown skipped: off"
+    fi
+
     echo "==> jscpd"
     {{ JSCPD }} --fail-on-new-clones --reporters json,sarif,silent 2>&1 | {{ WARNINGS }} \
         || { python3 -I {{ source_directory() }}/new_clones.py /tmp/{{ NAME }}--jscpd/jscpd-report.json; exit 1; }
     echo "==> clone reasons"
     just clone-reasons 2>&1 | {{ WARNINGS }}
+
+    if [ -f {{ source_directory() }}/concerns.py ]; then
+        echo "==> concerns"
+        python3 -I {{ source_directory() }}/concerns.py {{ PATHS }} 2>&1 | {{ WARNINGS }}
+    else
+        echo "==> concerns skipped: off"
+    fi
 
 # Refresh the clone baseline, then print each accepted clone with its reason and both sides of every pair
 dupes:
@@ -69,6 +83,14 @@ dupes:
 # Fail unless each baseline clone has a reason and is found as often as accepted, and each reason has a clone
 clone-reasons:
     python3 -I {{ source_directory() }}/clone_reasons.py /tmp/{{ NAME }}--jscpd/jscpd-report.sarif
+
+# Print each file past its line cap or holding two subjects with the reason it is accepted
+concerns:
+    python3 -I {{ source_directory() }}/concerns.py --list {{ PATHS }} 2>&1 | tee /tmp/{{ NAME }}--concerns.log
+
+# Accept every file past its line cap or holding two subjects that has no reason yet, with REASON
+concerns-accept REASON:
+    python3 -I {{ source_directory() }}/concerns.py --accept "{{ REASON }}" {{ PATHS }}
 
 # Install steps of the repository's own, empty until its justfile defines them; runs last in install
 [private]

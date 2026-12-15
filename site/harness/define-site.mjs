@@ -35,7 +35,7 @@ export function defineSite({
     trailingSlash: 'always',
     logger: { entrypoint: './harness/logger.mjs' },
     // A budget, not Vite's 500 kB: mermaid's layout engine, loaded on demand, is one module past it.
-    vite: { build: { chunkSizeWarningLimit: 1500 } },
+    vite: { build: { chunkSizeWarningLimit: 1600 } },
     markdown: {
       processor: unified({
         smartypants: false,

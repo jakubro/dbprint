@@ -2,7 +2,7 @@
 # The repository's justfile sets NAME, allow-duplicate-variables and allow-duplicate-recipes.
 # It imports this file; a variable or a recipe it defines replaces the one here.
 # Where PATHS is set or the repository has no Python project, the tools read the tracked Python files under PATHS:
-# those named *.py or opening with a python or `uv run --script` shebang, outside harness/.
+# those named *.py or opening with a python or `uv run --script` shebang, outside a harness/ folder with no __init__.py.
 
 import 'common.just'
 import 'python-caps.just'
@@ -26,12 +26,16 @@ LIST_MODE := if PATHS != "" { "true" } else if PYTHON_PROJECT == "false" { "true
 TOOL := if PYTHON_PROJECT == "true" { UV_RUN + " " } else { VENV + "/bin/" }
 PYTEST := if PYTHON_PROJECT == "true" { "uv --directory " + PROJECT_DIR + " run " + UV_FLAGS + " python -m pytest" } else { VENV + "/bin/python -m pytest" }
 # ruff warns on every format run while COM812 is selected
-RUFF_FORMAT := TOOL + "ruff format --extend-exclude harness --config \"lint.ignore = ['COM812']\""
+RUFF_FORMAT := TOOL + "ruff format --extend-exclude ./harness --config \"lint.ignore = ['COM812']\""
 FIND_PYTHON := '''
 files=()
 while IFS= read -r -d '' file; do
     [ -f "$file" ] || continue
-    case $file in harness/* | */harness/*) continue ;; esac
+    dir=$file
+    while [[ $dir == */* ]]; do
+        dir=${dir%/*}
+        [[ ${dir##*/} == harness && ! -f $dir/__init__.py ]] && continue 2
+    done
     first=
     IFS= read -r first <"$file" 2>/dev/null || true
     if [[ $file == *.py || $first =~ ^'#!'.*(python|'uv run --script') ]]; then
@@ -105,15 +109,17 @@ lint-python:
     echo "==> ruff format"
     {{ RUFF_FORMAT }} "${ruff_config[@]}" --check "${files[@]}" 2>&1 | {{ WARNINGS }}
     echo "==> ruff check"
-    {{ TOOL }}ruff check --extend-exclude harness "${ruff_config[@]}" "${files[@]}" 2>&1 | {{ WARNINGS }}
+    {{ TOOL }}ruff check --extend-exclude ./harness "${ruff_config[@]}" "${files[@]}" 2>&1 | {{ WARNINGS }}
     echo "==> ty"
     PYTHONPATH= {{ TOOL }}ty check "${ty_flags[@]}" "${files[@]}" 2>&1 | {{ WARNINGS }}
 
     if [ "{{ PYTHON_PROJECT }}" = true ]; then
         echo "==> deptry"
         {{ UV_RUN }} deptry {{ if PATHS == "" { "src" } else { PATHS } }} 2>&1 | {{ WARNINGS }}
-        echo "==> import-linter"
-        PYTHONPATH=src {{ UV_RUN }} lint-imports --no-logo --cache-dir /tmp/.import-linter-{{ NAME }} 2>&1 | {{ WARNINGS }}
+        if grep -q '^\[tool\.importlinter\]' '{{ clean(PROJECT_DIR / "pyproject.toml") }}'; then
+            echo "==> import-linter"
+            PYTHONPATH=src {{ UV_RUN }} lint-imports --no-logo --cache-dir /tmp/.import-linter-{{ NAME }} 2>&1 | {{ WARNINGS }}
+        fi
     fi
 
     echo "==> vulture"
@@ -149,6 +155,9 @@ mutate-python TARGET:
     git ls-files -z --cached --others --exclude-standard \
         | while IFS= read -r -d '' file; do [ -e "$file" ] && printf '%s\0' "$file"; done \
         | xargs -0 cp --parents -t "$dir"
+    # /tmp may lie inside a repository: a .git of its own and a ceiling at /tmp keep git from reaching it
+    git init --quiet "$dir"
+    export GIT_CEILING_DIRECTORIES="$(realpath /tmp)"
     sed -i "/^\[tool\.mutmut\]/a only_mutate = [\"src/{{ NAME }}/$glob\"]" "$dir/$project"
     cd "$dir/{{ PROJECT_DIR }}"
 
@@ -170,9 +179,26 @@ mutate-python TARGET:
 
     export {{ UV_ENV }}
     mutmut="uv run --project {{ clean(justfile_directory() / PROJECT_DIR) }} {{ UV_FLAGS }} mutmut"
-    nice -n 19 {{ RUN_CAPPED }} {{ PYTHON_MUTATE_MINUTES }} {{ PYTHON_MUTATE_MEMORY_MB }} {{ PYTHON_MUTATE_PROCESS_MB }} \
-        -- $mutmut run --max-children {{ PYTHON_MUTATE_CHILDREN }} 2>&1 | tr '\r' '\n' \
-        | grep -v '^[^0-9]*Generating mutants'
+    log=$dir.log
+    none='could not find any test case for any mutant'
+    while :; do
+        set +e
+        nice -n 19 {{ RUN_CAPPED }} {{ PYTHON_MUTATE_MINUTES }} {{ PYTHON_MUTATE_MEMORY_MB }} {{ PYTHON_MUTATE_PROCESS_MB }} \
+            -- $mutmut run --max-children {{ PYTHON_MUTATE_CHILDREN }} 2>&1 | tee "$log" | tr '\r' '\n' \
+            | grep -v '^[^0-9]*Generating mutants' \
+            | sed "/Stopping early, because we $none/,/^If some of the mutated code should be covered/d"
+        status=${PIPESTATUS[0]}
+        set -e
+        [ "$status" -ne 0 ] || break
+        grep -q "$none" "$log" || exit "$status"
+        if [ -z "$tests" ]; then
+            echo "no test reaches {{ TARGET }}" >&2
+            exit 1
+        fi
+        echo "no test in $tests reaches {{ TARGET }}, so mutants run the whole suite"
+        sed -i '/^pytest_add_cli_args_test_selection = /d' pyproject.toml
+        tests=
+    done
     $mutmut results \
         | sed -n 's/^ *\([^:]*\): \(survived\|timeout\)$/\1/p' \
         | while read -r name; do $mutmut show "$name"; done
@@ -183,8 +209,8 @@ fix-python:
     set -euo pipefail
     {{ PYTHON_SETUP }}
     for _ in 1 2 3 4 5; do
-        {{ TOOL }}ruff check --fix --exit-zero --extend-exclude harness "${ruff_config[@]}" "${files[@]}" 2>&1
+        {{ TOOL }}ruff check --fix --exit-zero --extend-exclude ./harness "${ruff_config[@]}" "${files[@]}" 2>&1
         {{ RUFF_FORMAT }} "${ruff_config[@]}" "${files[@]}" 2>&1
-        {{ TOOL }}ruff check --quiet --extend-exclude harness "${ruff_config[@]}" "${files[@]}" 2>/dev/null && break
+        {{ TOOL }}ruff check --quiet --extend-exclude ./harness "${ruff_config[@]}" "${files[@]}" 2>/dev/null && break
     done
     PYTHONPATH= {{ TOOL }}ty check --fix "${ty_flags[@]}" "${files[@]}" 2>&1
