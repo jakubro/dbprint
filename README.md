@@ -1,5 +1,7 @@
 # dbprint
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-jakubro-dbprint-19e3411e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-jakubro-dbprint-19e3411e)
+
 [![PyPI](https://img.shields.io/pypi/v/dbprint.svg)](https://pypi.org/project/dbprint/) [![Docs](https://img.shields.io/badge/docs-jakubro.github.io-blue.svg)](https://jakubro.github.io/dbprint/) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/jakubro/dbprint/blob/main/LICENSE) [![Status](https://img.shields.io/badge/status-actively_developed-green.svg)](#) [![dbprint MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/jakubro/dbprint/badges/score.svg)](https://glama.ai/mcp/servers/jakubro/dbprint) <!-- [![M8ven Score](https://m8ven.ai/badge/mcp/jakubro-dbprint-1jc05n?v=0571c23784758aea08f9efbba4a8995f)](https://m8ven.ai/mcp/jakubro-dbprint-1jc05n?s=readme) -->
 
 [Example](#example) · [Quickstart](#quickstart) · [Using dbprint](#using-dbprint) · [Compared with other tools](#compared-with-other-tools) · [The format](#the-format)
